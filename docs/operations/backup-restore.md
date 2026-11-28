@@ -376,9 +376,15 @@ Never delete the failed backup or any staging file to retry.
   to seed the other members). `bootstrap.recovery` is accepted only when the
   cluster is created: it cannot be added, removed or changed afterwards.
 
-**Commands.** Write the new cluster from the standalone sample, plus these
-fields (`spec.bootstrap.recovery.manifestUri` is the field that makes it a
-restore):
+**Commands.** Read the completed backup's manifest URI.
+
+```sh
+NS="<namespace>"; BR_BACKUP="<completed-backup>"
+kubectl -n "$NS" get cubridbackup "$BR_BACKUP" -o jsonpath='{.status.artifact.uri}{"\n"}'
+```
+
+Write the new cluster from the standalone sample with
+`spec.bootstrap.recovery.manifestUri` set to that URI:
 
 ```yaml
 apiVersion: database.cubrid.io/v1alpha1
@@ -403,24 +409,44 @@ spec:
 ```
 
 ```sh
-NS="<namespace>"; BR_RECOVERY="<new-cluster>"; BR_BACKUP="<completed-backup>"
-kubectl -n "$NS" get cubridbackup "$BR_BACKUP" -o jsonpath='{.status.artifact.uri}{"\n"}'   # copy into manifestUri
-kubectl -n "$NS" apply -f <the-new-cluster>.yaml
+BR_RECOVERY="<new-cluster>"             # the new cluster's metadata.name
+RESTORE_MANIFEST="restore-cluster.yaml"  # set to the file you wrote above
+kubectl -n "$NS" apply -f "$RESTORE_MANIFEST" &&
+  kubectl -n "$NS" wait cubridcluster/"$BR_RECOVERY" --for=condition=Ready --timeout=2h
+```
+
+To watch progress while the wait runs, use a second terminal with the same
+context, `NS` and `BR_RECOVERY`. Stop the watch with Ctrl-C.
+
+```sh
 kubectl -n "$NS" get cubridcluster "$BR_RECOVERY" -w \
   -o custom-columns='NAME:.metadata.name,BOOTSTRAP:.status.bootstrap.phase,READY:.status.conditions[?(@.type=="Ready")].status'
-kubectl -n "$NS" wait cubridcluster/"$BR_RECOVERY" --for=condition=Ready --timeout=2h
 ```
 
 Follow progress with the commands in
 [section 2](#2-read-progress-without-changing-it). Then compare the data on
-every member, using csql over TCP:
+every expected member, using csql over TCP. The check reads the target's
+`spec.topology.promotableMembers`. If the topology or any member's data
+cannot be read, stop and investigate before accepting the restore.
 
 ```sh
 DB="<database>"
-for p in $(kubectl -n "$NS" get pods -o name | grep "/$BR_RECOVERY-[0-9]*$"); do
-  kubectl -n "$NS" exec "${p#pod/}" -c cubrid -- bash -c \
-    'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "SELECT id, note FROM install_check;" "'"$DB"'@$(hostname)"'
-done
+(
+  members=$(kubectl -n "$NS" get cubridcluster "$BR_RECOVERY" \
+    -o jsonpath='{.spec.topology.promotableMembers}') || exit 1
+  case "$members" in
+    1) set -- 0 ;;
+    3) set -- 0 1 2 ;;
+    *) printf '%s\n' 'Expected 1 member (standalone) or 3 members (HA).' >&2; exit 1 ;;
+  esac
+  for ordinal in "$@"; do
+    POD="$BR_RECOVERY-$ordinal"
+    printf '%s\n' "$POD"
+    kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c \
+      'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "SELECT id, note FROM install_check;" "$1@$(hostname)"' \
+      _ "$DB" || exit 1
+  done
+)
 ```
 
 **Expected result.** `status.bootstrap.phase` goes through `Preparing`,
@@ -430,8 +456,10 @@ and `Restoring` (and `SeedingReplicas` for HA) to `Complete`;
 `status.bootstrap.manifestUri` equals the backup's artifact URI. The SQL
 check prints exactly the rows committed before the backup (the sample table:
 one row, `1` and `'before backup'`) on every member, which is stronger than
-the phase and than row counts. Then commit a new row on the master named by the new cluster's `status.currentPrimary` (an
-observation; confirm exactly one active master) and read it on every member within the convergence limit
+the phase and than row counts. Then commit a new row on the standalone Pod
+`$BR_RECOVERY-0` or, for HA, on the master observed in
+`status.currentPrimary` after confirming exactly one active master. Read
+the new row back on every member within the convergence limit
 ([section 5](#5-establish-a-usable-restore-independently)). Keep any `-199`
 or `-111` output, even with the expected rows.
 
