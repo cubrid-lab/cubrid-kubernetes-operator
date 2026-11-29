@@ -22,7 +22,12 @@ COPY internal/ internal/
 COPY api/ api/
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /out/instance-manager ./cmd/instance-manager
 
+# Diagnostic-only, amd64 Kind fixture. It is never used by main or release builds.
+COPY build/instance-manager/s10-probe-stop.c /tmp/s10-probe-stop.c
+RUN cc -shared -fPIC -O2 -Wall -Wextra -Werror /tmp/s10-probe-stop.c -o /out/s10-probe-stop.so
+
 FROM --platform=linux/amd64 ${CUBRID_IMAGE}
+COPY --from=build /out/s10-probe-stop.so /usr/local/lib/s10-probe-stop.so
 COPY --from=build /out/instance-manager /usr/local/bin/instance-manager
 COPY build/instance-manager/entrypoint.sh /usr/local/bin/im-entrypoint.sh
 COPY build/instance-manager/broker-entrypoint.sh /usr/local/bin/broker-entrypoint.sh

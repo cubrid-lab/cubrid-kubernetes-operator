@@ -409,6 +409,12 @@ func memberRebuildStep(r *haRun) {
 		// step.
 		member, outranksMaster := rebuildTarget(master, slaves, r.members)
 		claim := "data-" + member
+		// This diagnostic run is only comparable to the recorded #1139 path
+		// with hab-1 surviving between the lost member and the active master.
+		Expect(r.namespace).To(Equal("cubrid-ha-bootstrap"))
+		Expect(master).To(Equal("hab-2"))
+		Expect(member).To(Equal("hab-0"))
+		Expect(slaves).To(ContainElement("hab-1"))
 		_, _ = fmt.Fprintf(GinkgoWriter, "rebuilding %s; the master is %s; %s outranks the master and needs "+
 			"a manual release of the write quarantine: %t\n", member, master, member, outranksMaster)
 		// readIdentity returns a member's Pod UID and the restart count of
@@ -607,6 +613,80 @@ func memberRebuildStep(r *haRun) {
 		result.FaultConfirmed = &faultConfirmed
 		Expect(newVolume).NotTo(Equal("holds database files"),
 			"the new claim of %s already holds the database before any rebuild", member)
+
+		// This one-shot is deliberately armed after claim replacement and
+		// before any release annotation. Wait for both members to appear in
+		// quarantine, then let the existing release and SQL checks decide.
+		Expect(faultConfirmed).To(BeTrue(), "replacement volume must be observed empty before inducing the probe deadline")
+		Expect(utils.RequireKindContext()).To(Succeed())
+		probeIdentity, err := readIdentity("hab-1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(probeIdentity).To(Equal(identitiesBefore["hab-1"]), "the surviving slave must be unchanged before arming")
+		By("arming the real heartbeat command timeout once on the surviving slave hab-1")
+		probeStart := time.Now().UTC()
+		_, err = r.kubectl(context.Background(), "exec", "hab-1", "-c", "cubrid", "--",
+			"touch", "/tmp/s10-role-deadline-armed")
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			c, err := readCluster()
+			g.Expect(err).NotTo(HaveOccurred())
+			q := c.Status.WriteQuarantine
+			g.Expect(q).NotTo(BeNil())
+			if q == nil {
+				return
+			}
+			g.Expect(q.Reason).To(Equal(databasev1alpha1.WriteQuarantinedMemberUnverified))
+			g.Expect(q.ObservedMaster).To(Equal(master))
+			g.Expect(q.Members).To(HaveLen(2))
+			g.Expect(otherQuarantineMembers(q, member)).To(Equal([]string{"hab-1"}))
+		}, 45*time.Second, time.Second).Should(Succeed())
+		exe, err := r.kubectlQuiet(context.Background(), "exec", "hab-1", "-c", "cubrid", "--",
+			"cat", "/tmp/s10-role-deadline-fired")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(exe)).To(HaveSuffix("/cubrid"))
+		writeScenarioFile("member-rebuild/role-deadline-executable.txt", []byte(exe+"\n"))
+		var probeProof string
+		Eventually(func(g Gomega) {
+			log, err := r.kubectlQuiet(context.Background(), "logs", "hab-1", "-c", "cubrid",
+				"--since-time="+probeStart.Format(time.RFC3339), "--request-timeout=20s")
+			g.Expect(err).NotTo(HaveOccurred())
+			for _, line := range strings.Split(log, "\n") {
+				var event struct {
+					Command  string `json:"command"`
+					Error    string `json:"err"`
+					Duration int64  `json:"durationMs"`
+				}
+				if json.Unmarshal([]byte(line), &event) == nil && event.Command == "cubrid heartbeat status" &&
+					event.Error == "signal: killed" && event.Duration >= 3800 && event.Duration <= 4900 {
+					probeProof = line
+					break
+				}
+			}
+			g.Expect(probeProof).NotTo(BeEmpty(), "expected a genuine command kill near the 4 s role deadline")
+		}, 25*time.Second, time.Second).Should(Succeed())
+		writeScenarioFile("member-rebuild/role-deadline-command.json", []byte(probeProof+"\n"))
+		var quarantineProof string
+		Eventually(func(g Gomega) {
+			log, err := utils.RunQuiet(exec.Command("kubectl", "-n", namespace, "logs", "-l", operatorSelector,
+				"--since-time="+probeStart.Format(time.RFC3339), "--request-timeout=20s", "--tail=500"))
+			g.Expect(err).NotTo(HaveOccurred())
+			for _, line := range strings.Split(log, "\n") {
+				var event struct {
+					Kind      string `json:"event"`
+					Member    string `json:"member"`
+					Namespace string `json:"namespace"`
+					Reason    string `json:"reason"`
+				}
+				if json.Unmarshal([]byte(line), &event) == nil && event.Kind == "member_role_unobserved" &&
+					event.Member == "hab-1" && event.Namespace == r.namespace &&
+					strings.Contains(event.Reason, "heartbeat status failed: signal: killed") {
+					quarantineProof = line
+					break
+				}
+			}
+			g.Expect(quarantineProof).NotTo(BeEmpty(), "the Operator must record the command kill as the surviving member's missed role")
+		}, 25*time.Second, time.Second).Should(Succeed())
+		writeScenarioFile("member-rebuild/role-deadline-operator.json", []byte(quarantineProof+"\n"))
 
 		// No release annotation is left behind either.
 		DeferCleanup(func() {
@@ -826,6 +906,8 @@ func memberRebuildStep(r *haRun) {
 		}, 5*time.Minute, 3*time.Second).Should(Succeed())
 		Expect(offer.Source).To(Equal(master), "the source of the offer is the master CUBRID reports")
 		offeredAfter := time.Since(lostAt)
+		Expect(missedProbeReleases).NotTo(BeEmpty(), "the extra-member release must have been exercised")
+		Expect(offeredAfter).To(BeNumerically("<", 5*time.Minute), "the offer must be observed within five minutes")
 		redactor.Add(offer.Token)
 
 		accepted, err := r.eventCount("MemberRebuildAccepted")

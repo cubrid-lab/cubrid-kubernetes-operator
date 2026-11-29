@@ -70,6 +70,8 @@ var ErrOutputUnread = errors.New("the command's output could not be read")
 // its group running. Run ends that process before it returns.
 var ErrProcessLeft = errors.New("the utility left a process behind")
 
+type s10ProbeDeadlineKey struct{}
+
 // ExecCLI runs commands via os/exec with a bounded timeout.
 type ExecCLI struct {
 	Timeout time.Duration
@@ -117,6 +119,11 @@ func (c ExecCLI) run(ctx context.Context, stdin io.Reader, name string, args ...
 		return "", fmt.Errorf("output file for %s: %w", name, err)
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
+	if ctx.Value(s10ProbeDeadlineKey{}) == true && filepath.Base(name) == "cubrid" &&
+		len(args) == 2 && args[0] == "heartbeat" && args[1] == "status" &&
+		os.Rename("/tmp/s10-role-deadline-armed", "/tmp/s10-role-deadline-consumed") == nil {
+		cmd.Env = append(cmd.Environ(), "LD_PRELOAD=/usr/local/lib/s10-probe-stop.so")
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, output, output
 	grouped := filepath.Base(name) == "cubrid" && len(args) > 0 && groupUtilities[args[0]]
 	if grouped {

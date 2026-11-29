@@ -19,6 +19,7 @@
 # The Instance Manager image's entrypoint
 !build/instance-manager/entrypoint.sh
 !build/instance-manager/broker-entrypoint.sh
+!build/instance-manager/s10-probe-stop.c
 
 # The test-only fake Instance Manager (test/fakeim/Dockerfile)
 !test/fakeim

@@ -563,7 +563,8 @@ func (s *Server) logMissingApplier(ctx context.Context, st HAStatus) {
 func (s *Server) role(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), roleBudget)
 	defer cancel()
-	st := HeartbeatStatus(ctx, s.cli)
+	// Disposable Kind diagnostic build. Only this endpoint can consume the arm.
+	st := HeartbeatStatus(context.WithValue(ctx, s10ProbeDeadlineKey{}, true), s.cli)
 	st.EngineVersion = s.engineVersion(ctx)
 	replCtx, cancelRepl := context.WithTimeout(ctx, replicationBudget)
 	defer cancelRepl()
