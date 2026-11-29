@@ -37,7 +37,7 @@ flowchart TB
     end
 
     subgraph brokerPods["CUBRID Broker Pods (separate Deployments)"]
-        brw["demo-broker-rw<br/>2 normally, 0 during quarantine"]:::cubrid
+        brw["demo-broker-rw<br/>2 RW Broker Pods"]:::cubrid
         bro["demo-broker-ro<br/>2 RO Broker Pods"]:::cubrid
     end
 
@@ -66,6 +66,9 @@ flowchart TB
     style dbMembers fill:#f0fdf4,stroke:#15803d,color:#0f172a
 ```
 
+The diagram shows normal service with two RW Broker Pods. During managed
+write quarantine the controller requests zero RW replicas.
+
 ### Management path
 
 ```mermaid
@@ -79,7 +82,7 @@ flowchart TB
     end
 
     subgraph brokerPods["CUBRID Broker Pods (separate Deployments)"]
-        brw["demo-broker-rw<br/>2 normally, 0 during quarantine"]:::cubrid
+        brw["demo-broker-rw<br/>2 RW Broker Pods"]:::cubrid
         bro["demo-broker-ro<br/>2 RO Broker Pods"]:::cubrid
     end
     subgraph dbMembers["StatefulSet demo: CUBRID Native HA members (runtime roles)"]
