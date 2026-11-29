@@ -39,6 +39,13 @@ Grounded in CUBRID 11.4 HA behavior:
 
 ## Decision
 
+```mermaid
+flowchart TD
+    A["Read declared database name"] --> B{"Recovery manifest requested?"}
+    B -->|Yes| C["Restore initial database from verified backup"]
+    B -->|No| D["Initialize under bootstrap identity checks"]
+```
+
 Selected: **Option B, restricted to exactly one database in v1alpha1
 (list shape reserved).**
 

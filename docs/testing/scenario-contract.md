@@ -2076,11 +2076,19 @@ endpoint, and the data rules satisfied on all three members. The **cleanup**
 is: remove the fault, delete the cluster and its volumes, and confirm that
 nothing is left.
 
-**Mandatory** scenarios are S00 to S15. Every mandatory scenario requires the
-evidence listed in [Evidence](#evidence); a scenario adds to that list where
-it needs more.
+S00–S15 identify scenario families. See [candidate acceptance](#v01-candidate-acceptance--2026-11-21-decision) for the required variants, repeated-fault coverage and former-primary rejoin scope. Each diagram summarizes the scenario. The detailed expectations and evidence below it determine the verdict.
 
 ### S00: install and single-database smoke test
+
+```mermaid
+sequenceDiagram
+    participant H as Kind suite
+    participant K as Kubernetes
+    participant D as Database
+    H->>K: Deploy Operator and create one-member cluster
+    K-->>H: Report readiness
+    H->>D: Write and read back test data
+```
 
 - **Level:** real database on Kind.
 - **Starting state:** an empty cluster with the Operator installed from the
@@ -2210,6 +2218,13 @@ it needs more.
 
 ### S01: three-member HA with read-write and read-only access
 
+```mermaid
+flowchart TD
+    R["Verify one master and two slaves"] --> W["Commit through RW Service"]
+    R --> O["Read through RO Service"]
+    O --> F["Require RO write error -581"]
+```
+
 - **Level:** real database on Kind.
 - **Action:** create the three-member cluster of the common starting state.
 - **CUBRID is expected to** (Manual; POC-3, POC-13): end with one master and
@@ -2233,6 +2248,13 @@ it needs more.
 - **Limits:** `formation_limit`.
 
 ### S02: normal replication
+
+```mermaid
+flowchart TD
+    T["Run writes, DDL and rollbacks"] --> P["Replace one slave Pod and write again"]
+    P --> C["Verify committed rows and schema on each member"]
+    P --> R["Verify rolled-back changes remain absent"]
+```
 
 - **Level:** real database on Kind.
 - **Action:** on the master, run inserts, a schema change (add a column, add
@@ -2274,6 +2296,17 @@ it needs more.
 - **Limits:** `replication_limit`.
 
 ### S03: primary Pod termination
+
+```mermaid
+sequenceDiagram
+    participant H as Harness
+    participant D as CUBRID HA
+    participant C as Controller
+    H->>D: Terminate current master Pod
+    D->>D: Native heartbeat determines roles
+    C->>D: Observe roles and identities
+    H->>D: Compare recovered rows with acknowledged writes
+```
 
 - **Level:** real database on Kind.
 - **Variants:** `graceful` (the Pod is deleted and its termination grace
@@ -2401,6 +2434,13 @@ it needs more.
 
 ### S04: primary VM failure
 
+```mermaid
+flowchart TD
+    A["Power off VM hosting the master"] --> B{"Hypervisor off and node NotReady?"}
+    B -->|Yes| C["Observe election, managed writes and per-member data"]
+    B -->|No| D["Record unconfirmed fault"]
+```
+
 - **Level:** VM lab. `not_applicable` on Kind.
 - **Variants:** `power-off`, the fault below.
 - **Fault:** the VM that runs the master is powered off without a shutdown.
@@ -2465,6 +2505,13 @@ it needs more.
 
 ### S05: Broker failure
 
+```mermaid
+flowchart TD
+    A["Interrupt RW Broker process or Pods"] --> B{"Restart or Pod replacement confirmed?"}
+    B -->|Yes| C["Check client recovery, master identity and data"]
+    B -->|No| D["Record missing fault evidence"]
+```
+
 - **Level:** real database on Kind.
 - **Variants:** `broker-process` (the Broker process of one read-write Broker
   Pod is killed, and its container restarts), `one-broker-pod` (one of the
@@ -2506,6 +2553,21 @@ it needs more.
 - **Limits:** `broker_recovery_limit`, `stable_period`.
 
 ### S06: Operator failure
+
+```mermaid
+sequenceDiagram
+    participant H as Harness
+    participant C as Controller
+    participant D as CUBRID HA
+    H->>C: Interrupt Operator
+    opt Absent during failover variant
+    H->>D: Terminate master Pod
+    D->>D: Run native heartbeat election
+    end
+    H->>C: Restore Operator
+    C->>D: Observe roles
+    H->>D: Check SQL and member identities
+```
 
 - **Level:** real database on Kind.
 - **Variants:** `restart` (the Operator Pod is killed during normal
@@ -2611,6 +2673,14 @@ it needs more.
   ADR-0005.
 
 ### S07: network partition
+
+```mermaid
+flowchart TD
+    P["Confirm partition and direction"] --> R["Observe member roles and quarantine"]
+    P --> S["Record existing and new RW sessions separately"]
+    R --> V["Heal and compare surviving rows with client acknowledgments"]
+    S --> V
+```
 
 - **Level:** VM lab for the verdict. A Kind run is allowed as an earlier
   signal and is reported at its own level.
@@ -2740,6 +2810,13 @@ it needs more.
 
 ### S08: replication lag followed by repeated failures
 
+```mermaid
+flowchart TD
+    L["Measure missing acknowledged rows on lagging slave"] --> A["Fail master twice before convergence"]
+    A --> R["Record native role changes and write quarantine"]
+    A --> D["Compare client history with recovered data"]
+```
+
 - **v0.1 acceptance:** not a separate required result. The maintainer
   decision of 2026-11-23 ([#126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7096254639))
   counts replication lag under repeated faults through repeated S04 and S07
@@ -2787,6 +2864,13 @@ it needs more.
 
 ### S09: former primary rejoins
 
+```mermaid
+flowchart TD
+    A["Former master returns with retained data"] --> B{"Historical scenario variant"}
+    B -->|Clean| C["Verify slave role and all rows within rejoin limit"]
+    B -->|Diverged| D["Hold for review and preserve data"]
+```
+
 **v0.2 scope:** automatic rejoin/adoption of retained data is no longer a
 v0.1 candidate pass gate. This historical scenario and its `clean`/
 `diverged` evidence remain here unchanged for future implementation;
@@ -2819,6 +2903,13 @@ embedded S09 `clean` test must be disentangled before candidate acceptance.
 - **Limits:** `rejoin_limit`.
 
 ### S10: rebuild after PVC loss
+
+```mermaid
+flowchart TD
+    A["Inspect replacement storage and source identity"] --> B{"Explicit rebuild authorization?"}
+    B -->|Yes| C["Seed replacement, verify catch-up and peer data"]
+    B -->|No| D["Preserve volumes and hold target"]
+```
 
 - **Level:** real database on Kind and, for v0.1 candidate qualification,
   the authorized installed-Operator VM lab. The earlier Kind and two
@@ -2890,6 +2981,13 @@ embedded S09 `clean` test must be disentangled before candidate acceptance.
   acknowledged while the rebuild ran.
 
 ### S11: backup, failure and restart
+
+```mermaid
+flowchart TD
+    A["Submit CubridBackup and track operation ID"] --> B{"Which outcome does this variant require?"}
+    B -->|Completion| C["Verify completion manifest and artifact"]
+    B -->|Failure| D["Check terminal reason and incomplete artifact handling"]
+```
 
 - **Level:** real database on Kind.
 - **Variants:** `complete` (a backup runs to the end), `interrupted-pod` (the
@@ -3077,6 +3175,13 @@ embedded S09 `clean` test must be disentangled before candidate acceptance.
 
 ### S12: restore into a new cluster
 
+```mermaid
+flowchart TD
+    A["Bootstrap new target from backup at known marker"] --> B{"Valid artifact and empty target?"}
+    B -->|Yes| C["Verify expected snapshot and seeded members"]
+    B -->|No| D["Require refusal and preserve existing data"]
+```
+
 - **Level:** real database on Kind.
 - **Starting state:** a backup from S11 taken at a known point: the workload
   wrote a `marker` row immediately before the backup and continued writing
@@ -3250,6 +3355,13 @@ embedded S09 `clean` test must be disentangled before candidate acceptance.
 
 ### S13: deletion and retention
 
+```mermaid
+flowchart TD
+    A["Delete CubridCluster"] --> B{"PVC retention policy?"}
+    B -->|Retain| C["Verify claims survive cluster removal"]
+    B -->|Delete| D["Verify claims are removed"]
+```
+
 - **Level:** real database on Kind.
 - **Variants:** `retain` (`spec.storage.retentionPolicy: Retain`, the
   default) and `delete`.
@@ -3345,6 +3457,15 @@ is `Delete`.
 records the run and the difference between the two policies.
 
 ### S14: authentication and Secrets
+
+```mermaid
+flowchart TD
+    N["Client in another namespace"] --> P{"Ingress allowed?"}
+    P -->|No| I["Verify network isolation"]
+    P -->|Yes| A{"Valid token for protected request?"}
+    A -->|No| F["Require authentication refusal"]
+    A -->|Yes| V["Check authorized operation and evidence redaction"]
+```
 
 - **Level:** real database on Kind.
 - **Action:** from a Pod in another namespace, connect to the Instance
@@ -3454,6 +3575,18 @@ because they move the master.
 
 ### S15: node drain and PodDisruptionBudget
 
+```mermaid
+sequenceDiagram
+    participant H as Harness
+    participant K as Eviction API
+    participant D as Remaining members
+    H->>K: Cordon and evict selected member
+    H->>K: Request second healthy member eviction
+    K-->>H: Refuse while budget exhausted
+    H->>D: Check SQL and acknowledged rows
+    H->>K: Uncordon during cleanup
+```
+
 - **Level:** real database on a multi-node Kind cluster; VM lab for the
   variant `no-spare-node`. The suite's Kind cluster has one node
   (`hack/run-e2e.sh` creates it with `kind create cluster`), and no multi-node Kind configuration is in the repository.
@@ -3484,8 +3617,7 @@ because they move the master.
   [details](installed-ha.md#s15-node-drain)). It cordons the node, evicts only
   the run's own member and Broker Pods through the Eviction API, asks for a
   second member's eviction that the budget must refuse, and uncordons the node
-  however the run ends. It has not run on the lab yet; the limits above stay
-  unset for the VM lab, so a run is a baseline until they are set.
+  however the run ends. The [validation inventory](../../ROADMAP.md#implementation-and-validation-inventory) records the judged lab runs, drain limit and placement coverage.
 - **Source note:** no outside test was read.
 
 ### Reserved: S16 and S17

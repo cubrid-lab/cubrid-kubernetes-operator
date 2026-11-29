@@ -58,6 +58,20 @@ Grounded in CUBRID 11.4 + prior ADRs:
 
 ## Decision
 
+```mermaid
+sequenceDiagram
+    participant M as Member managers
+    participant C as Controller
+    participant B as RW Broker tier
+    C->>M: Observe roles and member identities
+    M-->>C: Return available observations
+    opt Quarantine policy triggered
+    C->>C: Persist quarantine
+    C->>B: Request zero replicas
+    C->>C: Check Pods and endpoints for enforcement
+    end
+```
+
 > For v1alpha1 the operator is a **conservative HA observer and
 > Kubernetes reconciler, not a database failover authority.** It never
 > creates, chooses, or fences a primary automatically during ambiguous

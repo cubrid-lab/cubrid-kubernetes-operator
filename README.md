@@ -101,6 +101,16 @@ Applications connect through Brokers, never to a DB Pod directly
 ([ADR-0002](./docs/adr/0002-broker-routing.md)). Every `CubridCluster`, HA or
 standalone, gets two Services:
 
+```mermaid
+flowchart TD
+    A["Application"] -->|Reads and writes| W["RW Service · TCP 33000"]
+    A -->|Read-only access| R["RO Service · TCP 33001"]
+    W --> WB["CUBRID RW Brokers"]
+    R --> RB["CUBRID RO Brokers"]
+    WB -->|Locate writable server| D["CUBRID database members"]
+    RB -->|Read queries| D
+```
+
 | Service | Port | HA cluster | Standalone cluster |
 |---|---|---|---|
 | `<cluster>-rw` | 33000/TCP | reads and writes on the current master | reads and writes on the one server |

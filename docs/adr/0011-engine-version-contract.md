@@ -59,6 +59,14 @@ Everything the operator compares with it is reduced to that series.
 
 ## Decision
 
+```mermaid
+flowchart TD
+    I["Approved replacement image"] --> P["Recreated Pod runs new image"]
+    P --> O["Manager reports observed engine version"]
+    S["Declared engine series"] --> C["Compare declared and observed version"]
+    O --> C
+```
+
 ### Responsibility of each input
 
 - **`spec.image` is what runs.** The operator never derives it from

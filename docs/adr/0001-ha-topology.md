@@ -55,6 +55,13 @@ decides runtime roles.
 
 ## Decision
 
+```mermaid
+flowchart TD
+    A["Validate CubridCluster topology"] --> B{"HA enabled?"}
+    B -->|Yes| C["Three promotable members, native heartbeat selects master"]
+    B -->|No| D["One standalone member"]
+```
+
 Selected: **Option C.**
 
 `CubridCluster` will express HA topology as desired member counts, not as

@@ -33,6 +33,13 @@ Grounded in prior ADRs:
 
 ## Decision
 
+```mermaid
+flowchart TD
+    A["Review image or configuration change"] --> B{"Engine compatibility preserved?"}
+    B -->|Yes| C["Plan compatible standby-first update"]
+    B -->|No or unknown| D["Hold automatic engine change"]
+```
+
 > ADR-0009 defines database-aware rolling updates for **engine-compatible
 > changes only**; it does not define, permit, or automate CUBRID engine
 > upgrades or storage-format migrations.

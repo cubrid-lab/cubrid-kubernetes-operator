@@ -46,6 +46,13 @@ Grounded in CUBRID 11.4 + prior ADRs:
 
 ## Decision
 
+```mermaid
+flowchart TD
+    A["Bootstrap new cluster from recovery URI"] --> B{"Manifest and artifacts verified?"}
+    B -->|Yes| C["Restore initial member on empty storage and validate"]
+    B -->|No| D["Report recovery failure"]
+```
+
 Selected: **restore is a bootstrap mode of a NEW `CubridCluster`**, keyed
 by the object-storage **`manifestUri`**. No separate `CubridRestore` CR
 and no in-place restore in v1alpha1.

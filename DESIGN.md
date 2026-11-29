@@ -432,41 +432,17 @@ The diagram-first explanation of the runtime architecture is in
 [docs/architecture/](docs/architecture/README.md): system topology,
 reconciliation, the client and data path, and failure and recovery
 responsibilities, each linked to the code and the validation evidence. The
-overview below shows the design's responsibilities. The six "reconcilers" in
-it are roles, not separate controllers: the code runs them as steps of two
-controllers, the cluster controller and the backup controller, as mapped in
+overview below shows the design's responsibilities. The two controllers carry out the six design responsibilities mapped in
 [Two controllers and the six named roles](docs/architecture/README.md#two-controllers-and-the-six-named-roles-in-designmd).
 
-```text
-                        Kubernetes API
-                              │
-                              ▼
-                      CubridCluster CR
-                              │
-                              ▼
-                 +-------------------------+
-                 | CUBRID Operator         |
-                 |                         |
-                 | Cluster Reconciler      |
-                 | HA Reconciler           |
-                 | Service Reconciler      |
-                 | Storage Reconciler      |
-                 | Backup Reconciler       |
-                 | Update Reconciler       |
-                 +-------------------------+
-                      │          │
-               desired state     │ status
-                      │          │
-                      ▼          │
-         +--------------------------------+
-         |       CUBRID Cluster           |
-         |                                |
-         | master     slave      slave    |
-         |    │         │          │      |
-         | IM          IM         IM      |
-         |    │         │          │      |
-         |   PVC       PVC        PVC     |
-         +--------------------------------+
+```mermaid
+flowchart TD
+    C["CubridCluster"] --> O["Cluster controller"]
+    B["CubridBackup"] --> BC["Backup controller"]
+    O --> K["Members, storage and Broker Services"]
+    O --> M["Instance Manager in each database Pod"]
+    BC -->|backup operation| M
+    M --> D["Local CUBRID processes"]
 ```
 
 `IM` = Instance Manager (see Section 9). Brokers run as a separate
@@ -1011,26 +987,10 @@ For each scenario the design must define:
 - who performs fencing when fencing is required
 - how fencing failure is surfaced
 
-Example condition (original proposal):
-
-```text
-Ready=False
-HAReady=False
-Degraded=True
-Reason=AmbiguousPrimary
-```
-
-As implemented, the Operator sets no `Degraded` Condition. An unresolved
-primary is reported as `PrimaryResolved=False` and `HAReady=False` with a
-reason such as `PrimaryObservationIncomplete` or
-`AmbiguousPrimaryObservation`, and `RoutingReady=False` with the same
-reason; `Ready` follows the members' readiness and stays `True` while the
-primary is only unresolved. More than one authoritative master, or more than
-one fresh, correctly identified local active-master claim, turns `Ready`
-`False` (`MultiplePrimariesObserved`), including when conflicting peer lists
-leave `PrimaryResolved` at
-`AmbiguousPrimaryObservation`. Those claims do not authorize a primary or
-any change to the topology or write path.
+An active write quarantine makes `Ready=False` immediately. On otherwise ready,
+admitted members, a primary that stays unresolved for 60 seconds also makes
+`Ready=False`. The controller never elects a primary. See the
+[readiness decision](internal/controller/cubridcluster_controller.go).
 
 Hard invariant:
 
@@ -1089,8 +1049,9 @@ under #115:
   the cluster's token, means "no evidence", never "node is down".
 - **Conditions:** `PrimaryResolved`, `HAReady`, `RoutingReady`,
   `Degraded`, `FencingRequired`, `FailingOver` (open-ended reasons).
-  The Operator sets the first three; nothing sets `Degraded`,
-  `FencingRequired` or `FailingOver`.
+  The Operator sets the first three. A failed member rebuild can set
+  `Degraded=True` with reason `RebuildFailed`. `FencingRequired` and
+  `FailingOver` are reserved.
 - A reserved `spec.highAvailability.fencingPolicy`
   (`Disabled | Manual | Automatic`, default `Manual`) keeps future active
   fencing non-breaking.

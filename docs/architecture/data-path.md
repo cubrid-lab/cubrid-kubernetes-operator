@@ -37,7 +37,7 @@ flowchart TB
     end
 
     subgraph brokerPods["CUBRID Broker Pods (separate Deployments)"]
-        brw["demo-broker-rw<br/>2 RW Broker Pods"]:::cubrid
+        brw["demo-broker-rw<br/>2 normally, 0 during quarantine"]:::cubrid
         bro["demo-broker-ro<br/>2 RO Broker Pods"]:::cubrid
     end
 
@@ -79,7 +79,7 @@ flowchart TB
     end
 
     subgraph brokerPods["CUBRID Broker Pods (separate Deployments)"]
-        brw["demo-broker-rw<br/>2 RW Broker Pods"]:::cubrid
+        brw["demo-broker-rw<br/>2 normally, 0 during quarantine"]:::cubrid
         bro["demo-broker-ro<br/>2 RO Broker Pods"]:::cubrid
     end
     subgraph dbMembers["StatefulSet demo: CUBRID Native HA members (runtime roles)"]
@@ -181,8 +181,8 @@ replication direction follows the elected CUBRID Master.
 - The `BrokerReady`, `WriteEndpointReady`, `ReadEndpointReady` and
   `RoutingReady` Conditions report Broker availability; they do not prove a
   client can run SQL ([README — Client endpoints](../../README.md#client-endpoints)).
-- `RoutingReady=False` does not close the write path today; see
-  [Failure and recovery](failure-recovery.md#planned-and-partial-behavior).
-- Traffic is not encrypted, and the database is created with an empty DBA
-  password in `v1alpha1`
+- `RoutingReady=False` alone does not establish write-path closure. Check RW Broker Pods and endpoints as described in
+  [Failure and recovery](failure-recovery.md#managed-write-quarantine).
+- Traffic is not encrypted, and the DBA password is empty by default. A cluster can supply a
+  [DBA password Secret](../operations/dba-password.md)
   ([Network access](../operations/network-access.md)).

@@ -45,6 +45,16 @@ this interface.
 
 ## Decision
 
+```mermaid
+sequenceDiagram
+    participant C as Controller
+    participant M as Instance Manager
+    participant D as Local CUBRID
+    C->>M: Request operation
+    M->>D: Run local CUBRID command
+    M-->>C: Return operation identity or outcome
+```
+
 Selected: **Option A — integrated process supervisor** in a thin
 derivative CUBRID 11.4 image.
 

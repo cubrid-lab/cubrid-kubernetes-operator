@@ -39,6 +39,13 @@ Grounded in CUBRID 11.4 + prior ADRs:
 
 ## Decision
 
+```mermaid
+flowchart TD
+    A["Inspect member identity and volume"] --> B{"Approved replacement and verified seed source?"}
+    B -->|Yes| C["Restore replacement and check HA catch-up"]
+    B -->|No| D["Hold suspicious storage for review"]
+```
+
 > Manage every member through an **explicit, durable, resumable
 > lifecycle**. A pod being `Running`, a PVC existing, or a replica-count
 > increase is **not** sufficient to mark a member usable. Seed/rebuild

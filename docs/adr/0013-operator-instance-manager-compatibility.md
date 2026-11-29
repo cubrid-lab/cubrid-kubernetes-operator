@@ -188,6 +188,13 @@ open one.
 
 ## Decision
 
+```mermaid
+flowchart TD
+    A["Read target manager capabilities"] --> B{"Fresh response confirms every required check?"}
+    B -->|Yes| C["Send the guarded operation"]
+    B -->|No| D["Hold operation and report missing evidence"]
+```
+
 1. **Supported combination until v0.1 is released:** only an Operator and an
    Instance Manager built and validated together from the same reviewed
    commit, each identified by an immutable digest. No other combination is
