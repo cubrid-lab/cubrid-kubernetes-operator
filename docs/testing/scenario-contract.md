@@ -1090,6 +1090,19 @@ reader can tell what to expect.
 
 A scenario with variants keeps these files below `<scenario-id>/<variant>/`.
 
+The tree names the files and where they go. It does not make every file
+required for every scenario. Three of them are not written everywhere:
+
+| File | Where a result has none |
+|---|---|
+| `timeline.jsonl` | Kind: S01, the three S14 results, and S10. VM lab: S10; the S11 variants `complete`, `missing-destination`, `denied-credentials`, `signature-mismatch`, `interrupted-upload`, `overlapping` and `graceful-stop`; the S12 variants `exact`, `tampered` and `wrong-target`, and both `graceful-stop` placements |
+| `history.jsonl` | S00 and S13, which run no workload client. On the VM lab no scenario keeps its own: the client operations that the runner keeps are in `LAB01/history.jsonl`, which the LAB01 result lists |
+| `data-check.json` | S00 and S13. On the VM lab, S11 `complete` has no data check; the other S11 variants, and S12 `tampered` and `wrong-target`, keep the source's check as `source-data-check.json` |
+
+This changes no result rule. `pass` still needs all required evidence
+([Results](#results)): the files the scenario's own section names, and for a
+v0.1 candidate those of the table below.
+
 ### Minimum evidence of each required result
 
 The table names, for each registered result a v0.1 candidate requires, the
@@ -2210,7 +2223,8 @@ nothing is left.
 
 S00–S15 identify scenario families. See [candidate acceptance](#v01-candidate-acceptance--2026-11-21-decision) for the required variants, repeated-fault coverage and former-primary rejoin scope. Each diagram summarizes the scenario. The detailed expectations and evidence below it determine the verdict. Every
 scenario that candidate acceptance requires needs the evidence listed in
-[Evidence](#evidence); a scenario adds to that list where it needs more.
+[Evidence](#evidence), except a file that section says the result has none of;
+a scenario adds to that list where it needs more.
 
 ### S00: install and single-database smoke test
 
