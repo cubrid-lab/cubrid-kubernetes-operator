@@ -11,13 +11,14 @@
 #            finds and resumes it.
 #            resume: the one draft of TAG for EXPECTED_SHA an earlier attempt
 #            left. Its notes are replaced, and it is set to a full release
-#            that becomes the latest, as a created draft is.
+#            (not a prerelease), as a created draft is.
 #            Then every file already on the draft is deleted, every file in
 #            ASSET_DIR is uploaded, and the draft is checked as below.
 #   publish  the version check must answer resume: the draft, no tag and no
 #            published release. The draft is checked again and the tag must
-#            still be absent; only then is it marked published, which makes
-#            GitHub create the tag at EXPECTED_SHA. The tag must then point at
+#            still be absent; only then is it marked published, and asked to
+#            become the latest release, which makes GitHub create the tag at
+#            EXPECTED_SHA. The tag must then point at
 #            EXPECTED_SHA, and the published release must hold exactly the
 #            verified files.
 # The draft check: the release is still a draft of TAG targeting
@@ -235,13 +236,11 @@ if [ "$mode" = draft ]; then
       ;;
     resume)
       id=$(find_draft)
-      # Another token may have made this draft as a prerelease or as not the
-      # latest release. Reset both to what the POST above gets by GitHub's
-      # defaults: a full release (boolean false) that becomes the latest
-      # (the string "true").
+      # Another token may have made this draft as a prerelease. Reset it to
+      # a full release, as the POST above gets by GitHub's default.
       code=$(call PATCH "$API_URL/repos/$REPOSITORY/releases/$id" \
         --data-binary "$(jq -n --arg tag "$TAG" --rawfile body "$NOTES_FILE" \
-          '{name: $tag, body: $body, prerelease: false, make_latest: "true"}')")
+          '{name: $tag, body: $body, prerelease: false}')")
       if [ "$code" != 200 ] || ! jq -e '.draft == true' "$work/body" > /dev/null 2>&1; then
         fail "Could not update the notes of the draft $id of $TAG (answered $code): $(detail)"
       fi
@@ -288,8 +287,12 @@ code=$(call GET "$API_URL/repos/$REPOSITORY/git/ref/tags/$TAG")
 if [ "$code" != 404 ] || [ "$(jq -r '.message? // empty' "$work/body" 2> /dev/null)" != "Not Found" ]; then
   fail "Tag $TAG appeared or could not be checked just before publication (answered $code); nothing was published"
 fi
+# make_latest is a string ("true", "false" or "legacy"). It is sent here,
+# with the publication, because a value set on a draft most likely does not
+# carry over; "true" is also GitHub's default for a newly published release.
 code=$(call PATCH "$API_URL/repos/$REPOSITORY/releases/$id" \
-  --data-binary "$(jq -n --arg tag "$TAG" --arg sha "$EXPECTED_SHA" '{tag_name: $tag, target_commitish: $sha, draft: false}')")
+  --data-binary "$(jq -n --arg tag "$TAG" --arg sha "$EXPECTED_SHA" \
+    '{tag_name: $tag, target_commitish: $sha, draft: false, make_latest: "true"}')")
 if [ "$code" != 200 ]; then
   # The answer may be lost after GitHub applied it; what GitHub now shows
   # decides.

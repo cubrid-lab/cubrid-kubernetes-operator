@@ -55,6 +55,7 @@ type step struct {
 	WorkingDirectory string            `yaml:"working-directory"`
 	Name             string            `yaml:"name"`
 	If               string            `yaml:"if"`
+	ContinueOnError  any               `yaml:"continue-on-error"`
 	Uses             string            `yaml:"uses"`
 	Run              string            `yaml:"run"`
 	With             map[string]any    `yaml:"with"`

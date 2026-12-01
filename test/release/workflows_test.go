@@ -477,8 +477,10 @@ func TestPublishRequiresAProtectedEnvironment(t *testing.T) {
 // App, or an unset variable, stops the job before the token is used. A key
 // of the wrong App stored under the expected secret name still mints a
 // token, so the secret name alone does not prove the App (security review
-// of #1164).
-func checkAppSlug(t *testing.T, steps []step, tokenID, expectedVar string) step {
+// of #1164). A failed check must stop the job: the check has no
+// continue-on-error, and every later step that uses the token runs only
+// under the condition usesIf, never after a failure.
+func checkAppSlug(t *testing.T, steps []step, tokenID, expectedVar, usesIf string) step {
 	t.Helper()
 	token := -1
 	for k, s := range steps {
@@ -493,6 +495,25 @@ func checkAppSlug(t *testing.T, steps []step, tokenID, expectedVar string) step 
 	if check.Env["APP_SLUG"] != "${{ steps."+tokenID+".outputs.app-slug }}" ||
 		check.Env["EXPECTED_APP_SLUG"] != "${{ vars."+expectedVar+" }}" {
 		t.Fatalf("the step after the App token step does not compare its App slug with %s: %+v", expectedVar, check)
+	}
+	if check.ContinueOnError != nil {
+		t.Errorf("the App check has continue-on-error %v; a failed check would not stop the job", check.ContinueOnError)
+	}
+	uses := "steps." + tokenID + ".outputs.token"
+	users := 0
+	for _, s := range steps[token+2:] {
+		raw, _ := yaml.Marshal(s)
+		if !strings.Contains(string(raw), uses) {
+			continue
+		}
+		users++
+		if s.If != usesIf || s.ContinueOnError != nil {
+			t.Errorf("step %q uses the token with if %q and continue-on-error %v; want if %q only",
+				s.Name, s.If, s.ContinueOnError, usesIf)
+		}
+	}
+	if users == 0 {
+		t.Errorf("no step after the App check uses %s", uses)
 	}
 	const slug = "cubrid-release"
 	for _, c := range []struct {
@@ -519,8 +540,9 @@ func checkAppSlug(t *testing.T, steps []step, tokenID, expectedVar string) step 
 func TestReleasePleaseChecksTheAppOfItsToken(t *testing.T) {
 	_, wf := readWorkflow(t, "release-please.yml")
 	steps := wf.Jobs["release-pr"].Steps
-	check := checkAppSlug(t, steps, "token", "RELEASE_PR_APP_SLUG")
-	if check.If != "steps.app.outputs.ready == 'true'" {
+	const ready = "steps.app.outputs.ready == 'true'"
+	check := checkAppSlug(t, steps, "token", "RELEASE_PR_APP_SLUG", ready)
+	if check.If != ready {
 		t.Errorf("the App check runs if %q; want only when the token was minted", check.If)
 	}
 }
@@ -530,7 +552,7 @@ func TestReleasePleaseChecksTheAppOfItsToken(t *testing.T) {
 func TestPublishChecksTheAppOfItsToken(t *testing.T) {
 	_, wf := readWorkflow(t, "publish.yml")
 	steps := wf.Jobs["publish-production"].Steps
-	check := checkAppSlug(t, steps, "app", "RELEASE_APP_SLUG")
+	check := checkAppSlug(t, steps, "app", "RELEASE_APP_SLUG", "")
 	if check.If != "" {
 		t.Errorf("the App check runs only if %q", check.If)
 	}

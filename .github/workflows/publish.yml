@@ -257,7 +257,9 @@ jobs:
 
       # A key of another App stored under the publishing secret names still
       # mints a token. Before the token is used, it must belong to the App
-      # named by the production environment variable RELEASE_APP_SLUG.
+      # named by the production environment variable RELEASE_APP_SLUG. This
+      # catches a key stored under the wrong names; it is not a boundary
+      # against workflow code (docs/testing/release-version-check.md).
       - name: Check that the token belongs to the publishing App
         env:
           APP_SLUG: ${{ steps.app.outputs.app-slug }}

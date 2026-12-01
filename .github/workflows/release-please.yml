@@ -88,7 +88,9 @@ jobs:
       # A key of another App stored under the release-PR secret names still
       # mints a token; the publishing App's could create release tags. Use
       # the token only if it belongs to the App named by the release-pr
-      # environment variable RELEASE_PR_APP_SLUG.
+      # environment variable RELEASE_PR_APP_SLUG. This catches a key stored
+      # under the wrong names; it does not stop code merged to main from
+      # skipping it (docs/testing/release-version-check.md).
       - name: Check that the token belongs to the release-PR App
         if: steps.app.outputs.ready == 'true'
         env:

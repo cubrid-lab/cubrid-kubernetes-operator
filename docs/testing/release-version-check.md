@@ -300,7 +300,12 @@ this order, and a failure stops every later step:
       image digests;
    6. publishes it with `hack/release-publish.sh publish`, only after the
       draft is checked again and the version's tag is confirmed absent right
-      before the publishing request; publishing makes GitHub create the
+      before the publishing request, which also sends `make_latest: "true"`
+      (GitHub's default for a newly published release; a value set on the
+      draft most likely does not carry over). As before, every version is
+      published as a full release that becomes the latest, a patch of an
+      older line or a tag with a suffix such as `-rc.1` included. Publishing
+      makes GitHub create the
       tag at the commit, which is then required, and the published release
       must still hold exactly the verified files;
    7. moves the release PR's label from `autorelease: pending` to
@@ -314,7 +319,7 @@ this order, and a failure stops every later step:
 | A failure before the images were pushed | Starts over; nothing was written |
 | Some images were pushed | Pushes only the missing ones; a tag that already holds the verified digest is left alone |
 | An image tag holds other bytes | Refused before anything is pushed; a maintainer decides |
-| The draft is missing a file, or the answer to its creation was lost | Resumes the one draft for this commit, replaces its notes and files, sets it to a full release that becomes the latest, and checks it again; never creates a second draft |
+| The draft is missing a file, or the answer to its creation was lost | Resumes the one draft for this commit, replaces its notes and files, sets it to a full release (not a prerelease), and checks it again; never creates a second draft |
 | A draft file differs from the verified one | Not published; the rerun replaces the draft's files |
 | The answer to the publication was lost | The step decides from what GitHub then shows: a published release whose tag points at the commit |
 | The version is already published, or its tag exists | Refused before anything is written; nothing is overwritten |
@@ -379,10 +384,20 @@ these together:
   cannot create a release tag. Only the publishing App, whose key lives
   only in `production`, may. *Release PR* refuses to run if the publishing
   key is visible to it, and `release-commit` refuses to run if either key
-  is a repository or organization secret. A key stored under the other
-  App's secret names still mints a token, so each job also compares the
-  slug of the App that minted its token with the App its environment
-  variable names, and stops on a difference or a missing variable.
+  is a repository or organization secret.
+- **A check of the App behind each token.** A key stored under the other
+  App's secret names still mints a token. Each job therefore compares the
+  slug of the App that minted its token (the `app-slug` output) with the
+  App its variable names, and stops on a difference or a missing variable.
+  This catches an admin putting a key under the wrong App's secret names:
+  the next run of the workflow fails. It is not a boundary against code.
+  The check runs inside the workflow, after the token is minted (GitHub
+  revokes the token at the end of the job), so a change merged to `main`
+  can leave it out of a workflow, or add a workflow that runs in
+  `release-pr` and uses a wrongly placed key without it. Keeping each key
+  in its own environment is the admin's control. The variables are read
+  as `vars.*`, which falls back to a repository or organization variable
+  of the same name when the environment has none.
 - **A `v*` tag ruleset** that blocks creating, updating and deleting tags
   matching `v*` for everyone except the publishing App (its only bypass
   actor). A token without that bypass, such as a branch workflow's
@@ -459,10 +474,10 @@ files and tags: a first draft and publication; a failed upload, after which
 publication is refused and the rerun resumes the same draft; a lost answer to
 the draft's creation and to the publication; a published release, a tag
 without a release and a draft for another commit, each refused without a
-write; a draft for this commit left by another token as a prerelease
-that is not to become the latest, which the rerun resets to a full release
-that becomes the latest; a draft file changed after the check; a tag that
-appears right
+write; a draft for this commit left by another token as a prerelease,
+which the rerun resets to a full release, and whose publishing request asks
+for it to become the latest; a draft file changed after the check; a tag
+that appears right
 before publication; a published file that is not the verified one; and
 files that do not match `SHA256SUMS`. It runs `hack/release-push-images.sh`
 against a stand-in registry and a stand-in skopeo: a push that fails after
@@ -497,6 +512,7 @@ Not shown by these tests or by the dry run: the real GitHub API's answers to
 the draft, upload and publication requests; that publishing a draft creates
 the tag at its target commit on this repository; the tag ruleset and
 immutable releases in effect; a push to GHCR; the App token and the
-`app-slug` it reports for the real Apps; and
+`app-slug` it reports for the real Apps; how the real API treats
+`prerelease` on a draft and `make_latest` on the publishing request; and
 release-please opening the release PR. The first real publication is the
 first observation of these.
