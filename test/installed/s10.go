@@ -17,6 +17,7 @@ limitations under the License.
 package installed
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,7 @@ import (
 	databasev1alpha1 "github.com/cubrid-lab/cubrid-kubernetes-operator/api/v1alpha1"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/faults"
+	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/sqlcheck"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/workload"
 )
 
@@ -53,6 +55,13 @@ const (
 	s10RecordFile       = "S10/record.json"
 	s10ListingFile      = "S10/new-volume-before-rebuild.txt"
 	s10DataCheckFile    = "S10/data-check.json"
+	// s10HealthFile is the observation of whether the rebuilt member was
+	// reported healthy before its data matched, one step per line
+	// (faults.RebuildHealthStep).
+	s10HealthFile = "S10/rebuilt-member-health.jsonl"
+	// s10HealthClient writes the comparison rows of that observation through
+	// the read-write Service.
+	s10HealthClient = "s10hc"
 	// s10Client writes through the read-write Service from before the
 	// rebuild request until the rebuilt member answers as a slave again.
 	s10Client = "s10rb"
@@ -211,6 +220,15 @@ type s10Record struct {
 	// removal failed.
 	ReleaseTokenRemovedAt   *time.Time `json:"releaseTokenRemovedByRun,omitempty"`
 	ReleaseTokenRemoveError string     `json:"releaseTokenRemoveError,omitempty"`
+	// Health is the verdict of the observation of whether the Operator
+	// reported the rebuilt member healthy before its data matched, PodReady
+	// that of the same observation for its Pod's readiness, which is
+	// informational: the Pod is Ready while the restored member catches up,
+	// by design. HealthNotKept is why the observation could not be written
+	// to the evidence, when it could not.
+	Health        *faults.RebuildHealthVerdict `json:"rebuiltMemberHealth,omitempty"`
+	PodReady      *faults.RebuildHealthVerdict `json:"informationalPodReady,omitempty"`
+	HealthNotKept string                       `json:"rebuiltMemberHealthNotKept,omitempty"`
 	// releaseToken is the last release token the run set; it is never
 	// written to the evidence.
 	releaseToken string
@@ -271,7 +289,9 @@ func (c HAConfig) validateS10() error {
 func s10Measurements() map[string]any {
 	m := map[string]any{"requestNamingMasterRefused": s10NotObserved,
 		"requestWithWrongTokenIgnored":                s10NotObserved,
-		"rebuiltMemberReportedHealthyBeforeDataMatch": s10NotObserved}
+		"rebuiltMemberReportedHealthyBeforeDataMatch": s10NotObserved,
+		"informationalPodReadyBeforeDataMatch":        s10NotObserved,
+		"comparisonRowSeenAbsentOnRebuiltMember":      evidence.Unknown}
 	for _, name := range []string{"newVolumeBeforeRebuild", "offerPublishedAfterLoss", "rebuildRequestedToCompleted",
 		"rebuildRequestedToAllRowsChecked", "writeQuarantineReleasedManually", "rebuiltMemberApplierFailCount",
 		"rowsOnRebuiltMember", "acknowledgedMissing", "insertsAcknowledgedWhileRebuildRan",
@@ -314,10 +334,19 @@ func (h *haRun) runS10(ctx context.Context) (result evidence.Scenario) {
 	result = evidence.Scenario{ID: s10ID, Result: evidence.Fail, NeverEvents: []string{}}
 	measured := s10Measurements()
 	rec := s10Record{ClaimsBefore: map[string]s10Claim{}, WriteTimes: s10WriteTimes}
+	health := &s10Health{}
 	defer func() {
+		// A report before the data matched fails S10 whenever the run
+		// ended: it is an outcome that must never happen.
+		if violation := h.finishS10Health(health, &rec, measured); violation != "" {
+			result.NeverEvents = append(result.NeverEvents, violation)
+			if result.Result != evidence.Fail {
+				result.Result, result.Reason = evidence.Fail, violation
+			}
+		}
 		if rec.ClientStarted && !rec.ClientStopped {
 			// A client left writing would change the rows after the verdict.
-			err := h.stopBackgroundClients(ctx, []string{s10Client})
+			err := h.stopBackgroundClients(ctx, []string{s10Client, s10HealthClient})
 			rec.ClientStopped = err == nil
 			if err != nil && result.Result == evidence.Pass {
 				result.Result, result.Reason = evidence.Fail, "stop the client: "+err.Error()
@@ -390,6 +419,12 @@ func (h *haRun) runS10(ctx context.Context) (result evidence.Scenario) {
 		return end(evidence.Blocked, "start the client: %v", err)
 	}
 	rec.ClientStarted = true
+	// The first comparison row, the first listing and the first health
+	// reading come before the request.
+	if health.observer, err = h.startS10Health(ctx, &rec); err != nil {
+		return end(evidence.Blocked, "start the observation of whether %s is reported healthy before its data "+
+			"matches: %v", member, err)
+	}
 	value := member + ":" + token
 	if rec.Offer.FormerPrimary {
 		// Only the last resolved primary needs its source named; a slave
@@ -426,7 +461,7 @@ func (h *haRun) runS10(ctx context.Context) (result evidence.Scenario) {
 	cleaned := true
 	result.CleanupSucceeded = &cleaned
 
-	r, reason := h.judgeS10(ctx, &rec, &result, measured, requested, done)
+	r, reason := h.judgeS10(ctx, &rec, &result, measured, requested, done, health)
 	return end(r, "%s", reason)
 }
 
@@ -438,13 +473,20 @@ func (h *haRun) runS10(ctx context.Context) (result evidence.Scenario) {
 // could not be made blocks it; otherwise rebuild_limit judges it, and a pass
 // needs the fault confirmed and an insert acknowledged while the rebuild ran.
 func (h *haRun) judgeS10(ctx context.Context, rec *s10Record, result *evidence.Scenario, measured map[string]any,
-	requested time.Time, done *databasev1alpha1.MemberRebuild) (evidence.Result, string) {
+	requested time.Time, done *databasev1alpha1.MemberRebuild, health *s10Health) (evidence.Result, string) {
 	member := rec.Member
-	if err := h.stopBackgroundClients(ctx, []string{s10Client}); err != nil {
+	if violation := h.finishS10Health(health, rec, measured); violation != "" {
+		result.NeverEvents = append(result.NeverEvents, violation)
+	}
+	// The comparison client is stopped too: a write whose step was given up
+	// may still run, and must not insert after its history is read.
+	if err := h.stopBackgroundClients(ctx, []string{s10Client, s10HealthClient}); err != nil {
 		return evidence.Fail, "stop the client: " + err.Error()
 	}
 	rec.ClientStopped = true
-	answers, err := h.collectBackgroundClients(ctx, []string{s10Client}, requested)
+	// The comparison client's rows join the run's history, so that the data
+	// check below applies the data rules to them as well.
+	answers, err := h.collectBackgroundClients(ctx, []string{s10Client, s10HealthClient}, requested)
 	if err != nil {
 		return evidence.Blocked, "collect the client: " + err.Error()
 	}
@@ -509,10 +551,16 @@ func (h *haRun) judgeS10(ctx context.Context, rec *s10Record, result *evidence.S
 	case during[workload.Acknowledged] == 0:
 		return evidence.Blocked, "no insert was acknowledged while the rebuild ran, so the data check " +
 			"includes no row written during it"
+	case rec.HealthNotKept != "":
+		return evidence.Blocked, "whether " + member + " was reported healthy before its data matched is not " +
+			"confirmed: the observation was not kept as evidence: " + rec.HealthNotKept
+	case health.verdict.Result != evidence.Pass:
+		return evidence.Blocked, "whether " + member + " was reported healthy before its data matched was not " +
+			"observed: " + cmp.Or(health.verdict.Reason, "no observation was judged")
 	}
 	return evidence.Pass, fmt.Sprintf("%s was rebuilt from %s on a new empty claim within rebuild_limit; the data rules "+
-		"held on every member and both Services, its applier has no failure, and no other member's claim was "+
-		"replaced", member, rec.Master)
+		"held on every member and both Services, its applier has no failure, no other member's claim was "+
+		"replaced, and it was first reported healthy once it held every comparison row", member, rec.Master)
 }
 
 // s10Unconfirmed is a fault the run could not confirm: the claim or the Pod
@@ -1060,6 +1108,112 @@ func (h *haRun) s10FailCount(ctx context.Context, member, master string) (int, e
 		return 0, fmt.Errorf("no fail count in the output of applyinfo on %s: %q", member, out)
 	}
 	return strconv.Atoi(m[1])
+}
+
+// s10Health is the observation of whether the Operator reported the rebuilt
+// member healthy before its data matched, once started, and its verdict once
+// it ended.
+type s10Health struct {
+	observer *faults.RebuildHealthObserver
+	ended    bool
+	verdict  faults.RebuildHealthVerdict
+}
+
+// startS10Health starts the observation of the rebuilt member's health:
+// comparison rows written by s10HealthClient through the read-write Service,
+// listings of the member's database directory, reads of its rows on the
+// member and health readings of its Pod, claim and the cluster, one step
+// after another (faults.JudgeRebuildHealth). It runs in its own goroutine
+// and only reads, apart from the comparison rows; it records nothing into
+// the run's record, which the run's own goroutine writes.
+func (h *haRun) startS10Health(ctx context.Context, rec *s10Record) (*faults.RebuildHealthObserver, error) {
+	if _, err := h.clientRun(ctx, "touch /tmp/"+s10HealthClient+".jsonl"); err != nil {
+		return nil, err
+	}
+	member := rec.Member
+	probe := faults.RebuildHealthProbe{
+		Write: func(ctx context.Context, seq int) ([]workload.Row, error) {
+			out, err := h.clientRun(ctx, faults.ComparisonWriteScript(s10HealthClient, seq))
+			rows, readErr := faults.AcknowledgedInserts(out)
+			return rows, errors.Join(err, readErr)
+		},
+		Listing: func(ctx context.Context) (string, error) {
+			return h.member(ctx, member, "sh", "-c", s10ListScript)
+		},
+		Rows: func(ctx context.Context) ([]workload.Row, error) {
+			// As csqlRead, a read whose output holds both errors of a lost
+			// session is made once more (#238), without recording it.
+			read := func(sql string) (string, error) {
+				out, err := h.member(ctx, member, "bash", "-c", csqlReadScript, databaseName, sql)
+				if err == nil && sqlcheck.SessionLost(out) {
+					return h.member(ctx, member, "bash", "-c", csqlReadScript, databaseName, sql)
+				}
+				return out, err
+			}
+			out, err := sqlcheck.Run(read, workload.LedgerQuery)
+			if err != nil {
+				return nil, err
+			}
+			values, err := sqlcheck.Values(out)
+			if err != nil {
+				return nil, err
+			}
+			return workload.ReadRows(strings.NewReader(strings.Join(values, "\n")))
+		},
+		Health: func(ctx context.Context) (faults.RebuildHealthReading, error) {
+			// The status's freshness is judged over its own read.
+			statusStart := time.Now().UTC()
+			cluster, err := h.s07OwnCluster(ctx)
+			if err != nil {
+				return faults.RebuildHealthReading{}, err
+			}
+			statusEnd := time.Now().UTC()
+			pod := &corev1.Pod{}
+			if err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: member}, pod); err != nil {
+				return faults.RebuildHealthReading{}, fmt.Errorf("read the Pod %s: %w", member, err)
+			}
+			claim, err := h.s10ReadClaim(ctx, member)
+			if err != nil {
+				return faults.RebuildHealthReading{}, err
+			}
+			reading := faults.RebuildHealthReadingOf(cluster, pod, claim.UID, member)
+			reading.StatusReadStart, reading.StatusReadEnd = statusStart, statusEnd
+			return reading, nil
+		},
+	}
+	return faults.StartRebuildHealthObserver(ctx, probe, h.cfg.Poll), nil
+}
+
+// finishS10Health ends the observation once, keeps its steps as evidence and
+// judges them against the Pod and claim the member was rebuilt on. It returns
+// the event that must never happen when the Operator reported the member
+// healthy before its data matched, and "" otherwise.
+func (h *haRun) finishS10Health(health *s10Health, rec *s10Record, measured map[string]any) string {
+	if health.observer == nil || health.ended {
+		return ""
+	}
+	health.ended = true
+	steps := health.observer.Stop()
+	if err := h.write(s10HealthFile, faults.RebuildHealthLines(steps)); err != nil {
+		rec.HealthNotKept = err.Error()
+	}
+	claim := ""
+	if rec.NewClaim != nil {
+		claim = rec.NewClaim.UID
+	}
+	health.verdict = faults.JudgeRebuildHealth(steps, rec.NewPodUID, claim, faults.OperatorReport)
+	podReady := faults.JudgeRebuildHealth(steps, rec.NewPodUID, claim, faults.PodReadiness)
+	rec.Health, rec.PodReady = &health.verdict, &podReady
+	measured["rebuiltMemberReportedHealthyBeforeDataMatch"] = health.verdict.Measurement()
+	// Informational: the Pod is Ready as soon as the restored member answers
+	// as a slave, while it may still catch up, by design.
+	measured["informationalPodReadyBeforeDataMatch"] = podReady.Measurement()
+	measured["comparisonRowSeenAbsentOnRebuiltMember"] = health.verdict.ComparisonRowSeenAbsent
+	if health.verdict.Result != evidence.Fail {
+		return ""
+	}
+	return "the rebuilt member " + rec.Member + " was reported healthy before its data matched: " +
+		health.verdict.Reason
 }
 
 // s10OtherClaims reads again the claims of the members that were not

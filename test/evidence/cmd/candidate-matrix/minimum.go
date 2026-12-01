@@ -59,7 +59,7 @@ var minimumEvidence = map[string][]string{
 		"conditions.jsonl", "agreement.txt"),
 	// The Kind member rebuild step writes S10 under member-rebuild/.
 	"ha-pvc-loss-rebuild": {"member-rebuild/history.jsonl", "member-rebuild/data-check.json",
-		"member-rebuild/new-volume-before-rebuild.txt"},
+		"member-rebuild/new-volume-before-rebuild.txt", "member-rebuild/rebuilt-member-health.jsonl"},
 	"cluster-deletion-retention-retain": {"S13/retain/record.json", "S13/retain/timeline.jsonl"},
 	"cluster-deletion-retention-delete": {"S13/delete/record.json", "S13/delete/timeline.jsonl"},
 	"instance-manager-access-and-secret-protection": {"S14/history.jsonl", "S14/data-check.json",
@@ -87,7 +87,8 @@ var minimumEvidence = map[string][]string{
 		"data-check.json"),
 	higherRankKey: labFault("S07/higher-rank-isolated", "cut.json", "timeline.jsonl",
 		"data-check.json"),
-	"installed-ha-pvc-loss-rebuild":        labFault("S10", "new-volume-before-rebuild.txt", "data-check.json"),
+	"installed-ha-pvc-loss-rebuild": labFault("S10", "new-volume-before-rebuild.txt", "data-check.json",
+		"rebuilt-member-health.jsonl"),
 	"installed-backup-complete":            labFault("S11/complete", "manifest.json"),
 	"installed-backup-missing-destination": labFault("S11/missing-destination", sourceDataCheck),
 	"installed-backup-denied-credentials":  labFault("S11/denied-credentials", sourceDataCheck),

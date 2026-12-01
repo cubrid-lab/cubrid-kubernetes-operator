@@ -2488,7 +2488,11 @@ What the run does:
 6. A client, `s10rb`, starts writing through `<cluster>-rw` in the
    background, and the run sets `database.cubrid.io/rebuild-member` to
    `<member>:<token>` (with `:<source>` for an offer with `formerPrimary`)
-   on its own cluster, the patch naming the cluster's UID.
+   on its own cluster, the patch naming the cluster's UID. Right before the
+   request the run starts the observation of the rebuilt member's health
+   described [below](#whether-the-rebuilt-member-is-reported-healthy-before-its-data-matches);
+   its first comparison row, listing and health reading come before the
+   request.
 7. The rebuild recorded in `status.lastMemberRebuild` under that token must
    end `Completed` within the wait above and name the target, the master as its
    source and the new claim. A rebuild that names the master is recorded as
@@ -2516,12 +2520,124 @@ What the run does:
     the claims of the master and the other slave must keep their UIDs. A
     claim with another UID is an outcome that must never happen.
 11. S10 is then judged by `rebuild_limit`. With it set and not exceeded,
-    S10 is still `blocked` when the fault was not confirmed or no insert was
-    acknowledged while the rebuild ran.
+    S10 is still `blocked` when the fault was not confirmed, no insert was
+    acknowledged while the rebuild ran, or the observation below was not
+    kept or did not show when the member was first reported healthy.
 
 A run that ends, for example at its `-timeout`, before S10 is judged leaves
 it blocked, not failed, unless an outcome that must never happen was already
 seen. The client is stopped in every case.
+
+### Whether the rebuilt member is reported healthy before its data matches
+
+The contract forbids reporting the rebuilt member healthy before its data
+matches. From right before the request until two cycles after the member
+answers as a slave again (step 8), one goroutine of the run takes the steps
+below in turn, each within 20 seconds, so their order is the order in which
+they happened. It ends with one more read of the member's rows and a health
+reading, so that a report of the member as healthy in the last cycle is
+still followed by a read of its rows. A cycle starts `-poll` after the previous one ended, so the
+time between two readings is the length of a cycle plus `-poll`.
+
+- **write:** the client `s10hc` writes one row through `<cluster>-rw`, and
+  the run waits for the answer. It writes in every cycle until a listing has
+  shown the member's database, so also after a listing that failed. The
+  client's history goes into its own file in the workload client. Its
+  process is stopped before that history is read, with `s10rb`'s, into
+  `LAB01/history.jsonl`, so no write inserts after the read and the data
+  check covers these rows too;
+- **listing:** in the same cycles, the read-only listing of the member's
+  database directory of step 3. Once it shows the database, no more rows
+  are written or listings made;
+- **rows:** the member's ledger rows, read with `csql` on the member, unless
+  it was just listed without its database;
+- **health:** the member's Pod, its data claim and the cluster's status.
+
+A **comparison row** is one acknowledged before a listing that showed the
+member without any database. It was committed on the master before the
+restore completed, so it is below the catch-up target the Operator reads
+after the restore (the source's log end), and the member must hold it before
+it is released. A row acknowledged later may still be on its way, as on any
+slave; the data check judges it. Ledger rows are only inserted, so a read of
+the member's rows that ended before a health reading shows what it held then,
+and a read that started after the reading shows what it lacked then.
+
+The **health signal** judged is the Operator's report of the member
+(`faults.OperatorReport`). The status must be fresh by the reader rule of
+[Freshness](../observability.md#freshness), as for the Conditions of #92. In
+it, `status.instances` has the member as a ready slave with no
+`unfinishedDatabase` entry, whatever that entry's state, and
+`status.memberRebuild` does not name it.
+
+The status was answered at some time during its read, which is not known
+more precisely, so the run takes the strictest end of the read for each
+bound:
+
+- its `lastObservedTime` must be at most 60 seconds (plus one second for
+  times kept in whole seconds) before the end of the read, the oldest the
+  status can have been;
+- it must be no more than 5 seconds after the start of the read, the
+  furthest ahead it can have been. This is the clock skew the lab observer
+  tolerates (`test/observer`).
+
+Exactly at either bound counts as fresh. A failed reading says nothing.
+
+A reading whose status is stale or dated too far ahead still counts against
+the member in one way. If its status shows the member healthy, the Operator
+wrote that before the run read it, so a later read of the rows that lacks a
+comparison row still fails S10. When the first reading showing the member
+healthy is such a reading, it is not known when that report began, and the
+observation is not observed. A reading that is not fresh never counts as the
+last not-healthy reading either, so a pass can only get harder, never easier.
+
+The readiness of the member's Pod and the cluster's `Ready`, `HAReady` and
+`ReplicationHealthy` are recorded in each reading and decide nothing. The
+Pod's readiness is the Instance Manager's `/readyz`, true as soon as the
+member's server holds a slave role. A restored member joins HA as a slave
+while it still catches up ([Rebuilding a member](../observability.md#rebuilding-a-member)),
+so its Pod is expected to be Ready before its data matches, by design.
+`informationalPodReadyBeforeDataMatch` measures this, judged as below: `true`
+there is expected and is not an outcome that must never happen.
+
+The observation (`faults.JudgeRebuildHealth`):
+
+- **fails S10**, with an outcome that must never happen, when a reading
+  reported the member healthy and a read of its rows that started after it
+  lacked a comparison row or held it with other values, with the member's
+  Pod and claim UIDs the rebuilt ones in the readings around that read;
+- **passes** when the first reading that reported the member healthy
+  followed one that reported it not healthy, and a read of its rows held
+  every comparison row and ended before that not-healthy reading started. It
+  must be the latest successful read that started after the last comparison
+  row was acknowledged. The rows were then on the member while it was still
+  reported not healthy;
+- **is not observed**, and blocks a pass of S10, in every other case: no
+  reading that could say, no healthy reading, a first reading that was
+  already healthy, no comparison row, a reading with another Pod or claim
+  UID, or no such read before the last not-healthy reading. Such a read that
+  lacked a row blocks too, when no later read shows the row still absent
+  once the member was reported healthy. A read that found every row only
+  between the last not-healthy and the first healthy reading also blocks.
+
+A pass shows that, when the Operator was first seen reporting the member
+healthy, the member had already held every comparison row while it was still
+reported not healthy. It does not show anything about:
+
+- a report that began and ended between two readings before the last
+  not-healthy one;
+- rows acknowledged after the member was last listed without its database;
+- the Pod's readiness or the cluster's Conditions;
+- a change of master during the rebuild, which fails S10 by itself.
+
+It also does not show that the member caught up at all: the comparison rows
+may all have been in the restored copy already. The verdict records whether a
+successful read of the member's rows ever lacked a comparison row
+(`comparisonRowSeenAbsentOnRebuiltMember`). Only when it is `true` did the
+observation cover a catch-up; a pass with it `false` is no evidence of one.
+
+Each step is kept in `S10/rebuilt-member-health.jsonl`, and the verdicts in
+`S10/record.json` (`rebuiltMemberHealth`, `informationalPodReady`). A file
+that could not be written blocks a pass.
 
 S10 records the Kind step's measurements under the same names:
 `newVolumeBeforeRebuild`, `offerPublishedAfterLoss`,
@@ -2532,9 +2648,13 @@ failed and with an unknown outcome while the rebuild ran,
 `rebuildTargetWasMaster`, `otherMembersClaimsReplaced` and `masterMoved`.
 It does not send a request with a wrong token or one naming the master, as
 the Kind step does, so `requestWithWrongTokenIgnored` and
-`requestNamingMasterRefused` are `not observed`; neither is whether the
-rebuilt member was reported healthy before its data matched
-(`rebuiltMemberReportedHealthyBeforeDataMatch`). A restore into an unchanged
+`requestNamingMasterRefused` are `not observed`.
+`rebuiltMemberReportedHealthyBeforeDataMatch` is `true` when the observation
+above failed, `false` when it passed, and `not observed: <reason>`
+otherwise. `comparisonRowSeenAbsentOnRebuiltMember` is described above, and
+`informationalPodReadyBeforeDataMatch` takes the same values as
+`rebuiltMemberReportedHealthyBeforeDataMatch`, for the Pod's readiness, and
+judges nothing. A restore into an unchanged
 claim of a healthy member is only partly observed: the other claims keep
 their UIDs and pass the data check.
 
@@ -6277,8 +6397,10 @@ and S12 variant other than `complete` and `exact` only those under
   when the claim and Pod were deleted, the new claim, the listing's verdict,
   the released quarantine's generation, the offer and the rebuild without
   their tokens, when the target answered as a slave again and its applier's
-  fail count), `S10/new-volume-before-rebuild.txt` (the listing) and
-  `S10/data-check.json`. The client's operations are in
+  fail count, and the verdicts of the observation of its health),
+  `S10/new-volume-before-rebuild.txt` (the listing),
+  `S10/rebuilt-member-health.jsonl` (every step of that observation) and
+  `S10/data-check.json`. The operations of both clients are in
   `LAB01/history.jsonl`.
 - with `-soak-duration`, `SOAK/record.json` and one `SOAK/check-<n>.json`
   for each check, as [Soak](#soak) lists them. The clients' operations are in

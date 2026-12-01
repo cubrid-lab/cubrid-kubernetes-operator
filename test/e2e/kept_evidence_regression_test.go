@@ -38,14 +38,14 @@ const s10ListingFileForTest = "member-rebuild/new-volume-before-rebuild.txt"
 // keeps no file at all and is judged as before (#1182).
 func TestS10ListingNotKeptOnlyWhenTheRunKeepsEvidence(t *testing.T) {
 	useEvidenceDir(t, "")
-	if s10ListingNotKept("") {
+	if s10EvidenceNotKept("") {
 		t.Error("a run without an evidence directory reports the listing as not kept")
 	}
 	useEvidenceDir(t, t.TempDir())
-	if !s10ListingNotKept("") {
+	if !s10EvidenceNotKept("") {
 		t.Error("a run with an evidence directory whose listing was not written reports it as kept")
 	}
-	if s10ListingNotKept(s10ListingFileForTest) {
+	if s10EvidenceNotKept(s10ListingFileForTest) {
 		t.Error("a run that wrote the listing reports it as not kept")
 	}
 }
