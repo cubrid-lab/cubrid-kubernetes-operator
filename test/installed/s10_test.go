@@ -19,6 +19,7 @@ package installed
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -54,7 +55,30 @@ const (
 	testReleaseToken = "release-token-value"
 	testQuarantine   = "quarantine-generation-1"
 	testRebuildOp    = "rebuild-operation-1"
+	// testHealthClient and testHealthFile are the client that writes the
+	// comparison rows of the observation of the rebuilt member's health and
+	// the evidence file of that observation.
+	testHealthClient = "s10hc"
+	testHealthFile   = "S10/rebuilt-member-health.jsonl"
 )
+
+// comparisonWrite is what the comparison client prints for its write of
+// sequence number seq, acknowledged, and the row it wrote.
+func comparisonWrite(seq int) (string, workload.Row) {
+	at := time.Now().UTC()
+	row := workload.Row{OpID: fmt.Sprintf("%s-%06d", testHealthClient, seq), Client: testHealthClient, Seq: seq,
+		Amount: seq*13%1000 + 1, Note: fmt.Sprintf("%s-%d", testHealthClient, seq)}
+	lines := make([]string, 0, 2)
+	for _, e := range []workload.Event{
+		{T: at, Client: row.Client, Seq: seq, Op: workload.OpInsert, OpID: row.OpID, Endpoint: "rw",
+			Event: workload.Attempted, Amount: row.Amount, Note: row.Note},
+		{T: at, Client: row.Client, Seq: seq, Op: workload.OpInsert, OpID: row.OpID, Endpoint: "rw",
+			Event: workload.Acknowledged}} {
+		data, _ := json.Marshal(e)
+		lines = append(lines, string(data))
+	}
+	return strings.Join(lines, "\n") + "\n", row
+}
 
 func testS10Config(t *testing.T) HAConfig {
 	t.Helper()
@@ -110,6 +134,30 @@ type s10Fake struct {
 	podDeleteFails bool
 	// degraded keeps Degraded True after the rebuild ended.
 	degraded bool
+	// lagging makes the rebuilt member lack the first comparison row in
+	// every read of its rows until the comparison client's history is
+	// collected, although the Operator reports it healthy once the rebuild
+	// ended; the row is there for the data check.
+	lagging bool
+	// rowsFail fails every read of the rebuilt member's rows until the
+	// comparison client's history is collected.
+	rowsFail bool
+	// podReplacedAfter gives the rebuilt member another Pod when the rebuild
+	// ends.
+	podReplacedAfter bool
+	// staleStatus leaves status.lastObservedTime as LAB01 left it, more than
+	// a minute old.
+	staleStatus bool
+	// healthHistory is what the comparison client recorded, healthRows the
+	// rows it wrote, and healthWrites when each write came, as against the
+	// request (the index in requests when it came).
+	healthHistory string
+	healthRows    []workload.Row
+	healthWrites  []int
+	collected     bool
+	// podReplacedAgain says that podReplacedAfter has replaced the Pod, and
+	// listedHolds that a listing showed the restored database.
+	podReplacedAgain, listedHolds bool
 
 	member, master     string
 	accepted           time.Time
@@ -144,14 +192,75 @@ func newS10Fixture(t *testing.T, cfg HAConfig, master string) (*haFixture, *s10F
 			if pod != member {
 				t.Errorf("the new volume of %s listed on %s", member, pod)
 			}
-			return "directory: /var/lib/cubrid/databases, database: appdb\n" + fake.listing + "\n", nil, true
+			listing := fake.listing
+			if fake.finished {
+				// The restore put the database in place.
+				listing, fake.listedHolds = "verdict: holds-database", true
+			}
+			return "directory: /var/lib/cubrid/databases, database: appdb\n" + listing + "\n", nil, true
 		case strings.Contains(script, "applyinfo") && fake.finished:
 			return fmt.Sprintf(" *** Applied Info. *** \n Fail count : %d\n", fake.failCount), nil, true
 		}
 		return "", nil, false
 	}
+	f.clientHook = func(script string) (string, error, bool) {
+		switch {
+		case script == "touch /tmp/"+testHealthClient+".jsonl":
+			return "", nil, true
+		case !strings.HasPrefix(script, "CLIENT_ID="+testHealthClient+" "):
+			return "", nil, false
+		}
+		var seq int
+		if _, err := fmt.Sscanf(strings.SplitN(script, "START_SEQ=", 2)[1], "%d", &seq); err != nil {
+			t.Errorf("comparison write %q: %v", script, err)
+		}
+		history, row := comparisonWrite(seq)
+		f.mu.Lock()
+		f.rows = append(f.rows, row)
+		f.mu.Unlock()
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		fake.healthHistory += history
+		fake.healthRows = append(fake.healthRows, row)
+		fake.healthWrites = append(fake.healthWrites, len(fake.requests))
+		return history, nil, true
+	}
+	f.csqlHook = func(pod, sql string) (string, error, bool) {
+		fake.mu.Lock()
+		// The reads before the request are LAB01's and the checks of the
+		// starting state, which the knobs leave alone.
+		collected, rowsFail, lagging := fake.collected || len(fake.requests) == 0, fake.rowsFail, fake.lagging
+		var late workload.Row
+		if len(fake.healthRows) > 0 {
+			late = fake.healthRows[0]
+		}
+		fake.mu.Unlock()
+		if pod != member || !strings.Contains(sql, "FROM ledger") || collected {
+			return "", nil, false
+		}
+		if rowsFail {
+			return "", errors.New("csql: the server is not running"), true
+		}
+		if !lagging || late.OpID == "" {
+			return "", nil, false
+		}
+		f.mu.Lock()
+		rows := slices.DeleteFunc(slices.Clone(f.rows), func(r workload.Row) bool { return r == late })
+		f.mu.Unlock()
+		var b strings.Builder
+		b.WriteString("=== <Result of SELECT Command in Line 1> ===\n\n  v\n======\n")
+		for _, line := range jsonLines(rows) {
+			b.WriteString("  '" + line + "'\n")
+		}
+		return b.String(), nil, true
+	}
 	f.backgroundHistory = func(id string) string {
 		fake.mu.Lock()
+		if id == testHealthClient {
+			defer fake.mu.Unlock()
+			fake.collected = true
+			return fake.healthHistory
+		}
 		at := fake.acceptedAt().Add(2 * time.Second)
 		fake.mu.Unlock()
 		history, rows := backgroundWorkloadFrom(id, nil, at)
@@ -331,6 +440,37 @@ func (s *s10Fake) operator(t *testing.T) func(context.Context, client.WithWatch,
 				PodUID: s.member + "-new", ClaimUID: newClaim, VolumeName: "pv-new-" + s.member, Source: s.master,
 				Token: testOfferToken}}
 		}
+		if s.finished && s.podReplacedAfter && !s.podReplacedAgain {
+			s.podReplacedAgain = true
+			pod := &corev1.Pod{}
+			if err := c.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: s.member}, pod); err != nil {
+				return err
+			}
+			if err := c.Delete(ctx, pod); err != nil {
+				return err
+			}
+			pod.ResourceVersion, pod.UID = "", types.UID(s.member+"-later")
+			if err := c.Create(ctx, pod); err != nil {
+				return err
+			}
+		}
+		// Each read is a fresh observation, unless the knob keeps it stale;
+		// the emptied member gives no role until its rebuild ended.
+		observed := metav1.NewTime(time.Now().UTC())
+		if s.staleStatus {
+			observed = metav1.NewTime(observed.Add(-2 * time.Minute))
+		}
+		cluster.Status.LastObservedTime = &observed
+		for i := range cluster.Status.Instances {
+			if in := &cluster.Status.Instances[i]; in.Name == s.member {
+				in.Role, in.Ready = "", false
+				// The member answers as a slave only once its database is in
+				// place, as a listing of it shows.
+				if s.finished && s.listedHolds {
+					in.Role, in.Ready = databasev1alpha1.RoleSlave, true
+				}
+			}
+		}
 		return c.Update(ctx, cluster)
 	}
 }
@@ -451,13 +591,13 @@ func TestRunS10RebuildsASlaveAndIsBlockedWithoutRebuildLimit(t *testing.T) {
 		m["otherMembersClaimsReplaced"] != false || m["masterMoved"] != false ||
 		m["writeQuarantineReleasedManually"] != false || m["rebuiltMemberApplierFailCount"] != 0.0 ||
 		m["acknowledgedMissing"] != 0.0 || m["insertsAcknowledgedWhileRebuildRan"] == 0.0 ||
-		m["rebuiltMemberReportedHealthyBeforeDataMatch"] != s10NotObserved {
+		m["rebuiltMemberReportedHealthyBeforeDataMatch"] != false {
 		t.Errorf("S10 measurements = %v", m)
 	}
 	if s10.Operations == nil || s10.Operations.Acknowledged == 0 {
 		t.Errorf("S10 operations = %+v, want the client's", s10.Operations)
 	}
-	for _, file := range []string{s10RecordFile, s10ListingFile, s10DataCheckFile} {
+	for _, file := range []string{s10RecordFile, s10ListingFile, s10DataCheckFile, testHealthFile} {
 		if !slices.Contains(s10.Evidence, file) {
 			t.Errorf("S10 evidence = %v, want %s", s10.Evidence, file)
 		}
@@ -956,5 +1096,141 @@ func TestS10RebuildWaitCoversRebuildLimit(t *testing.T) {
 	}
 	if got := cfg.s10StepBounds() - unset; got != 30*time.Minute+s10RebuildMargin-s10RebuildBound {
 		t.Fatalf("step bounds grew by %s", got)
+	}
+}
+
+// healthSteps reads the evidence file of the observation of the rebuilt
+// member's health.
+func healthSteps(t *testing.T, dir string) []faults.RebuildHealthStep {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, testHealthFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var steps []faults.RebuildHealthStep
+	for line := range strings.Lines(string(data)) {
+		var s faults.RebuildHealthStep
+		if err := json.Unmarshal([]byte(line), &s); err != nil {
+			t.Fatalf("%s: %v in %q", testHealthFile, err, line)
+		}
+		steps = append(steps, s)
+	}
+	return steps
+}
+
+// Positive control: the Operator reports the rebuilt member healthy only once
+// it holds every comparison row. S10 passes, says the early report was not
+// seen, keeps every step of the observation as evidence, and puts the
+// comparison rows into the data check through the run's history. The first
+// comparison row was written before the rebuild was requested.
+func TestRunS10ObservesTheRebuiltMemberReportedHealthyOnlyAfterItsDataMatches(t *testing.T) {
+	cfg := testS10Config(t)
+	cfg.RebuildLimit = time.Hour
+	f, fake := newS10Fixture(t, cfg, testHAPrimary)
+	if err := f.runner.RunHA(t.Context(), cfg); err != nil {
+		t.Fatalf("RunHA() error = %v", err)
+	}
+	_, _, s10 := s10Scenarios(t, cfg.EvidenceDir)
+	if s10.Result != evidence.Pass || s10.Measurements["rebuiltMemberReportedHealthyBeforeDataMatch"] != false ||
+		!slices.Contains(s10.Evidence, testHealthFile) {
+		t.Fatalf("S10 = %+v, want a pass with the early report observed not to happen", s10)
+	}
+	if len(fake.healthWrites) == 0 || fake.healthWrites[0] != 0 {
+		t.Fatalf("comparison writes came after %v requests, want the first before the request", fake.healthWrites)
+	}
+	kinds := map[string]int{}
+	for _, s := range healthSteps(t, cfg.EvidenceDir) {
+		kinds[s.Kind]++
+	}
+	for _, kind := range []string{faults.HealthStepWrite, faults.HealthStepListing, faults.HealthStepRows,
+		faults.HealthStepHealth} {
+		if kinds[kind] == 0 {
+			t.Errorf("the observation has no %s step: %v", kind, kinds)
+		}
+	}
+	history, err := os.ReadFile(filepath.Join(cfg.EvidenceDir, haHistoryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(history), testHealthClient+"-000001") {
+		t.Fatal("the run's history lacks the first comparison row")
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.EvidenceDir, s10RecordFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"rebuiltMemberHealth"`) {
+		t.Fatalf("record = %s, want the verdict of the observation", data)
+	}
+}
+
+// Negative control: the Operator reports the rebuilt member healthy while it
+// still lacks a row acknowledged before it held any database. The row arrives
+// later, so the data check alone passes; S10 must fail with the event that
+// must never happen.
+func TestRunS10FailsWhenTheRebuiltMemberIsReportedHealthyBeforeItsDataMatches(t *testing.T) {
+	cfg := testS10Config(t)
+	cfg.RebuildLimit = time.Hour
+	f, fake := newS10Fixture(t, cfg, testHAPrimary)
+	fake.lagging = true
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() passed with the member reported healthy before its data matched")
+	}
+	_, _, s10 := s10Scenarios(t, cfg.EvidenceDir)
+	if s10.Result != evidence.Fail || len(s10.NeverEvents) != 1 ||
+		!strings.Contains(s10.NeverEvents[0], "reported healthy") ||
+		!strings.Contains(s10.NeverEvents[0], testHealthClient+"-000001") ||
+		s10.Measurements["rebuiltMemberReportedHealthyBeforeDataMatch"] != true ||
+		!slices.Contains(s10.Evidence, testHealthFile) {
+		t.Fatalf("S10 = %+v, want failed for the report before the data matched", s10)
+	}
+	if s10.Measurements["acknowledgedMissing"] != 0.0 {
+		t.Fatalf("S10 measurements = %v, want the data check to hold: the fail is the early report", s10.Measurements)
+	}
+}
+
+// What cannot show whether the rebuilt member was reported healthy before its
+// data matched leaves S10 blocked, never passed: no read of its rows, its Pod
+// replaced, a status the reader rule calls stale, or an observation that was
+// not kept as evidence.
+func TestRunS10IsBlockedWhenTheRebuiltMembersHealthIsNotObserved(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*haFixture, *s10Fake)
+		reason string
+	}{
+		{"rows not read", func(_ *haFixture, s *s10Fake) { s.rowsFail = true }, "no read of its rows"},
+		{"Pod replaced", func(_ *haFixture, s *s10Fake) { s.podReplacedAfter = true }, "changed"},
+		{"stale status", func(_ *haFixture, s *s10Fake) { s.staleStatus = true }, "could say"},
+		{"not kept", func(f *haFixture, _ *s10Fake) {
+			// A directory where the observation goes makes its write fail.
+			blocker := filepath.Join(f.cfg.EvidenceDir, testHealthFile, "in-the-way")
+			write := f.clientHook
+			f.clientHook = func(script string) (string, error, bool) {
+				if strings.Contains(script, "CLIENT_ID="+testHealthClient+" ") {
+					if err := os.MkdirAll(blocker, 0o750); err != nil {
+						t.Error(err)
+					}
+				}
+				return write(script)
+			}
+		}, "not kept"},
+	} {
+		cfg := testS10Config(t)
+		cfg.RebuildLimit = time.Hour
+		f, fake := newS10Fixture(t, cfg, testHAPrimary)
+		tc.change(f, fake)
+		if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+			t.Fatalf("%s: RunHA() passed", tc.name)
+		}
+		_, _, s10 := s10Scenarios(t, cfg.EvidenceDir)
+		// An observation that was made but not kept keeps its own
+		// measurement; the result is blocked all the same.
+		measured := fmt.Sprint(s10.Measurements["rebuiltMemberReportedHealthyBeforeDataMatch"])
+		if s10.Result != evidence.Blocked || !strings.Contains(s10.Reason, "reported healthy before its data matched") ||
+			!strings.Contains(s10.Reason, tc.reason) || len(s10.NeverEvents) != 0 ||
+			(tc.name != "not kept" && !strings.HasPrefix(measured, "not observed")) {
+			t.Errorf("%s: S10 = %+v, want blocked naming %q", tc.name, s10, tc.reason)
+		}
 	}
 }

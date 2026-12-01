@@ -1162,7 +1162,7 @@ required result's other files are not required either.
 | `broker-failure-recovery-all-rw-pods` | `S05/all-rw-brokers/history.jsonl`, `S05/all-rw-brokers/data-check.json`, `S05/all-rw-brokers/timeline.jsonl`, `S05/all-rw-brokers/conditions.jsonl`, `S05/all-rw-brokers/agreement.txt` |
 | `operator-failure-recovery-restart` | `S06/restart/history.jsonl`, `S06/restart/data-check.json`, `S06/restart/timeline.jsonl`, `S06/restart/roles.jsonl`, `S06/restart/conditions.jsonl`, `S06/restart/agreement.txt` |
 | `operator-failure-recovery-absent-during-failover` | `S06/absent-during-failover/history.jsonl`, `S06/absent-during-failover/data-check.json`, `S06/absent-during-failover/timeline.jsonl`, `S06/absent-during-failover/roles.jsonl`, `S06/absent-during-failover/conditions.jsonl`, `S06/absent-during-failover/agreement.txt` |
-| `ha-pvc-loss-rebuild` | `member-rebuild/history.jsonl`, `member-rebuild/data-check.json`, `member-rebuild/new-volume-before-rebuild.txt` |
+| `ha-pvc-loss-rebuild` | `member-rebuild/history.jsonl`, `member-rebuild/data-check.json`, `member-rebuild/new-volume-before-rebuild.txt`, `member-rebuild/rebuilt-member-health.jsonl` |
 | `cluster-deletion-retention-retain` | `S13/retain/record.json`, `S13/retain/timeline.jsonl` |
 | `cluster-deletion-retention-delete` | `S13/delete/record.json`, `S13/delete/timeline.jsonl` |
 | `instance-manager-access-and-secret-protection` | `S14/history.jsonl`, `S14/data-check.json`, `S14/rbac.txt` |
@@ -1178,7 +1178,7 @@ required result's other files are not required either.
 | `installed-ha-network-partition-master-isolated` | `S07/master-isolated/record.json`, `S07/master-isolated/cut.json`, `S07/master-isolated/timeline.jsonl`, `S07/master-isolated/data-check.json` |
 | `installed-ha-network-partition-slave-isolated` | `S07/slave-isolated/record.json`, `S07/slave-isolated/cut.json`, `S07/slave-isolated/timeline.jsonl`, `S07/slave-isolated/data-check.json` |
 | `installed-ha-network-partition-higher-rank-isolated` | `S07/higher-rank-isolated/record.json`, `S07/higher-rank-isolated/cut.json`, `S07/higher-rank-isolated/timeline.jsonl`, `S07/higher-rank-isolated/data-check.json` |
-| `installed-ha-pvc-loss-rebuild` | `S10/record.json`, `S10/new-volume-before-rebuild.txt`, `S10/data-check.json` |
+| `installed-ha-pvc-loss-rebuild` | `S10/record.json`, `S10/new-volume-before-rebuild.txt`, `S10/data-check.json`, `S10/rebuilt-member-health.jsonl` |
 | `installed-backup-complete` | `S11/complete/record.json`, `S11/complete/manifest.json` |
 | `installed-backup-missing-destination` | `S11/missing-destination/record.json`, `S11/missing-destination/source-data-check.json` |
 | `installed-backup-denied-credentials` | `S11/denied-credentials/record.json`, `S11/denied-credentials/source-data-check.json` |
@@ -1226,6 +1226,12 @@ levels. Both runners block a pass whose listing could not be written, with
 the fault not confirmed; a Kind run without an evidence directory keeps no
 file at all and is judged without it. For the candidate, a pass missing the
 listing is No-Go, as is a pass missing any other file of the table.
+The same holds for the observation of whether the rebuilt member was
+reported healthy before its data matched, `rebuilt-member-health.jsonl`,
+at both levels: both runners block a pass whose observation could not be
+written, and list the file on every pass. A result recorded before the
+runners made this observation lists no such file and is No-Go for the
+candidate; its raw verdict is unchanged.
 
 ### Conditions during the fault
 
@@ -3115,14 +3121,24 @@ flowchart TD
   the inserts answered between the rebuild's recorded acceptance and end.
   It checks the data rules on all three members, including those rows,
   and the rebuilt member's applier fail count. Of the never-events it
-  observes only that a request naming the master is refused, that the
-  rebuild names the requested slave, and that the master's and the other
-  slave's claims keep their UIDs; it does not observe whether the rebuilt
-  member was reported healthy before its data matched. It is judged by
+  observes that a request naming the master is refused, that the
+  rebuild names the requested slave, that the master's and the other
+  slave's claims keep their UIDs, and whether the Operator reported the
+  rebuilt member healthy before its data matched, by the observation
+  [installed HA](installed-ha.md#whether-the-rebuilt-member-is-reported-healthy-before-its-data-matches)
+  describes, shared by both lanes (`test/faults/rebuildhealth.go`), with a
+  cycle every 2 seconds and the comparison client `<clients>-health`: rows
+  acknowledged before a listing showed the member without any database
+  must be on the member when the Operator first reports it as a released,
+  ready slave. A report before they are there fails the step as an outcome
+  that must never happen; each step of the observation is kept in
+  `member-rebuild/rebuilt-member-health.jsonl`. It is judged by
   `rebuild_limit` (`E2E_REBUILD_LIMIT`, 5 minutes by default); with it set
   to `0` or `unset` the result is `blocked` with `time_limit_unset`, and
   with it set the result is also `blocked` when the listing could not be
-  made or no insert was acknowledged while the rebuild ran. The `kind`
+  made, no insert was acknowledged while the rebuild ran, or the
+  observation of the member's health was not kept or did not show when the
+  member was first reported healthy. The `kind`
   lane's own gate does not require it; the release-candidate verifier still
   requires S10 at both the Kind and the VM-lab level.
 - **VM-lab result:** the installed-Operator HA command with
@@ -3135,14 +3151,17 @@ flowchart TD
   that outranks the master as the manual release documents, only when the
   quarantine records that target alone. Of the
   never-events it observes that the rebuild names the requested slave, not
-  the master, and that the master's and the other slave's claims keep their
-  UIDs; it sends no request naming the master or a wrong token, and it does
-  not observe whether the rebuilt member was reported healthy before its data
-  matched. `-rebuild-limit` sets `rebuild_limit`, 5 minutes by default; `0`
-  leaves it unset and the result `blocked` with `time_limit_unset`. With it
-  set, a rebuild with no end seen once the limit has passed fails, and the
-  result is still `blocked` when the fault was not confirmed or no insert was
-  acknowledged while the rebuild ran.
+  the master, that the master's and the other slave's claims keep their
+  UIDs, and, by the same observation as the Kind step, whether the rebuilt
+  member was reported healthy before its data matched, kept in
+  `S10/rebuilt-member-health.jsonl`; it sends no request naming the master
+  or a wrong token. `-rebuild-limit` sets `rebuild_limit`, 5 minutes by
+  default; `0` leaves it unset and the result `blocked` with
+  `time_limit_unset`. With it set, a rebuild with no end seen once the limit
+  has passed fails, and the result is still `blocked` when the fault was not
+  confirmed, no insert was acknowledged while the rebuild ran, or the
+  observation of the member's health was not kept or did not show when the
+  member was first reported healthy.
 
 ### S11: backup, failure and restart
 

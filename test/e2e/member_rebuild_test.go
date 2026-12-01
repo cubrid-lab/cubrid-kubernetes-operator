@@ -22,6 +22,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"slices"
@@ -31,10 +32,13 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	databasev1alpha1 "github.com/cubrid-lab/cubrid-kubernetes-operator/api/v1alpha1"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
+	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/faults"
+	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/sqlcheck"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/utils"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/workload"
 )
@@ -338,6 +342,68 @@ func (w *otherMembersWait) observe(q *databasev1alpha1.WriteQuarantine,
 	return others, failure
 }
 
+// newVolumeListScript lists, read-only, the database directory of a member's
+// container and says whether it holds the database: a directory of the
+// database or its line in databases.txt.
+const newVolumeListScript = `d="$CUBRID_DATABASES"; db="$CUBRID_DB"; echo "directory: $d, database: $db"; ` +
+	`[ -n "$d" ] && [ -n "$db" ] || { echo "verdict: unknown"; exit 0; }; ls -lA "$d" 2>&1; ` +
+	`if [ -e "$d/$db" ] || grep -qs "^$db[[:space:]]" "$d/databases.txt"; ` +
+	`then echo "verdict: holds-database"; else echo "verdict: no-database"; fi`
+
+// rebuildHealthFile is the observation of whether the rebuilt member was
+// reported healthy before its data matched, one step per line.
+const rebuildHealthFile = "member-rebuild/rebuilt-member-health.jsonl"
+
+// rebuildHealthEvery is how often the observation of the rebuilt member's
+// health starts a cycle of its steps.
+const rebuildHealthEvery = 2 * time.Second
+
+// rebuildHealthProbe takes the steps of the observation of the rebuilt
+// member's health on Kind: the comparison rows are written as client through
+// the read-write Service, the listing and the read of the rows run in the
+// member's database container, and the health reading reads the member's
+// Pod, its data claim and the cluster.
+func (r *haRun) rebuildHealthProbe(member, claim, client string) faults.RebuildHealthProbe {
+	return faults.RebuildHealthProbe{
+		Write: func(ctx context.Context, seq int) ([]workload.Row, error) {
+			out, err := utils.RunQuiet(exec.CommandContext(ctx, "kubectl", "-n", r.clientNamespace, "exec",
+				"workload-client", "--", "sh", "-c", faults.ComparisonWriteScript(client, seq)))
+			rows, readErr := faults.AcknowledgedInserts(out)
+			return rows, errors.Join(err, readErr)
+		},
+		Listing: func(ctx context.Context) (string, error) {
+			return r.kubectlQuiet(ctx, "exec", member, "-c", "cubrid", "--", "sh", "-c", newVolumeListScript)
+		},
+		Rows: func(ctx context.Context) ([]workload.Row, error) {
+			out, err := runSQL(csqlInPodQuiet(ctx, r.namespace, member, r.database), workload.LedgerQuery)
+			if err != nil {
+				return nil, err
+			}
+			values, err := sqlcheck.Values(out)
+			if err != nil {
+				return nil, err
+			}
+			return workload.ReadRows(strings.NewReader(strings.Join(values, "\n")))
+		},
+		Health: func(ctx context.Context) (faults.RebuildHealthReading, error) {
+			read := func(into any, args ...string) error {
+				out, err := r.kubectlQuiet(ctx, append([]string{"get", "--request-timeout=15s", "-o", "json"},
+					args...)...)
+				if err != nil {
+					return err
+				}
+				return json.Unmarshal([]byte(out), into)
+			}
+			pod, pvc, cluster := &corev1.Pod{}, &corev1.PersistentVolumeClaim{}, &databasev1alpha1.CubridCluster{}
+			if err := errors.Join(read(pod, "pod", member), read(pvc, "pvc", claim),
+				read(cluster, "cubridcluster", r.cluster)); err != nil {
+				return faults.RebuildHealthReading{}, err
+			}
+			return faults.RebuildHealthReadingOf(cluster, pod, string(pvc.UID), member), nil
+		},
+	}
+}
+
 // memberRebuildLimit bounds the wait from the accepted request until the
 // rebuild ends. The copy is a backup on the source, an upload to and a
 // download from the mock object store, restoredb, the start of the member as
@@ -573,14 +639,10 @@ func memberRebuildStep(r *haRun) {
 		// confirmed.
 		newVolume := "not observed: the database directory of the new Pod could not be listed"
 		listing := ""
-		const listScript = `d="$CUBRID_DATABASES"; db="$CUBRID_DB"; echo "directory: $d, database: $db"; ` +
-			`[ -n "$d" ] && [ -n "$db" ] || { echo "verdict: unknown"; exit 0; }; ls -lA "$d" 2>&1; ` +
-			`if [ -e "$d/$db" ] || grep -qs "^$db[[:space:]]" "$d/databases.txt"; ` +
-			`then echo "verdict: holds-database"; else echo "verdict: no-database"; fi`
 		listDeadline := time.Now().Add(2 * time.Minute)
 		for {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			out, err := r.kubectlQuiet(ctx, "exec", member, "-c", "cubrid", "--", "sh", "-c", listScript)
+			out, err := r.kubectlQuiet(ctx, "exec", member, "-c", "cubrid", "--", "sh", "-c", newVolumeListScript)
 			cancel()
 			if err == nil && strings.Contains(out, "verdict: no-database") {
 				newVolume, listing = "no database files", out
@@ -867,6 +929,54 @@ func memberRebuildStep(r *haRun) {
 		during := clients + "-rebuild"
 		r.startClient(during)
 		defer r.killClient(during)
+
+		// The contract forbids reporting the rebuilt member healthy before
+		// its data matches. From before the request until after the member
+		// answers as a slave again, the step writes comparison rows, lists
+		// the member's database directory, reads its rows and reads what the
+		// Operator and Kubernetes report about it, one step after another
+		// (faults.JudgeRebuildHealth says what the steps can show). The first
+		// comparison row and listing come before the request.
+		By("observing whether " + member + " is reported healthy before its data matches")
+		healthClient := clients + "-health"
+		_, err = r.client(context.Background(), "touch /tmp/"+healthClient+".jsonl")
+		Expect(err).NotTo(HaveOccurred())
+		observer := faults.StartRebuildHealthObserver(context.Background(),
+			r.rebuildHealthProbe(member, claim, healthClient), rebuildHealthEvery)
+		var health, podReady faults.RebuildHealthVerdict
+		healthFile, healthDone, healthCollected := "", false, false
+		var healthHistory string
+		var healthCollectErr error
+		// finishHealth ends the observation, keeps its steps and judges them;
+		// a report before the data matched is added to the never-events. It
+		// then adds the comparison client's history to the run's, so that the
+		// data checks know its rows, also when a check below fails.
+		finishHealth := func() {
+			if !healthDone {
+				healthDone = true
+				steps := observer.Stop()
+				healthFile = writeScenarioFile(rebuildHealthFile, faults.RebuildHealthLines(steps))
+				health = faults.JudgeRebuildHealth(steps, newPodUID, newClaimUID, faults.OperatorReportsHealthy,
+					faults.RebuildHealthWindow)
+				podReady = faults.JudgeRebuildHealth(steps, newPodUID, newClaimUID, faults.PodReportsReady,
+					faults.RebuildHealthWindow)
+				_, _ = fmt.Fprintf(GinkgoWriter, "the Operator's report of %s's health: %s: %s\n"+
+					"the readiness of its Pod (recorded, not judged): %s: %s\n", member, health.Result, health.Reason,
+					podReady.Result, podReady.Reason)
+				if health.Result == evidence.Fail {
+					result.NeverEvents = append(result.NeverEvents, "the rebuilt member "+member+
+						" was reported healthy before its data matched: "+health.Reason)
+				}
+			}
+			if !healthCollected {
+				healthCollected = true
+				healthHistory, healthCollectErr = r.collectClient(healthClient)
+				if healthCollectErr == nil {
+					r.addHistory(healthHistory)
+				}
+			}
+		}
+		defer finishHealth()
 		requested := time.Now()
 		annotate(value)
 
@@ -934,6 +1044,13 @@ func memberRebuildStep(r *haRun) {
 		cleanedUp := true
 		result.CleanupSucceeded = &cleanedUp
 
+		By("ending the observation of " + member + "'s health")
+		finishHealth()
+		Expect(healthCollectErr).NotTo(HaveOccurred(), "the history of the comparison client %s", healthClient)
+		comparison, err := workload.ReadHistory(strings.NewReader(healthHistory))
+		Expect(err).NotTo(HaveOccurred())
+		count(comparison)
+
 		By("stopping the client that wrote while " + member + " was rebuilt")
 		events, history := r.stopClient(during)
 		count(history)
@@ -990,6 +1107,9 @@ func memberRebuildStep(r *haRun) {
 		if listingFile != "" {
 			files = append(files, listingFile)
 		}
+		if healthFile != "" {
+			files = append(files, healthFile)
+		}
 		release := "not started, " + member + " is ranked below the master"
 		if outranksMaster {
 			release = "released manually, " + member + " outranks the master (quarantine " + releasedGeneration + ")"
@@ -1029,13 +1149,43 @@ func memberRebuildStep(r *haRun) {
 				"rebuildTargetWasMaster":                      false,
 				"otherMembersClaimsReplaced":                  false,
 				"masterMoved":                                 false,
-				"rebuiltMemberReportedHealthyBeforeDataMatch": "not observed",
+				"rebuiltMemberReportedHealthyBeforeDataMatch": health.Measurement(),
+				"rebuiltMemberPodReadyBeforeDataMatch":        podReady.Measurement(),
 			},
 			Operations: &operations,
 			Evidence:   files,
 		}, within(rebuildLimit, allRows))
 		result = memberRebuildPassGate(result, newVolume, listingNotKept, writesWhileRebuilt[workload.Acknowledged])
+		result = memberRebuildHealthGate(result, health, s10ListingNotKept(healthFile))
 	})
+}
+
+// memberRebuildHealthGate keeps a pass of S10 from standing unless the
+// observation of the rebuilt member's health was kept and showed that the
+// Operator first reported the member healthy once it held every comparison
+// row: otherwise the result is blocked, since the contract forbids that
+// report before the data matches and it was not observed. A report before
+// the data matched is a never-event the step fails on before it gets here.
+// Any other result is returned unchanged.
+func memberRebuildHealthGate(result evidence.Scenario, health faults.RebuildHealthVerdict,
+	notKept bool) evidence.Scenario {
+	if result.Result != evidence.Pass {
+		return result
+	}
+	switch {
+	case notKept:
+		result.Result, result.Reason = evidence.Blocked, "whether the rebuilt member was reported healthy before "+
+			"its data matched is not confirmed: the observation of the rebuilt member's health was not kept as "+
+			"evidence (see the test output)"
+	case health.Result != evidence.Pass:
+		reason := health.Reason
+		if reason == "" {
+			reason = "no observation was judged"
+		}
+		result.Result, result.Reason = evidence.Blocked, "whether the rebuilt member was reported healthy before "+
+			"its data matched was not observed: "+reason
+	}
+	return result
 }
 
 // s10ListingNotKept says that the run keeps evidence and the listing of the
