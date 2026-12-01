@@ -876,7 +876,7 @@ func buildCandidate(t *testing.T, mutate func([]evidence.Summary)) (string, inde
 			candidateCommit, candidateOperator, candidateCUBRID
 		for j := range runs[i].Scenarios {
 			sc := &runs[i].Scenarios[j]
-			sc.Evidence = []string{sc.Name() + "/evidence.txt"}
+			sc.Evidence = append([]string{sc.Name() + "/evidence.txt"}, minimumOf(t, runs[i], *sc)...)
 		}
 	}
 	if mutate != nil {
@@ -889,7 +889,7 @@ func buildCandidate(t *testing.T, mutate func([]evidence.Summary)) (string, inde
 		dir := filepath.Join(root, rec.RunID)
 		for _, sc := range rec.Scenarios {
 			for _, path := range sc.Evidence {
-				writeFile(t, dir, path, []byte("synthetic evidence of "+sc.Name()+"\n"))
+				writeFile(t, dir, path, syntheticEvidence(rec, sc, path))
 			}
 		}
 		if err := rec.Write(dir, evidence.NewRedactor()); err != nil {
@@ -898,6 +898,32 @@ func buildCandidate(t *testing.T, mutate func([]evidence.Summary)) (string, inde
 		manifest.Runs = append(manifest.Runs, indexRun(t, dir))
 	}
 	return root, manifest
+}
+
+// minimumOf is the minimum evidence the table requires of a result of the run.
+func minimumOf(t *testing.T, rec evidence.Summary, sc evidence.Scenario) []string {
+	t.Helper()
+	resolved, err := evidence.ResolveAlias(rec.Lane, rec.Environment.Level, sc.Name())
+	if err != nil {
+		return nil
+	}
+	return minimumEvidence[resolved.Key]
+}
+
+// syntheticEvidence is a well-formed file of the kind its name says: one JSON
+// object, JSON lines timed inside the run with a blank line, or text. A
+// graceful-stop variant's followed log is a raw log cut inside its last line.
+func syntheticEvidence(rec evidence.Summary, sc evidence.Scenario, path string) []byte {
+	switch {
+	case filepath.Base(path) == memberLog:
+		return []byte("2026-12-10 01:10:00 backupdb: started\nOperation fai")
+	case filepath.Ext(path) == ".json":
+		return fmt.Appendf(nil, "{\n  \"scenario\": %q\n}\n", sc.Name())
+	case filepath.Ext(path) == ".jsonl":
+		at := rec.StartedAt.Add(time.Minute).Format(time.RFC3339Nano)
+		return fmt.Appendf(nil, "{\"t\":%q,\"kind\":\"first\"}\n\n{\"t\":%q,\"kind\":\"second\"}\n", at, at)
+	}
+	return []byte("synthetic evidence of " + sc.Name() + "\n")
 }
 
 // indexRun is the index entry of the bundle in dir, as written.
