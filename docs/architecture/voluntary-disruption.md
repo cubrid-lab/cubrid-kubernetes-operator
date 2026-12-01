@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > This project is experimental and not production-ready. This page describes
 > what the Operator generates and what Kubernetes is documented to do with it.
-> No node drain has been run against these objects yet; that is
+> The installed drain harness exercises the Eviction API on three workers. See
 > [#614](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/614).
 > [ROADMAP.md](../../ROADMAP.md) is the source of truth for what is implemented
 > and what has been validated.
@@ -15,11 +15,17 @@ knows nothing about CUBRID roles or replication.
 
 The policy and its alternatives are recorded in
 [ADR-0012](../adr/0012-voluntary-disruption.md), accepted in #613. The PDB
-resources follow that policy (#732). Acceptance of the policy does not
-establish real node-drain or SQL behavior; the controlled drain and
-connection check remains with #614 (scenario S15).
+resources follow that policy (#732). The [installed drain harness](../testing/installed-ha.md#s15-node-drain) records eviction and SQL outcomes.
 
 ## What the Operator generates
+
+```mermaid
+flowchart TD
+    E["Eviction request"] --> P{"Selected Pod"}
+    P -->|HA database| M["Member budget: maxUnavailable 1, IfHealthyBudget"]
+    P -->|Standalone database| S["No member budget"]
+    P -->|Broker| B["Separate budget per access mode: maxUnavailable 1, AlwaysAllow"]
+```
 
 | Object | Selects | `maxUnavailable` | `unhealthyPodEvictionPolicy` | Why |
 |---|---|---|---|---|
@@ -78,7 +84,7 @@ arithmetic only.
 
 These are expected results from the table and the placement rules, not
 observations. [#614](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/614)
-is to observe them on real nodes.
+records the tested layout.
 
 | Layout | Drain | Expected result |
 |---|---|---|
@@ -122,10 +128,9 @@ help: it has already spent its one allowed disruption.
   master like any member, and the budget has no way to prefer another node.
   The Pod's preStop hook stops its member, and CUBRID, not the Operator or the
   PDB, decides what happens next (ADR-0005). The expected result is that of the
-  graceful Pod deletion in scenario S03; it has not been observed through a
-  drain.
+  graceful Pod deletion in scenario S03; the installed master-node variant records the observed result.
 - **It does not keep clients connected.** An evicted Broker's connections
-  end. Whether a client notices depends on the client; #614 is to measure it.
+  end. Whether a client notices depends on the client; #614 records the tested client behavior.
 - **It is not fencing.** No role, routing or failover decision reads a PDB.
 
 ## Limits of three nodes with no spare

@@ -50,6 +50,15 @@ Kubernetes facts:
 
 ## Decision
 
+```mermaid
+flowchart TD
+    P["StatefulSet Pod name"] --> H["Local OS hostname"]
+    P --> S["Same-name headless alias Service"]
+    S --> I["Selected member Pod IP"]
+    H --> L["Short hostname in HA configuration"]
+    L --> S
+```
+
 Selected: **Option A — short StatefulSet pod names**, made resolvable by
 **per-member headless alias Services**.
 

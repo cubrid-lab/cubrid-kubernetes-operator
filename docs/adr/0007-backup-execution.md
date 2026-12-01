@@ -47,6 +47,17 @@ Grounded in CUBRID 11.4 + prior ADRs:
 
 ## Decision
 
+```mermaid
+sequenceDiagram
+    participant C as Backup controller
+    participant M as Selected manager
+    participant S as Object storage
+    C->>M: Request full backup
+    M->>M: Stage database backup
+    M->>S: Upload artifacts and write manifest last
+    C->>M: Poll operation
+```
+
 Selected: **Option B.** CUBRID backups in v1alpha1 are **Instance
 Manager-executed, object-storage-backed, single-shot full backups.**
 

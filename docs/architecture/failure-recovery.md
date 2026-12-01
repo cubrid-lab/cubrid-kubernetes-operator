@@ -17,8 +17,7 @@ sequence illustrates the case where CUBRID native HA promotes a surviving
 member and RW Brokers follow it. A sufficiently rapid old-Pod return can
 instead keep the old member as Master (POC-19); **the Operator does not choose
 which outcome occurs**. The Operator observes the new roles and reports them; it
-does not promote, fence or fail back. The steps marked as planned are design
-decisions that the code does not carry out yet.
+does not promote, fence or fail back.
 
 The sequence is drawn in two parts; participants that appear in both keep
 the same names, and the numbering continues. The first part shows what
@@ -71,12 +70,12 @@ sequenceDiagram
         CC->>HA: ask their Instance Managers<br/>for their roles
         alt not every member<br/>answered freshly,<br/>or no master or<br/>more than one master
             CC->>CC: no primary resolved,<br/>current primary cleared<br/>#nbsp;
-            CC->>CC: RoutingReady False<br/>(reported only,<br/>write path stays open)<br/>#nbsp;
+            CC->>CC: RoutingReady False<br/>evaluate managed write quarantine<br/>#nbsp;
         else all three answered,<br/>exactly one master
             CC->>CC: PrimaryResolved True,<br/>current primary is the new master<br/>#nbsp;
         end
     end
-    Note over CC: Planned, not implemented: close the write<br/>path while the primary is ambiguous, verify<br/>a former master before it rejoins
+    Note over CC: Active quarantine keeps RW Brokers at zero. Check Pods and endpoints for enforcement.
 ```
 
 ## Key components
@@ -121,8 +120,7 @@ sequenceDiagram
    report themselves master, no primary is resolved and `RoutingReady` is
    `False`. Once all three answer with exactly one master, `PrimaryResolved`
    becomes `True` and `currentPrimary` names it.
-6. **Final note:** two Operator safety steps from the design are not in the
-   code yet; see the next section.
+6. **Final note:** check the managed write quarantine below before retrying writes.
 
 ## Who does what
 
@@ -132,9 +130,9 @@ sequenceDiagram
 | Stop CUBRID in order when a Pod is deleted | runs the preStop hook, then stops the container | the Instance Manager drives the stop | defines the hook in the Pod template |
 | Detect the lost master and promote a slave | — | yes | never; it does not choose, promote or demote |
 | Send writes to the new master | — | Brokers follow the host list | generated the host list in advance |
-| Bring the returning member back as a slave | — | yes | **planned:** verify a former master before it rejoins |
+| Bring the returning member back as a slave | — | yes | does not check the returning member's data; for the write quarantine it checks only role answers |
 | Report roles, primary and routing state | — | — | yes: `PrimaryResolved`, `HAReady`, `RoutingReady`, `currentPrimary`, Events, metrics |
-| Close the write endpoint while the primary is ambiguous | — | — | **planned:** today only reported |
+| Close the write endpoint while the primary is ambiguous | — | — | holds managed RW Brokers at zero on a quarantine trigger |
 | Fence a suspected stale master | — | native heartbeat handles roles but does not guarantee split-brain prevention | never automatically in `v1alpha1`; manual investigation/intervention |
 | Fail back to the former master | — | — | never automatically |
 
@@ -142,42 +140,29 @@ The responsibility split is decided in
 [ADR-0005](../adr/0005-failover-split-brain.md) section 1, "Responsibility
 split", and section 6, "Hard NEVER rules".
 
-## Planned and partial behavior
+## Managed write quarantine
 
-These are design decisions, not current behavior. Do not read the diagram as
-if they were in place. **CUBRID itself can temporarily have two writable
-masters under a partition** (POC-6 and #702/#703); those native experiments
-do not establish that two writes reached the Operator-managed RW Broker, and
-the Operator never decides which CUBRID member to promote. #113/#115 must
-measure the managed new-connection path separately from existing sessions
-and direct database clients. Why CUBRID allows this, read from the engine
-source and compared with the POCs, is in
-[engine-source-ha-and-primary-keys.md](../poc/engine-source-ha-and-primary-keys.md).
+Two fresh active masters, or one active master beside an unverified higher-ranked
+member or the last resolved primary, trigger quarantine. The controller holds
+managed RW Broker replicas at zero and records enforcement when both the Pods
+and the RW Service endpoints are gone. RO Brokers and direct database clients
+have separate paths. Compare acknowledged writes with rows on the recovered
+members, including writes that succeeded before enforcement.
 
-- **Write quarantine stops only the managed read-write Brokers, in part.**
-  When the primary is only unresolved, the Operator sets `RoutingReady=False`
-  and the read-write Brokers keep running; in an earlier Kind run of the
-  primary Pod termination scenario, writes through `demo-rw` kept being
-  acknowledged meanwhile. On two active masters, or one active master beside
-  an unverified member that outranks it or was the last resolved primary,
-  the Operator now scales the read-write Brokers to zero until an automatic
-  release or an administrator's manual release on a one-time token (envtest
-  only; no release on an out-of-service taint,
-  [#113](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/113)).
-  What it closes and what it does not is in
-  [docs/observability.md](../observability.md#the-write-quarantine).
-- **No fencing.** The Operator does not call `/v1/shutdown`, and nothing sets
-  the `FencingRequired` Condition (ADR-0005 section 2; ROADMAP.md row
-  "Rolling updates (S16, conditional)").
-- **Rejoin and rebuild.** Verifying a former master's data before it rejoins,
-  and rebuilding a member whose volume was lost, are designed in
-  [ADR-0006](../adr/0006-node-join-rebuild.md) and tracked in
-  [#116](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/116),
-  [#117](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/117)
-  and [#118](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/118).
-  Today the returning member rejoins through CUBRID alone.
-- **Conditions not set.** `Degraded`, `FencingRequired` and `FailingOver`
-  from ADR-0005 section 5 are not set by the code.
+Outside these triggers, the Operator only reports an unresolved or ambiguous
+primary (`RoutingReady=False`). The read-write Brokers keep running, and new
+and open connections through `-rw` may keep accepting writes.
+
+The Operator does not verify the data of a member that returns with its
+retained volume; CUBRID brings it back by itself. Automatic rejoin of retained
+data is deferred to v0.2. A member whose data is suspect needs an explicitly
+requested rebuild on replacement storage.
+
+The [operating procedure](../observability.md#the-write-quarantine) explains
+automatic release, token-bound manual release, and the administrator's
+out-of-service fence and return-to-service checks. For suspicious retained
+data, follow [retained-volume recovery](../operations/retained-volume-recovery.md)
+or the [replacement-storage rebuild procedure](../observability.md#rebuilding-a-member).
 
 ## Evidence
 
@@ -196,10 +181,7 @@ source and compared with the POCs, is in
 
 ## Limits and assumptions
 
-- Only a Pod deletion is drawn. A VM failure, a network partition, replication
-  lag with repeated failures and node drain (scenarios S04, S07, S08 and S15
-  in the [scenario contract](../testing/scenario-contract.md)) have no recorded
-  passing result in ROADMAP.md; their behavior is not claimed here.
+- Only Pod deletion is drawn. The [validation inventory](../../ROADMAP.md#implementation-and-validation-inventory) records other fault runs and their evidence levels.
 - Kind shows what happens when a Pod is deleted on one machine, not what
   happens when a VM fails ([CONTRIBUTING.md — Testing expectations](../../CONTRIBUTING.md#testing-expectations)).
 - Recovery is judged by SQL and data checks in the scenarios, not by Pod

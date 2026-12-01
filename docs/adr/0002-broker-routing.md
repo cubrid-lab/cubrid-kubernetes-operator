@@ -43,6 +43,14 @@ Grounded in CUBRID 11.4 behavior and prior ADRs:
 
 ## Decision
 
+```mermaid
+flowchart TD
+    W["RW Service"] --> WB["RW Broker Pods"]
+    R["RO Service"] --> RB["RO Broker Pods"]
+    WB --> H["Configured database host list"]
+    RB --> H
+```
+
 Selected: **Option B, a separate operator-managed broker tier.**
 
 For v1alpha1, CUBRID Brokers run outside the database StatefulSet. The

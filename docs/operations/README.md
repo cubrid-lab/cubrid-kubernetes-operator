@@ -171,6 +171,16 @@ needs `IM_IMG`.
 
 ### Commands
 
+```mermaid
+flowchart TD
+    P["Confirm disposable context and both candidate images"] --> I["Install CRDs and deploy the manager"]
+    I --> C["Apply the standalone CubridCluster sample"]
+    C --> Q{"Member and Broker conditions ready?"}
+    Q -->|No| E["Inspect Pods, events and condition reasons"]
+    Q -->|Yes| S["Commit and read back a row over TCP"]
+    S --> B["Use an application client to check RW writes and RO rejection"]
+```
+
 ```sh
 export IMG="<registry>/manager:<tag>"
 export IM_IMG="<registry>/instance-manager:<tag>"
@@ -284,6 +294,19 @@ procedure, not a verified customer installation guide.
 
 ## 3. Diagnose access and Native HA without intervening in election
 
+Use the following read-only checks to distinguish Broker availability from HA write quarantine.
+
+```mermaid
+flowchart TD
+    W["Write through the RW Service fails"] --> Q{"Active write quarantine in cluster status?"}
+    Q -->|Yes| E{"enforcedTime recorded?"}
+    E -->|No| P["Inspect remaining RW Broker Pods and endpoints"]
+    E -->|Yes| H["Read quarantine reason and release criteria"]
+    Q -->|No| B["Inspect RW Broker readiness and Service endpoints"]
+    B --> R["Check fresh member roles and the client SQL error"]
+    H --> D["After authorized recovery, compare acknowledged writes with stored rows"]
+```
+
 For an existing, explicitly selected namespace and cluster:
 
 ```sh
@@ -339,6 +362,23 @@ delete PVCs, apply emergency `/v1/shutdown`, or treat a successful
 
 ## 4. Backup and restore — planning and failure handling
 
+```mermaid
+sequenceDiagram
+    participant U as Cluster administrator
+    participant B as CubridBackup
+    participant N as New CubridCluster
+    participant D as Restored database
+    U->>B: Request a backup to object storage
+    B-->>U: Report phase and artifact details
+    alt Completed backup with verified artifact
+        U->>N: Create target with recovery manifest URI
+        N-->>U: Report bootstrap outcome
+        U->>D: Check expected rows after successful bootstrap
+    else Failed or uncertain backup
+        U->>B: Inspect operation record and failure reason
+    end
+```
+
 Use [the backup and restore operation guide](backup-restore.md) to inspect
 recorded operation identities, distinguish automatic retries from terminal
 failures, and collect evidence before a manual recovery decision. Its
@@ -384,6 +424,16 @@ of writing this guide. An independently reproduced runbook is still required
 by #125/#127.
 
 ## 5. Recovering after member loss, maintenance and removal
+
+```mermaid
+flowchart TD
+    F["Member unavailable"] --> V{"What happened to its storage?"}
+    V -->|Same cluster and original PVC| A["Verify volume identity, member role and replication progress"]
+    V -->|Lost volume or suspected divergence| B["Hold the member and review source and rebuild target"]
+    V -->|Cluster recreated on retained volumes| C["Check for MemberHoldsDatabase and preserve claims"]
+    A --> S["Compare actual rows with acknowledged writes"]
+    C --> R["Follow retained-volume recovery into a differently named cluster"]
+```
 
 - **Pod restart with retained PVC:** Kubernetes recreates the member;
   CUBRID handles its HA role. Observe role, replication/applier progress,

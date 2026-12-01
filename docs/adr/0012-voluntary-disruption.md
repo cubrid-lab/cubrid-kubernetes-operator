@@ -71,6 +71,14 @@ members are placed by `spec.placement.memberSpread` (#596).
 
 ## Decision
 
+```mermaid
+flowchart TD
+    E["Eviction request"] --> P{"Selected Pod"}
+    P -->|HA database| M["Member budget: maxUnavailable 1, IfHealthyBudget"]
+    P -->|Standalone database| S["No member budget"]
+    P -->|Broker| B["Separate budget per access mode: maxUnavailable 1, AlwaysAllow"]
+```
+
 Member budget option A with `IfHealthyBudget`; one budget per Broker mode with
 `maxUnavailable: 1` and `AlwaysAllow`; no member budget for a standalone
 cluster; Broker placement option A, unchanged. No API field is added. Results
