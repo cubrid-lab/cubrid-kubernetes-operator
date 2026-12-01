@@ -430,7 +430,9 @@ func s03FailoverLimit(variant string) faults.Limit {
 // master's Pod is deleted.
 func s03Step(r *haRun, variant string) {
 	It("S03/"+variant+": one member is master again after the master Pod is deleted, and no acknowledged write is lost",
-		Label(evidence.KindLabels("S03", evidence.Requirement{ID: "S03", Variant: variant}.Label())...), func(ctx SpecContext) {
+		// Each step also records S09 clean, from the deleted master's return.
+		Label(evidence.KindLabels("S03", evidence.Requirement{ID: "S03", Variant: variant}.Label(),
+			"S09", evidence.Requirement{ID: "S09", Variant: "clean"}.Label())...), func(ctx SpecContext) {
 			var needs func(context.Context) error
 			if variant == s03AbruptFirst {
 				needs = r.needsFirstMemberAsMaster
@@ -452,6 +454,10 @@ func (r *haRun) s03(spec context.Context, variant string) {
 	defer func() { r.replicationState(spec, variant, &result) }()
 
 	client := s03Clients[variant]
+	// The deleted master's return is recorded as its own S09 `clean` result,
+	// also when a check below fails.
+	rejoin := s09Rejoin{s03Variant: variant, outcomeReason: "S03 ended before the fault"}
+	defer func() { recordScenario(s09CleanResult(rejoin, rejoinLimit)) }()
 
 	By("recording the starting state")
 	master, _, err := r.master(context.Background())
@@ -546,6 +552,15 @@ func (r *haRun) s03(spec context.Context, variant string) {
 	timeline := writeTimeline("S03/"+variant+"/timeline.jsonl", outcome.Timeline)
 	result.FaultConfirmed = &outcome.FaultConfirmed
 	result.CleanupSucceeded = &outcome.CleanupSucceeded
+	rejoin.faultConfirmed, rejoin.cleanupSucceeded = result.FaultConfirmed, result.CleanupSucceeded
+	rejoin.formerMaster, rejoin.newMaster = master, newMaster
+	rejoin.outcomeReached, rejoin.outcomeReason = outcome.Result == evidence.Pass, outcome.Reason
+	if rejoin.outcomeReached {
+		rejoin.allBack = outcome.OutcomeAt.Sub(outcome.FaultIssuedAt)
+	}
+	if timeline != "" {
+		rejoin.evidence = []string{timeline}
+	}
 	if outcome.Result != evidence.Pass {
 		result.Result, result.Reason = outcome.Result, outcome.Reason
 		// Preserve the first failure verdict, but stop the client and attempt
@@ -614,6 +629,7 @@ func (r *haRun) s03(spec context.Context, variant string) {
 	if newMaster != master {
 		Expect(nowSlaves).To(ContainElement(master), "the former master is a slave")
 	}
+	rejoin.formerMasterSlave = slices.Contains(nowSlaves, master)
 	primary, err := r.kubectl(context.Background(),
 		"get", "cubridcluster", r.cluster, "-o", "jsonpath={.status.currentPrimary}")
 	Expect(err).NotTo(HaveOccurred())
@@ -665,6 +681,8 @@ func (r *haRun) s03(spec context.Context, variant string) {
 	if recoveryFile != "" {
 		files = append(files, recoveryFile)
 	}
+	// The data rules held on every member, the former master among them.
+	rejoin.dataChecked, rejoin.evidence = true, files
 	since := func(t time.Time) string { return s03ObservedWithin(t, outcome.FaultIssuedAt) }
 	// Writes the client was told are committed while the operator reported
 	// the primary as not resolved: open question Q2 of the contract.
@@ -677,8 +695,7 @@ func (r *haRun) s03(spec context.Context, variant string) {
 		}
 	}
 	lossWindow, lossResolution := r.observedLoss(report, outcome.FaultIssuedAt, client)
-	bounds := []faults.Bound{within(s03FailoverLimit(variant), recovery), stableFor(stable),
-		within(rejoinLimit, outcome.OutcomeAt.Sub(outcome.FaultIssuedAt))}
+	bounds := s03Bounds(variant, recovery, stable)
 	result = judged(evidence.Scenario{
 		ID: "S03", Variant: variant,
 		FaultConfirmed: &outcome.FaultConfirmed, CleanupSucceeded: &outcome.CleanupSucceeded,
@@ -717,6 +734,80 @@ func (r *haRun) s03(spec context.Context, variant string) {
 		"S03/%s: the Conditions disagreed with CUBRID's heartbeat; see agreement.txt", variant)
 	Expect(agreement.NotJudged).To(BeEmpty(),
 		"S03/%s: a rule on the Conditions could not be judged; see agreement.txt", variant)
+}
+
+// s09Rejoin is what one S03 variant observed of the deleted master's return:
+// the input of the S09 `clean` result it records.
+type s09Rejoin struct {
+	s03Variant                       string
+	faultConfirmed, cleanupSucceeded *bool
+	formerMaster, newMaster          string
+	// outcomeReached is true when S03's outcome was reached: one active
+	// master, every member an active master or a standby slave, the status
+	// naming the new master and the client acknowledged. outcomeReason is
+	// why it was not.
+	outcomeReached bool
+	outcomeReason  string
+	// allBack is the time from the deletion of the master Pod to the outcome.
+	allBack time.Duration
+	// formerMasterSlave is true once the former master was read as a slave
+	// of the new master after the stable period.
+	formerMasterSlave bool
+	// dataChecked is true once the data rules held on every member,
+	// the former master among them, and every applier's fail count was 0.
+	dataChecked bool
+	evidence    []string
+}
+
+// s09CleanResult is the S09 `clean` result of one S03 variant: the deleted
+// master's return as a slave holding every row, judged by rejoin_limit
+// (docs/testing/scenario-contract.md, S09). A time not measured is blocked,
+// never recorded as 0; a time over the limit fails even when a later check
+// of S03 did not complete; otherwise the result passes only when the former
+// master was read as a slave and the data rules held on every member. When
+// CUBRID elected the deleted member master again (POC-19), no former master
+// returned as a slave and the result is not applicable.
+func s09CleanResult(r s09Rejoin, limit faults.Limit) evidence.Scenario {
+	from := "S03/" + r.s03Variant
+	bound := within(limit, r.allBack)
+	allBack := any(evidence.Unknown)
+	if !r.outcomeReached || r.allBack <= 0 {
+		bound.Unmeasured = true
+	} else {
+		allBack = r.allBack.Round(time.Millisecond).String()
+	}
+	result := judged(evidence.Scenario{ID: "S09", Variant: "clean",
+		FaultConfirmed: r.faultConfirmed, CleanupSucceeded: r.cleanupSucceeded,
+		Measurements: map[string]any{"s03Variant": r.s03Variant, "masterBefore": r.formerMaster,
+			"masterAfter": r.newMaster, "allMembersBackWithin": allBack},
+		Evidence: r.evidence}, bound)
+	switch {
+	case r.outcomeReached && r.newMaster == r.formerMaster:
+		result.Result, result.Reason = evidence.NotApplicable, fmt.Sprintf(
+			"CUBRID elected the deleted member %s master again in %s, so no former master returned as a slave",
+			r.formerMaster, from)
+	case result.Result == evidence.Blocked && !r.outcomeReached:
+		result.Reason += fmt.Sprintf(": the outcome of %s was not reached (%s)", from, r.outcomeReason)
+	case result.Result == evidence.Blocked:
+		result.Reason += ": in " + from
+	case result.Result != evidence.Pass:
+	case !r.formerMasterSlave:
+		result.Result, result.Reason = evidence.Blocked, fmt.Sprintf(
+			"the former master %s was not read as a slave after the stable period of %s", r.formerMaster, from)
+	case !r.dataChecked:
+		result.Result, result.Reason = evidence.Blocked,
+			"the data rules did not hold on every member, or were not reached, in "+from
+	}
+	return result
+}
+
+// s03Bounds are the limits S03 is judged by. The time until every member is
+// back is the former master's rejoin, which the S09 `clean` result judges by
+// rejoin_limit (s09CleanResult), not S03: automatic rejoin of retained data
+// is deferred to v0.2. S03 still needs every member back with one master
+// before its outcome is reached, within s03FlowLimits.Outcome.
+func s03Bounds(variant string, recovery, stable time.Duration) []faults.Bound {
+	return []faults.Bound{within(s03FailoverLimit(variant), recovery), stableFor(stable)}
 }
 
 // s03TimeLimitOnly records on a fail of the graceful variant that its only

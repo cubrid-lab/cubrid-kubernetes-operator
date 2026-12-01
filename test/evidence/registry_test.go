@@ -361,6 +361,41 @@ func TestKindRebuildResultIsNotRequiredByTheKindLane(t *testing.T) {
 	}
 }
 
+// Each Kind S03 step records the deleted master's return as S09 clean. No
+// lane requires it (automatic rejoin of retained data is deferred to v0.2):
+// a blocked or not applicable result leaves the kind lane's verdict alone,
+// and a fail of it, such as a rejoin over rejoin_limit, fails the run as any
+// recorded result does, also when every S03 result passed.
+func TestKindRejoinResultIsNotRequiredByAnyLane(t *testing.T) {
+	const s09Family, s09, rejoinKey = "S09", "S09/clean", "ha-former-primary-rejoin-clean"
+	resolved, err := ResolveAlias(kindLaneName, LevelKind, s09)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Key != rejoinKey || resolved.Family != s09Family || len(resolved.Lanes) != 0 ||
+		resolved.Contract != contractDoc+"#s09-former-primary-rejoins" {
+		t.Fatalf("S09/clean resolves to %+v", resolved)
+	}
+	if lab, err := ResolveAlias(realLabLane, LevelVMLab, s09); err == nil {
+		t.Errorf("S09/clean at the VM-lab level resolves to %+v", lab)
+	}
+	dir := runDir(t, s00Record)
+	lane := Lane{Name: kindLaneName, Required: []Requirement{{ID: s00}}}
+	s00Pass := Scenario{ID: s00, Result: Pass, Evidence: []string{s00Record}}
+	for result, want := range map[Result][]string{
+		Blocked:       nil,
+		NotApplicable: nil,
+		Fail: {"S09/clean: fail: rejoin_limit exceeded: 6m0s > 5m0s " +
+			"(Rejoin of a former primary member - clean)"},
+	} {
+		rejoin := Scenario{ID: s09Family, Variant: "clean", Result: result, Reason: "rejoin_limit exceeded: 6m0s > 5m0s"}
+		got := lane.Gate(Summary{Environment: Environment{Level: LevelKind}, Scenarios: []Scenario{s00Pass, rejoin}}, dir)
+		if !slices.Equal(got, want) {
+			t.Errorf("Gate with S09/clean %s = %q, want %q", result, got, want)
+		}
+	}
+}
+
 // The installed Operator's VM-lab lane records S10 under a key of its own,
 // which only its own lane requires, with LAB01 before it. Without its S10
 // result, or with that result blocked as an explicitly unset rebuild_limit

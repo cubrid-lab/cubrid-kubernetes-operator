@@ -319,8 +319,10 @@ meaning; only the candidate verifier's v0.1 disposition changes:
   Any missing proof keeps it No-Go.
 
 **Existing tools need alignment before candidate acceptance:** the Kind
-and installed-HA runners currently encode the previous limits and S03's
-embedded S09 `clean` rejoin check. Their raw `pass`/`fail`/`blocked`
+and installed-HA runners currently encode the previous limits. The Kind
+S03 steps no longer judge S03 by `rejoin_limit`: each records the deleted
+master's return as its own S09 `clean` result, which the candidate
+verifier shows as deferred and does not count (see S03 and S09). Their raw `pass`/`fail`/`blocked`
 output retains its original meaning until explicitly updated with negative
 regressions to distinguish required safety checks from measured-only
 release criteria. The #126 evidence index must include both the raw
@@ -2347,13 +2349,17 @@ sequenceDiagram
   disappear before the kubelet confirms its container stopped, so the
   Operator keeps the managed write path quarantined until the new member
   is verified (ADR-0005, section 8).
-  The current Kind suite also runs the S09 `clean` rejoin check as S03's
-  second half and applies `rejoin_limit`. That remains **legacy test
-  behavior**; the v0.1 candidate must not make automatic retained-data
-  rejoin an implicit prerequisite after S09 moves to v0.2. A suspect
-  returning member must be held, not reported healthy without verification.
-  Change this runner dependency explicitly before candidate qualification;
-  do not delete its historical results or silently skip a safety check.
+  The v0.1 candidate must not make automatic retained-data rejoin an
+  implicit prerequisite after S09 moves to v0.2. A suspect returning member
+  must be held, not reported healthy without verification. S03's outcome
+  still needs all three members observed with exactly one master and the
+  status naming the new master, as the Operator rule above requires, within
+  the harness's 10-minute wait for the outcome; a member that never comes
+  back fails S03. How long that took is not judged in S03: the Kind suite
+  records it from each S03 variant as a separate S09 `clean` result
+  judged by `rejoin_limit` (see S09), and keeps it in S03 as the
+  measurement `allMembersBackWithin`. Earlier S03 results that applied
+  `rejoin_limit` keep their verdicts.
 - **Recovery observations:** a changed Pod UID alone does not show that the
   deleted container stopped answering. To initially accept the deleted member's
   name as the recovered master, the harness observes its new, non-deleting,
@@ -2418,9 +2424,8 @@ sequenceDiagram
   For `graceful`, record the former `failover_limit` and its violation
   as a measured result, not a v0.1 numeric release gate; a `fail` caused
   by the limits alone is marked `timeLimitOnly`
-  ([v0.1 candidate acceptance](#v01-candidate-acceptance--2026-11-21-decision)). The current
-  implementation still applies `rejoin_limit` to S03's embedded S09
-  check until the accepted change is implemented and tested.
+  ([v0.1 candidate acceptance](#v01-candidate-acceptance--2026-11-21-decision)).
+  `rejoin_limit` judges the separate S09 `clean` result, not S03.
 - **Replication record:** after each abrupt variant, passed or failed,
   `S03/<variant>/replication-state.txt` keeps the Events of the members'
   Pods, old and new (the deleted Pod's `Killing`, the replacement's
@@ -2877,8 +2882,11 @@ flowchart TD
 v0.1 candidate pass gate. This historical scenario and its `clean`/
 `diverged` evidence remain here unchanged for future implementation;
 v0.1 must hold suspicious retained data and use an explicitly approved S10
-replacement-storage rebuild rather than unsafe failback. S03's current
-embedded S09 `clean` test must be disentangled before candidate acceptance.
+replacement-storage rebuild rather than unsafe failback. On Kind, each S03
+variant records the deleted master's return as an S09 `clean` result
+(`ha-former-primary-rejoin-clean`), separate from S03's own result. No
+lane requires it and the candidate verifier does not count it; a `fail`
+or `blocked` one is shown for review.
 
 - **Level:** real database on Kind for the variant `clean`; VM lab for
   `diverged`.
@@ -2896,6 +2904,21 @@ embedded S09 `clean` test must be disentangled before candidate acceptance.
 - **Expected, `clean`:** within `rejoin_limit` the member is a slave that
   holds all rows, either directly or after the verification step. The run
   records which path was taken and how long the member was held back.
+- **Recorded from S03 on Kind:** `allMembersBackWithin` is the time from
+  the deletion of the master Pod to S03's outcome (all three members an
+  active master or a standby slave, the status naming the new master and
+  the client acknowledged), with `s03Variant`, `masterBefore` and
+  `masterAfter`. Over `rejoin_limit` it is a `fail`, also when a later S03
+  check did not complete. An unset limit is `blocked` with
+  `time_limit_unset`; an outcome not reached, or a time not measured, is
+  `blocked` with `measurement_missing` and the measurement `unknown`, never
+  0. Within the limit it is a `pass` only when the former master was read
+  as a slave after the stable period and S03's data rules held on every
+  member with every applier's fail count 0; otherwise `blocked`. When
+  CUBRID elected the deleted member master again (POC-19), no former
+  master returned as a slave, and the result is `not_applicable`. The
+  record is not a held-member or verification check: the Kind S03 run has
+  no diverged data, and nothing here changes the `diverged` rules.
 - **Expected, `diverged`:** the member is not counted as healthy; the status
   says that a manual step or a rebuild is required.
 - **Must never happen:** rows that exist only on the diverged former master
@@ -3690,7 +3713,7 @@ measured; **unset** limits have neither a value nor a baseline.
 | `failover_limit` | Start of fault until managed `-rw` write succeeds; strict for the remaining required variants. For S03 `graceful` and VM S04, report the former threshold only as a measurement under the 2026-11-21 decision | Kind on a GitHub-hosted runner: 30 seconds for legacy S03 `graceful`; VM lab S15 node drain, 1 minute; S04 historical comparison 30 seconds, **not v0.1 release gate** | Kind/VM: measured historical bounds; candidate treatment requires verifier alignment |
 | `quarantined_failover_limit` | The same, for a master Pod whose termination the Operator cannot see confirmed: S03 `abrupt` and `abrupt-first-member` (deleted with `--force`) and S06 `absent-during-failover` (deleted while the Operator is absent). It is the write quarantine's availability cost (ADR-0005, section 8) | Kind on a GitHub-hosted runner: 6 minutes. VM lab: unset | Kind: measured, one run |
 | `stable_period` | How long SQL must keep succeeding before recovery is counted | 30 seconds | choice |
-| `rejoin_limit` | Member available again until it holds all rows as a slave | Kind on a GitHub-hosted runner: 5 minutes, measured from the start of the fault. VM lab: unset | Kind: measured |
+| `rejoin_limit` | Member available again until it holds all rows as a slave; judges S09 `clean`, which the Kind suite records from each S03 variant, not S03 | Kind on a GitHub-hosted runner: 5 minutes, measured from the start of the fault. VM lab: unset | Kind: measured |
 | `vm_return_limit` | VM powered on until its member has rejoined | unset | unset |
 | `broker_recovery_limit` | Broker Pods killed until a new connection succeeds | Kind on a GitHub-hosted runner: 1 minute. VM lab: unset | Kind: measured |
 | `operator_resync_limit` | Operator started until status matches fresh observations | Kind on a GitHub-hosted runner: 2 minutes. VM lab: unset | Kind: measured |

@@ -574,6 +574,12 @@ func TestVerifierCountsDisclosedMeasurementsAsGo(t *testing.T) {
 		{"graceful termination over failover_limit", gracefulKey,
 			timeLimitOnly(kindRunID, s03Graceful, failoverLimit, "30s", "41.2s > 30s"),
 			failDisclosed, []string{"failover_limit 41.2s > 30s", "raw fail kept"}},
+		// The runner no longer judges S03 by rejoin_limit: the former
+		// master's return is recorded as S09 clean.
+		{"graceful termination over failover_limit, judged without rejoin_limit", gracefulKey,
+			then(timeLimitOnly(kindRunID, s03Graceful, failoverLimit, "30s", "41.2s > 30s"),
+				func(runs []evidence.Summary) { delete(scenarioOf(runs, kindRunID, s03Graceful).Limits, limitRejoin) }),
+			failDisclosed, []string{"failover_limit 41.2s > 30s", "raw fail kept"}},
 		{"VM power loss over failover_limit", powerOffKey,
 			timeLimitOnly(powerOffRunID, s04PowerOff, failoverLimit, "30s", "48.017s > 30s"),
 			failDisclosed, []string{"failover_limit 48.017s > 30s"}},
@@ -792,7 +798,8 @@ func TestVerifierNeedsReviewForUnmappedResults(t *testing.T) {
 	}
 }
 
-// S09 is deferred to v0.2: a recorded S09 result is shown but never
+// S09 is deferred to v0.2: a recorded S09 result, which the Kind suite
+// records from each S03 step under its own key, is shown but never
 // required. A pass or not_run is not counted; a fail or blocked needs review,
 // because the contract keeps S09's held-member safety behavior and a lane
 // fails on a failed result it does not require.
@@ -802,10 +809,11 @@ func TestVerifierDoesNotCountDeferredResults(t *testing.T) {
 		overall string
 		row     string
 	}{
-		{evidence.Pass, overallGo, "| S09 | clean | v0.2 DEFERRED | PASS | PASS | NOT COUNTED |"},
-		{evidence.NotRun, overallGo, "| S09 | clean | v0.2 DEFERRED | NOT_RUN | NOT_RUN | NOT COUNTED |"},
-		{evidence.Fail, overallReview, "| S09 | clean | v0.2 DEFERRED | FAIL | FAIL | REVIEW REQUIRED |"},
-		{evidence.Blocked, overallReview, "| S09 | clean | v0.2 DEFERRED | BLOCKED | BLOCKED | REVIEW REQUIRED |"},
+		{evidence.Pass, overallGo, "PASS | PASS | NOT COUNTED |"},
+		{evidence.NotRun, overallGo, "NOT_RUN | NOT_RUN | NOT COUNTED |"},
+		{evidence.NotApplicable, overallGo, "NOT_APPLICABLE | NOT_APPLICABLE | NOT COUNTED |"},
+		{evidence.Fail, overallReview, "FAIL | FAIL | REVIEW REQUIRED |"},
+		{evidence.Blocked, overallReview, "BLOCKED | BLOCKED | REVIEW REQUIRED |"},
 	}
 	for _, tc := range tests {
 		t.Run(string(tc.result), func(t *testing.T) {
@@ -824,8 +832,9 @@ func TestVerifierDoesNotCountDeferredResults(t *testing.T) {
 			if ok != (tc.overall == overallGo) || !strings.Contains(out, tc.overall) {
 				t.Fatalf("a deferred S09 %s did not give %q:\n%s", tc.result, tc.overall, out)
 			}
-			if !strings.Contains(out, tc.row) {
-				t.Errorf("the deferred result is not shown as %q:\n%s", tc.row, out)
+			row := "| ha-former-primary-rejoin-clean (S09) | clean | v0.2 DEFERRED | " + tc.row
+			if !strings.Contains(out, row) {
+				t.Errorf("the deferred result is not shown as %q:\n%s", row, out)
 			}
 			if strings.Contains(requiredTable(out), "S09") {
 				t.Errorf("S09 is listed as a required variant:\n%s", out)
@@ -835,8 +844,8 @@ func TestVerifierDoesNotCountDeferredResults(t *testing.T) {
 }
 
 // A problem the runner records is never excused by starting with the name of
-// a result without a key: a credential found in a not-counted S09 result's
-// evidence still blocks the run.
+// a result that is not counted: a credential found in a not-counted S09
+// result's evidence still blocks the run.
 func TestVerifierBlocksProblemsNamedAfterAKeylessResult(t *testing.T) {
 	root, manifest := buildCandidate(t, func(runs []evidence.Summary) {
 		runs[0].Scenarios = append(runs[0].Scenarios, passed("S09", "clean"))
