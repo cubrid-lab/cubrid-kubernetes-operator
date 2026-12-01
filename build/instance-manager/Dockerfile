@@ -23,7 +23,7 @@ COPY api/ api/
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /out/instance-manager ./cmd/instance-manager
 
 # Diagnostic-only, amd64 Kind fixture. It is never used by main or release builds.
-COPY build/instance-manager/s10-probe-stop.c /tmp/s10-probe-stop.c
+COPY build/instance-manager/diagnostics/s10-probe-stop.c /tmp/s10-probe-stop.c
 RUN cc -shared -fPIC -O2 -Wall -Wextra -Werror /tmp/s10-probe-stop.c -o /out/s10-probe-stop.so
 
 FROM --platform=linux/amd64 ${CUBRID_IMAGE}
