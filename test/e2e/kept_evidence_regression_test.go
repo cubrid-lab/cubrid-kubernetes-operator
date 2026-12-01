@@ -111,3 +111,22 @@ func TestStoredMetricsSamplesAreListedInTheResult(t *testing.T) {
 		t.Fatalf("evidence = %v, want nothing when no evidence is kept", result.Evidence)
 	}
 }
+
+// When one evidence write of an S03 variant failed, its list has room left
+// in its array. A file the S09 clean result adds to its own evidence, such as
+// its manager memory record, must not replace a file the S03 result added to
+// its list, such as its metrics.
+func TestS03AndRejoinEvidenceDoNotShareAnArray(t *testing.T) {
+	stored := make([]string, 1, 4)
+	stored[0] = "S03/abrupt/history.jsonl" // data-check.json was not written
+	s03, rejoin := s03AndRejoinEvidence(stored, "S03/abrupt/timeline.jsonl", "")
+	want := []string{"S03/abrupt/history.jsonl", "S03/abrupt/timeline.jsonl"}
+	if !slices.Equal(s03, want) || !slices.Equal(rejoin, want) {
+		t.Fatalf("evidence = %v and %v, want %v for both", s03, rejoin, want)
+	}
+	s03 = append(s03, "S03/abrupt/metrics.txt")
+	rejoin = append(rejoin, "S09/clean/manager-memory.txt")
+	if s03[2] != "S03/abrupt/metrics.txt" || rejoin[2] != "S09/clean/manager-memory.txt" {
+		t.Fatalf("S03 evidence = %v, S09 evidence = %v: one replaced the other's file", s03, rejoin)
+	}
+}

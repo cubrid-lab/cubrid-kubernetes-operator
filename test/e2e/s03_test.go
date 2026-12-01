@@ -675,15 +675,9 @@ func (r *haRun) s03(spec context.Context, variant string) {
 		Expect(count).To(BeZero(), "fail count of the applier on %s", slave)
 	}
 
-	files := storeEvidence()
-	if timeline != "" {
-		files = append(files, timeline)
-	}
-	if recoveryFile != "" {
-		files = append(files, recoveryFile)
-	}
 	// The data rules held on every member, the former master among them.
-	rejoin.dataChecked, rejoin.evidence = true, files
+	files, rejoinEvidence := s03AndRejoinEvidence(storeEvidence(), timeline, recoveryFile)
+	rejoin.dataChecked, rejoin.evidence = true, rejoinEvidence
 	since := func(t time.Time) string { return s03ObservedWithin(t, outcome.FaultIssuedAt) }
 	// Writes the client was told are committed while the operator reported
 	// the primary as not resolved: open question Q2 of the contract.
@@ -737,6 +731,23 @@ func (r *haRun) s03(spec context.Context, variant string) {
 		"S03/%s: the Conditions disagreed with CUBRID's heartbeat; see agreement.txt", variant)
 	Expect(agreement.NotJudged).To(BeEmpty(),
 		"S03/%s: a rule on the Conditions could not be judged; see agreement.txt", variant)
+}
+
+// s03AndRejoinEvidence returns the evidence of an S03 variant whose data
+// rules held, the stored files followed by the timeline and the recovery
+// record when they were written, and the evidence of its S09 clean result,
+// the same files in a list of its own. Each result appends to its list
+// later, the manager's memory among them, so the two lists must not share
+// an array, or one result's file could replace the other's.
+func s03AndRejoinEvidence(stored []string, timeline, recoveryFile string) (s03, rejoin []string) {
+	s03 = stored
+	if timeline != "" {
+		s03 = append(s03, timeline)
+	}
+	if recoveryFile != "" {
+		s03 = append(s03, recoveryFile)
+	}
+	return s03, slices.Clone(s03)
 }
 
 // s09Rejoin is what one S03 variant observed of the deleted master's return:

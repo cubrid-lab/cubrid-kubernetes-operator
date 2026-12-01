@@ -1204,17 +1204,21 @@ enforce these items:
 - The Kind S10 step writes its files under `member-rebuild/`, not `S10/`.
 - S03 keeps the accepted metrics samples as `S03/<variant>/metrics.txt`
   ([Conditions during the fault](#conditions-during-the-fault)); the Kind
-  runner writes the file but does not list it in the result's `evidence`,
-  so no index covers it.
+  runner lists the file in the result's `evidence` when it wrote it. It is
+  not in the table above, because a pass does not require that write.
+- The Kind replication stall step writes
+  `replication-stall/metrics-stalled.txt` and
+  `replication-stall/metrics-repaired.txt` but records no result in the
+  summary, so no result's `evidence` lists them.
 - S07 and S15 name `open-connection.jsonl` among their evidence
   ([installed HA](installed-ha.md#evidence)); the runner lists it only when
   its diagnostic read and write succeeded.
 
 The S10 listing `new-volume-before-rebuild.txt` is in the table at both
-levels, although neither runner fails a pass whose listing could not be
-written: the Kind runner leaves out any file it could not write, and the
-installed one discards that write's error. For the candidate, such a pass
-is No-Go, as is a pass missing any other file of the table.
+levels. Both runners block a pass whose listing could not be written, with
+the fault not confirmed; a Kind run without an evidence directory keeps no
+file at all and is judged without it. For the candidate, a pass missing the
+listing is No-Go, as is a pass missing any other file of the table.
 
 ### Conditions during the fault
 
