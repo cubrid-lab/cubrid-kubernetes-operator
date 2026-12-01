@@ -43,6 +43,35 @@ Use the [compatibility limits](../compatibility.md) and
 single-node or emulated run as the three-VM k3s `local-path` reference
 environment, and do not read any run as evidence of CSI behavior.
 
+### Running the Kind suite on the candidate's images
+
+By default the Kind suite builds the manager and Instance Manager images
+from the checkout and loads them with `kind load`, which imports them under
+digests no registry holds. To test the candidate's own registry images, set
+both `E2E_CANDIDATE_MANAGER_IMAGE` and
+`E2E_CANDIDATE_INSTANCE_MANAGER_IMAGE` to an image pinned by digest
+(`<registry/repository>@sha256:<64 lowercase hex>`), or give the
+`candidate-manager-image` and `candidate-instance-manager-image` inputs of a
+manual `test-e2e.yml` run, which accepts only this repository's GHCR images.
+Then:
+
+- Only one of the two, a tag, or any other form stops the run before
+  anything is built. Nothing falls back to a local build.
+- The Kind nodes pull both images by digest with `crictl pull`. A pull that
+  fails after its retries is an environment failure (`blocked`), as a failed
+  image load is.
+- `summary.json` records `operatorImageDigest` and `cubridImageDigest` from
+  the Pods' `imageID`, never from the requested reference. A Pod that ran
+  another digest, or a used image that no Pod was seen running, fails the run.
+- The test-only images, the fake Instance Manager and the SQL workload
+  client, are still built locally and are never recorded as candidate images.
+- The run's commit is still the checkout's `git rev-parse HEAD`. Check out
+  the candidate commit; the suite does not compare the images' revision label
+  with it.
+
+Pulling from GHCR needs the packages to be readable without credentials,
+or registry credentials configured on the Kind nodes.
+
 ## 2. Expand v0.1 required and measured scenarios by variant
 
 The table below is **only a navigation list of scenario families**. It has

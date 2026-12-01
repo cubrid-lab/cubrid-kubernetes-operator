@@ -34,14 +34,18 @@ import (
 )
 
 var (
-	// managerImage is the manager image to be built and loaded for testing.
+	// managerImage is the manager image to be built and loaded for testing,
+	// or the candidate's manager image in candidate mode (candidate_images_test.go).
 	managerImage = "example.com/cubrid-kubernetes-operator:v0.0.1"
 	// fakeIMImage is the test-only fake Instance Manager image (test/fakeim): no CUBRID.
+	// Always built locally; never a candidate image.
 	fakeIMImage = "example.com/cubrid-fake-instance-manager:e2e"
 	// instanceManagerImage is the real Instance Manager image for the
 	// real-database scenarios: the official CUBRID image plus the manager.
+	// In candidate mode it is the candidate's Instance Manager image.
 	instanceManagerImage = "example.com/cubrid-instance-manager:e2e"
 	// workloadImage is the test-only SQL workload client (test/workload/client).
+	// Always built locally; never a candidate image.
 	workloadImage = "example.com/cubrid-workload-client:e2e"
 	// workloadDriver names the driver that image is built with
 	// (test/workload/client/Dockerfile).
@@ -70,6 +74,13 @@ func TestE2E(t *testing.T) {
 	if err := checkBreakSettings(); err != nil {
 		t.Fatal(err)
 	}
+	// Before anything is built: a candidate run with an image that is not
+	// pinned by digest must not start, nor fall back to a local build.
+	images, err := candidateImagesFrom(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	useCandidateImages(images)
 	_, _ = fmt.Fprintf(GinkgoWriter, "Starting cubrid-kubernetes-operator e2e test suite\n")
 	RunSpecs(t, suiteDescription)
 }
@@ -93,16 +104,22 @@ var _ = BeforeSuite(func() {
 	Expect(utils.RequireKindContext()).To(Succeed())
 	kindContextVerified = true
 
-	By("building the manager image")
-	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
-	_, err := utils.Run(cmd)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the manager image")
+	if candidate != nil {
+		// Never built here: the nodes pull the candidate's own manifest.
+		ExpectWithOffset(1, pullCandidateImage(managerImage)).To(Succeed(),
+			"Failed to pull the candidate manager image on Kind")
+	} else {
+		By("building the manager image")
+		cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
+		_, err := utils.Run(cmd)
+		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the manager image")
 
-	// TODO(user): If you want to change the e2e test vendor from Kind,
-	// ensure the image is built and available, then remove the following block.
-	By("loading the manager image on Kind")
-	err = utils.LoadImageToKindClusterWithName(managerImage)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
+		// TODO(user): If you want to change the e2e test vendor from Kind,
+		// ensure the image is built and available, then remove the following block.
+		By("loading the manager image on Kind")
+		err = utils.LoadImageToKindClusterWithName(managerImage)
+		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
+	}
 
 	configureKubectlKubeRC()
 	setupCertManager()
