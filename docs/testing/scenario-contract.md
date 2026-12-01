@@ -1090,6 +1090,24 @@ reader can tell what to expect.
 
 A scenario with variants keeps these files below `<scenario-id>/<variant>/`.
 
+The tree names the files and where they go. It does not make every file
+required for every scenario. For these three, the results below have none, and
+the common list does not require it of them:
+
+| File | Where a result has none |
+|---|---|
+| `timeline.jsonl` | Kind: S01, the three S14 results, and S10. VM lab: S10; the S11 variants `complete`, `missing-destination`, `denied-credentials`, `signature-mismatch`, `interrupted-upload`, `overlapping` and `graceful-stop`; the S12 variants `exact`, `tampered` and `wrong-target`, and both `graceful-stop` placements; also LAB00 (both variants), LAB01 and the soak run (`SOAK`) |
+| `history.jsonl` | S00 and S13, which run no workload client, and LAB00 (both variants). On the VM lab, no scenario after LAB01 writes a `history.jsonl` of its own: the shared client history is `LAB01/history.jsonl`, which the LAB01 result lists |
+| `data-check.json` | S00, S13 and LAB00 (both variants). On the VM lab, S11 `complete` has no data check; the other S11 variants, and S12 `tampered` and `wrong-target`, keep the source's check as `source-data-check.json`; the soak run keeps the report of each check as `SOAK/check-NNN.json` |
+
+The Kind S09 `clean` result keeps none of the three files of its own. It is
+observed during an S03 variant: besides its own
+`S09/clean/manager-memory.txt`, the files it lists are that variant's.
+
+This changes no result rule. `pass` still needs all required evidence
+([Results](#results)): the files the scenario's own section names, and for a
+v0.1 candidate those of the table below.
+
 ### Minimum evidence of each required result
 
 The table names, for each registered result a v0.1 candidate requires, the
@@ -1190,17 +1208,6 @@ file's result cannot be Go.
 **Where this contract and the runners differ.** The verifier does not
 enforce these items:
 
-- The list at the top of this section names `history.jsonl`, `timeline.jsonl`
-  and `data-check.json` for every scenario. The runners write no
-  `timeline.jsonl` for Kind S01, S14 (all three results) and S10, nor for
-  VM-lab S10, S11 `complete`, `missing-destination`, `denied-credentials`,
-  `signature-mismatch`, `interrupted-upload`, `overlapping` and
-  `graceful-stop`, and S12 `exact`, `tampered`, `wrong-target` and both
-  `graceful-stop` placements; no `history.jsonl` or `data-check.json` for
-  S00 and S13, which run no workload client; no per-scenario
-  `history.jsonl` on the VM lab (all of it is in LAB01's); no data check for
-  S11 `complete`; and only a `source-data-check.json` for the other S11
-  variants and S12 `tampered` and `wrong-target`.
 - The Kind S10 step writes its files under `member-rebuild/`, not `S10/`.
 - S03 keeps the accepted metrics samples as `S03/<variant>/metrics.txt`
   ([Conditions during the fault](#conditions-during-the-fault)); the Kind
@@ -2210,7 +2217,8 @@ nothing is left.
 
 S00–S15 identify scenario families. See [candidate acceptance](#v01-candidate-acceptance--2026-11-21-decision) for the required variants, repeated-fault coverage and former-primary rejoin scope. Each diagram summarizes the scenario. The detailed expectations and evidence below it determine the verdict. Every
 scenario that candidate acceptance requires needs the evidence listed in
-[Evidence](#evidence); a scenario adds to that list where it needs more.
+[Evidence](#evidence), except a file that section says the result has none of;
+a scenario adds to that list where it needs more.
 
 ### S00: install and single-database smoke test
 
