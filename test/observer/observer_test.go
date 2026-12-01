@@ -23,11 +23,14 @@ import (
 	"time"
 )
 
-// The gauge and labels the tests name most.
+// The gauge, labels and Condition texts the tests name most.
 const (
 	readyGauge     = "cubrid_cluster_ready"
 	labelCluster   = "cluster"
 	labelNamespace = "namespace"
+	statusFalse    = "False"
+	// routingNotReady is the reason Judge gives for a False RoutingReady.
+	routingNotReady = "RoutingReady is False"
 )
 
 var t0 = time.Date(2026, 10, 23, 12, 0, 0, 0, time.UTC)
@@ -93,9 +96,9 @@ func TestJudgeHealthyOnlyWithFreshStatusAndMeasuredMetrics(t *testing.T) {
 			"status unavailable"},
 		"a Condition is False": {func(s *Sample) {
 			c := s.Status.Conditions["RoutingReady"]
-			c.Status = "False"
+			c.Status = statusFalse
 			s.Status.Conditions["RoutingReady"] = c
-		}, "RoutingReady is False"},
+		}, routingNotReady},
 		"a Condition is missing": {func(s *Sample) { delete(s.Status.Conditions, "PrimaryResolved") },
 			"PrimaryResolved is missing"},
 		"Prometheus could not be queried": {func(s *Sample) {
@@ -147,7 +150,7 @@ func conditionsFalse(names ...string) Sample {
 	for i, c := range HealthConditions {
 		if slices.Contains(names, c) {
 			cond := s.Status.Conditions[c]
-			cond.Status = "False"
+			cond.Status = statusFalse
 			s.Status.Conditions[c] = cond
 			s.Metrics.Series[i] = gaugeSeries(conditionGauges[i], 0, 80)
 		}
@@ -169,7 +172,7 @@ func TestJudgeIsNotHealthyWhileReadyAndReplicationStayTrue(t *testing.T) {
 	}{
 		"the pattern of the VM power-off run": {
 			[]string{"HAReady", "PrimaryResolved", "RoutingReady"},
-			[]string{"HAReady is False", "PrimaryResolved is False", "RoutingReady is False",
+			[]string{"HAReady is False", "PrimaryResolved is False", routingNotReady,
 				"cubrid_cluster_ha_ready is 0", "cubrid_cluster_primary_resolved is 0",
 				"cubrid_cluster_routing_ready is 0"},
 		},
@@ -183,7 +186,7 @@ func TestJudgeIsNotHealthyWhileReadyAndReplicationStayTrue(t *testing.T) {
 		},
 		"only RoutingReady is False": {
 			[]string{"RoutingReady"},
-			[]string{"RoutingReady is False", "cubrid_cluster_routing_ready is 0"},
+			[]string{routingNotReady, "cubrid_cluster_routing_ready is 0"},
 		},
 	}
 	for name, tc := range cases {
@@ -237,7 +240,7 @@ func TestCheckDoesNotJudgeAMetricScrapedAcrossATransition(t *testing.T) {
 	before := Sample{At: at(10), Status: healthyStatus(10, 5)}
 	after := Sample{At: at(40), Status: healthyStatus(40, 5)}
 	c := after.Status.Conditions["RoutingReady"]
-	c.Status, c.LastTransitionTime = "False", at(30)
+	c.Status, c.LastTransitionTime = statusFalse, at(30)
 	after.Status.Conditions["RoutingReady"] = c
 	// Scraped while the Condition was still True or after it changed: the
 	// observer cannot tell which status the gauge mirrors.
