@@ -307,3 +307,27 @@ Credentials are redacted through the existing evidence writer. Kubeconfigs,
 Secret contents and arbitrary Deployment/Pod environment values are never
 serialized as evidence. Keep real lab evidence in the authorized private
 destination and follow [lab access guidance](lab-access.md).
+
+### Harness build
+
+`LAB00/record.json`, and the installed HA run's `LAB01/record.json`, hold
+`harnessBuild`, which a note in `summary.json` repeats. It describes the
+command that made the run, as Go stamps it into the binary
+(`runtime/debug.ReadBuildInfo`):
+
+- `revision`: the commit the command was built from;
+- `modified`: `true` when Go found uncommitted or untracked files in that
+  tree at the build, `false` when it found none;
+- `goVersion`: the Go toolchain of the build.
+
+Build the command with `go build` of its package directory, as under
+[Inputs](#inputs), in a clone, whose `.git` is a directory. Go 1.26 does not
+take a linked Git worktree, whose `.git` is a file, as a checkout. A binary
+built in a worktree inside another checkout records that outer checkout's
+commit and state, not those of the source built, and the command cannot tell.
+A value the binary does not hold is
+recorded as `unknown`. `go build -buildvcs=false` leaves `revision` and
+`modified` `unknown`, and so do `go run` and `go test` by default;
+`-buildvcs=true` makes those two stamp them. `-commit` declares the installed
+Operator's commit and never fills them. The values are recorded only: no
+verdict and no verifier reads them.

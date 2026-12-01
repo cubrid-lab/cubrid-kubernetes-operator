@@ -142,6 +142,7 @@ type record struct {
 	ExpectedInstanceImage string          `json:"expectedInstanceManagerImage"`
 	StorageClass          string          `json:"storageClass"`
 	StorageProvisioner    string          `json:"storageProvisioner,omitempty"`
+	HarnessBuild          harnessBuild    `json:"harnessBuild"` // the command that made the run
 	Operator              managerIdentity `json:"operator"`
 	OperatorAfter         managerIdentity `json:"operatorAfter"`
 	Database              imageIdentity   `json:"database"`
@@ -293,7 +294,7 @@ func (r *Runner) Run(ctx context.Context, cfg Config) (runErr error) {
 	}
 	rec := record{RunID: string(uuid.NewUUID()), Namespace: cfg.Namespace, SelectedCommit: cfg.Commit,
 		ExpectedOperatorImage: cfg.OperatorImage, ExpectedInstanceImage: cfg.InstanceManagerImage,
-		StorageClass: cfg.StorageClass, SQL: []sqlStep{}, Cleanup: "not owned",
+		StorageClass: cfg.StorageClass, SQL: []sqlStep{}, Cleanup: "not owned", HarnessBuild: readHarnessBuild(),
 		NamespaceMode: cfg.NamespaceMode, CleanupScope: "namespace-uid", RetainedPVCs: []pvcIdentity{}}
 	summary := evidence.Summary{RunID: rec.RunID, StartedAt: time.Now().UTC(),
 		Environment: evidence.Environment{Level: cfg.Level, OperatorCommit: cfg.Commit,
@@ -302,7 +303,8 @@ func (r *Runner) Run(ctx context.Context, cfg Config) (runErr error) {
 		Notes: []string{"Connection smoke against an installed Operator; no installation, VM fault or S00-S15 qualification",
 			"Commit is selected by the campaign; actual runtime image identities are recorded separately",
 			"A fresh namespace's cleanup waits until the volumes bound to its claims are deleted; a preallocated " +
-				"namespace's retained volumes are not deleted"}}
+				"namespace's retained volumes are not deleted",
+			rec.HarnessBuild.note()}}
 	lane, variant := cfg.smokeLane()
 	if cfg.NamespaceMode == PreallocatedNamespace {
 		rec.CleanupScope = ownedWorkloadsScope

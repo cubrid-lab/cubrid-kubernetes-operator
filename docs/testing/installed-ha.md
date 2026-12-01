@@ -45,6 +45,9 @@ make test-lab LAB_CONTEXT=<context> LAB_TARGET=<lab> LAB_COMMAND='bin/installed-
   -level vm-lab -evidence-dir <empty directory outside the lab>'
 ```
 
+Build it as the [harness build](installed-smoke.md#harness-build) record
+requires: in a clone, not a linked Git worktree.
+
 In addition to the smoke's inputs:
 - `-workload-image` is the SQL workload client that the Development images
   workflow publishes ([compatibility](../compatibility.md)). It must be
@@ -6245,7 +6248,9 @@ and S12 variant other than `complete` and `exact` only those under
 `S11/<variant>/` or `S12/<variant>/`.
 - `LAB01/record.json`: identities before and after, the starting state with
   the time it took to form, the roles at the end, the seed prefix and the
-  Secret's source, operation counts and cleanup;
+  Secret's source, operation counts and cleanup, and `harnessBuild`, the
+  build of the command that made the run
+  ([harness build](installed-smoke.md#harness-build));
 - `LAB01/history.jsonl`: the run's shared history, which the data rules judge: LAB01's
   client first, then every later scenario's clients. Each scenario's `operations` in
   `summary.json` counts only its own operations, not the whole file;
