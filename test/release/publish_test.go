@@ -55,6 +55,14 @@ type ghRelease struct {
 	Target string
 	Body   string
 	Assets []*ghAsset
+	// Prerelease is the field of that name. MakeLatest is the make_latest
+	// that the PATCH which published the release sent, empty when it sent
+	// none. A make_latest sent while the release stays a draft is not kept:
+	// GitHub most likely does not carry it over to publication (inferred
+	// from other projects' reports, not observed on this repository), and
+	// it does not return the field, so only the publishing request counts.
+	Prerelease bool
+	MakeLatest string
 }
 
 // github is the stand-in API. Fields named fail* make one request fail once.
@@ -103,7 +111,7 @@ func (g *github) release(id int) *ghRelease {
 
 func (g *github) releaseJSON(r *ghRelease) map[string]any {
 	return map[string]any{"id": r.ID, "tag_name": r.Tag, "draft": r.Draft, "target_commitish": r.Target,
-		fieldName: r.Tag, "body": r.Body}
+		fieldName: r.Tag, "body": r.Body, "prerelease": r.Prerelease}
 }
 
 func reply(w http.ResponseWriter, code int, v any) {
@@ -234,10 +242,28 @@ func (g *github) patchRelease(r *ghRelease, body []byte) bool {
 	if b, ok := in["body"].(string); ok {
 		r.Body = b
 	}
+	// The API takes prerelease as a boolean and make_latest as one of the
+	// strings "true", "false" or "legacy".
+	if v, ok := in["prerelease"]; ok {
+		if b, isBool := v.(bool); isBool {
+			r.Prerelease = b
+		} else {
+			g.problems = append(g.problems, "prerelease is not a boolean: "+string(body))
+		}
+	}
+	makeLatest := ""
+	if v, ok := in["make_latest"]; ok {
+		if s, isString := v.(string); isString && (s == "true" || s == "false" || s == "legacy") {
+			makeLatest = s
+		} else {
+			g.problems = append(g.problems, `make_latest is not "true", "false" or "legacy": `+string(body))
+		}
+	}
 	if d, ok := in["draft"].(bool); !ok || d {
 		return true
 	}
 	r.Draft = false
+	r.MakeLatest = makeLatest
 	if _, ok := g.tags[r.Tag]; !ok {
 		g.tags[r.Tag] = r.Target
 	}
@@ -500,6 +526,37 @@ func TestPublishRefusesAnExistingVersion(t *testing.T) {
 			requireClean(t, g)
 		})
 	}
+}
+
+// A draft of this version and commit made by another token as a prerelease
+// is resumed as a full release, like a draft the script creates, which is a
+// full release by GitHub's default. The publishing request itself asks for
+// the release to become the latest, because a make_latest sent to a draft
+// most likely does not carry over to publication (security review of #1164).
+func TestPublishResetsTheFieldsOfAResumedDraft(t *testing.T) {
+	g := newGitHub()
+	g.releases = append(g.releases, &ghRelease{ID: 1, Tag: version, Draft: true, Target: sha,
+		Prerelease: true})
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	assets := assetDir(t)
+	if code, out := publish(t, srv, modeDraft, assets); code != 0 || !strings.Contains(out, outResume) {
+		t.Fatalf("resuming the draft: exit %d\n%s", code, out)
+	}
+	if rels, _, _ := g.snapshot(); len(rels) != 1 || rels[0].Prerelease {
+		t.Fatalf("the resumed draft is still a prerelease: %+v", rels)
+	}
+	if code, out := publish(t, srv, modePublish, assets); code != 0 {
+		t.Fatalf("publish: exit %d\n%s", code, out)
+	}
+	rels, tags, _ := g.snapshot()
+	if rels[0].Draft || rels[0].Prerelease || tags[version] != sha {
+		t.Errorf("after publishing: releases %+v, tags %v", rels, tags)
+	}
+	if rels[0].MakeLatest != "true" {
+		t.Errorf("the publishing request sent make_latest %q; want \"true\"", rels[0].MakeLatest)
+	}
+	requireClean(t, g)
 }
 
 // A draft whose file was changed after it was checked is not published.

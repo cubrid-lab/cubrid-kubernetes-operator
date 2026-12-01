@@ -230,7 +230,9 @@ Three workflows take part, and only the last one publishes.
   installation token of the release-PR App, so that CI runs on the release
   PR; `GITHUB_TOKEN` gets no permission. The job runs in the environment
   `release-pr`, which holds that App's credential, and first refuses to run
-  if the publishing App's key is visible to it.
+  if the publishing App's key is visible to it. Before it uses the token, it
+  requires the App that minted it (the token step's `app-slug` output) to be
+  the one the environment variable `RELEASE_PR_APP_SLUG` names.
 - `.github/workflows/release-dry-run.yml` builds and checks the artifacts
   without publishing, as [above](#release-dry-run).
 - `.github/workflows/publish.yml` (*Publish Release*) publishes. A
@@ -277,8 +279,10 @@ this order, and a failure stops every later step:
    minted from the `production` environment's secrets; its own
    `GITHUB_TOKEN` has only `contents: read` and `packages: write`, for the
    image push. No candidate code runs on its runner. In order it:
-   1. checks that the publishing App credential is present and mints the
-      App token;
+   1. checks that the publishing App credential is present, mints the App
+      token, and requires the App that minted it (the token step's
+      `app-slug` output) to be the one the `production` environment
+      variable `RELEASE_APP_SLUG` names, before the token is used;
    2. checks what it downloaded against `verify`'s outputs, not against the
       record: each archive's SHA-256 and the manifest digest inside it, the
       checker binary's SHA-256, and then, with that checker, that
@@ -296,7 +300,12 @@ this order, and a failure stops every later step:
       image digests;
    6. publishes it with `hack/release-publish.sh publish`, only after the
       draft is checked again and the version's tag is confirmed absent right
-      before the publishing request; publishing makes GitHub create the
+      before the publishing request, which also sends `make_latest: "true"`
+      (GitHub's default for a newly published release; a value set on the
+      draft most likely does not carry over). As before, every version is
+      published as a full release that becomes the latest, a patch of an
+      older line or a tag with a suffix such as `-rc.1` included. Publishing
+      makes GitHub create the
       tag at the commit, which is then required, and the published release
       must still hold exactly the verified files;
    7. moves the release PR's label from `autorelease: pending` to
@@ -310,7 +319,7 @@ this order, and a failure stops every later step:
 | A failure before the images were pushed | Starts over; nothing was written |
 | Some images were pushed | Pushes only the missing ones; a tag that already holds the verified digest is left alone |
 | An image tag holds other bytes | Refused before anything is pushed; a maintainer decides |
-| The draft is missing a file, or the answer to its creation was lost | Resumes the one draft for this commit, replaces its notes and files, and checks it again; never creates a second draft |
+| The draft is missing a file, or the answer to its creation was lost | Resumes the one draft for this commit, replaces its notes and files, sets it to a full release (not a prerelease), and checks it again; never creates a second draft |
 | A draft file differs from the verified one | Not published; the rerun replaces the draft's files |
 | The answer to the publication was lost | The step decides from what GitHub then shows: a published release whose tag points at the commit |
 | The version is already published, or its tag exists | Refused before anything is written; nothing is overwritten |
@@ -376,6 +385,19 @@ these together:
   only in `production`, may. *Release PR* refuses to run if the publishing
   key is visible to it, and `release-commit` refuses to run if either key
   is a repository or organization secret.
+- **A check of the App behind each token.** A key stored under the other
+  App's secret names still mints a token. Each job therefore compares the
+  slug of the App that minted its token (the `app-slug` output) with the
+  App its variable names, and stops on a difference or a missing variable.
+  This catches an admin putting a key under the wrong App's secret names:
+  the next run of the workflow fails. It is not a boundary against code.
+  The check runs inside the workflow, after the token is minted (GitHub
+  revokes the token at the end of the job), so a change merged to `main`
+  can leave it out of a workflow, or add a workflow that runs in
+  `release-pr` and uses a wrongly placed key without it. Keeping each key
+  in its own environment is the admin's control. The variables are read
+  as `vars.*`, which falls back to a repository or organization variable
+  of the same name when the environment has none.
 - **A `v*` tag ruleset** that blocks creating, updating and deleting tags
   matching `v*` for everyone except the publishing App (its only bypass
   actor). A token without that bypass, such as a branch workflow's
@@ -421,17 +443,21 @@ repository, and neither key is a repository or organization secret.
 - **The environment `release-pr`**: no reviewers, and a deployment branch
   rule that allows `main` only. It holds only the release-PR App's
   secrets, `RELEASE_PR_APP_CLIENT_ID` (its Client ID) and
-  `RELEASE_PR_APP_PRIVATE_KEY` (its private key). Until both exist,
-  *Release PR* warns and updates no release PR.
+  `RELEASE_PR_APP_PRIVATE_KEY` (its private key), and the variable
+  `RELEASE_PR_APP_SLUG`, the App's slug (the last part of its
+  `https://github.com/apps/<slug>` address). Until both secrets exist,
+  *Release PR* warns and updates no release PR; once they exist, it fails
+  if the variable is missing or names another App.
 - **The publishing App**, with *Contents: read and write* and *Pull
   requests: read and write*, the only bypass actor of the tag ruleset.
 - **The environment `production`**: required reviewers with *Prevent
   self-review* on, *Allow administrators to bypass* off, and a deployment
   branch rule that allows exactly the branch `main`. It alone holds the
   publishing App's secrets, `RELEASE_APP_CLIENT_ID` and
-  `RELEASE_APP_PRIVATE_KEY`. `publish.yml` refuses to run unless the
-  reviewer and branch settings are as listed, and the publish job fails
-  without the secrets.
+  `RELEASE_APP_PRIVATE_KEY`, and the variable `RELEASE_APP_SLUG`, that
+  App's slug. `publish.yml` refuses to run unless the reviewer and branch
+  settings are as listed, and the publish job fails without the secrets,
+  without the variable, or when the token's App is not the one it names.
 - **A tag ruleset** on `v*` (creation, update and deletion restricted)
   whose only bypass actor is the publishing App.
 - **Immutable releases**, turned on in the repository settings.
@@ -448,7 +474,10 @@ files and tags: a first draft and publication; a failed upload, after which
 publication is refused and the rerun resumes the same draft; a lost answer to
 the draft's creation and to the publication; a published release, a tag
 without a release and a draft for another commit, each refused without a
-write; a draft file changed after the check; a tag that appears right
+write; a draft for this commit left by another token as a prerelease,
+which the rerun resets to a full release, and whose publishing request asks
+for it to become the latest; a draft file changed after the check; a tag
+that appears right
 before publication; a published file that is not the verified one; and
 files that do not match `SHA256SUMS`. It runs `hack/release-push-images.sh`
 against a stand-in registry and a stand-in skopeo: a push that fails after
@@ -458,7 +487,10 @@ before any push; and the registry token exchange. It also reads the
 workflows: `publish.yml` has only the manual trigger and runs only from
 `main`; only `publish-production` can write and read secrets (besides the
 key-visibility check), runs in `production` and writes the release with the
-publishing App token; the writing steps come in the order above; the
+publishing App token, which it uses only after the step right after the
+token step finds the token's App slug equal to `RELEASE_APP_SLUG` (another
+App, an empty slug or an unset variable stops it); the writing steps come
+in the order above; the
 reviewer guard refuses an environment without reviewers, with self-review
 allowed, with admin bypass, without a custom branch list, or with any
 branch list other than exactly `main`, and an unreadable one; the key
@@ -470,6 +502,8 @@ candidate is checked out, and is where the trusted outputs come from; that
 only the `installer` job runs `make build-installer`; and that the
 installer is built with digest-pinned images. `release-please.yml` runs in
 `release-pr` with the release-PR App, refuses a visible publishing key,
+checks the token's App slug against `RELEASE_PR_APP_SLUG` in the same way
+but only when a token was minted,
 leaves the action's `release-type` input out, skips the GitHub Release and
 gives `GITHUB_TOKEN` no permission, and the configuration keeps
 `release-type: go`.
@@ -477,6 +511,8 @@ gives `GITHUB_TOKEN` no permission, and the configuration keeps
 Not shown by these tests or by the dry run: the real GitHub API's answers to
 the draft, upload and publication requests; that publishing a draft creates
 the tag at its target commit on this repository; the tag ruleset and
-immutable releases in effect; a push to GHCR; the App token; and
+immutable releases in effect; a push to GHCR; the App token and the
+`app-slug` it reports for the real Apps; how the real API treats
+`prerelease` on a draft and `make_latest` on the publishing request; and
 release-please opening the release PR. The first real publication is the
 first observation of these.
