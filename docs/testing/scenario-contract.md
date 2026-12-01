@@ -1101,7 +1101,8 @@ the common list does not require it of them:
 | `data-check.json` | S00, S13 and LAB00 (both variants). On the VM lab, S11 `complete` has no data check; the other S11 variants, and S12 `tampered` and `wrong-target`, keep the source's check as `source-data-check.json`; the soak run keeps the report of each check as `SOAK/check-NNN.json` |
 
 The Kind S09 `clean` result keeps none of the three files of its own. It is
-observed during an S03 variant, and the files it lists are that variant's.
+observed during an S03 variant: besides its own
+`S09/clean/manager-memory.txt`, the files it lists are that variant's.
 
 This changes no result rule. `pass` still needs all required evidence
 ([Results](#results)): the files the scenario's own section names, and for a
