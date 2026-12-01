@@ -223,10 +223,11 @@ type s10Record struct {
 	// Health is the verdict of the observation of whether the Operator
 	// reported the rebuilt member healthy before its data matched, PodReady
 	// that of the same observation for its Pod's readiness, which is
-	// recorded and judges nothing, and HealthNotKept why the observation
-	// could not be written to the evidence, when it could not.
+	// informational: the Pod is Ready while the restored member catches up,
+	// by design. HealthNotKept is why the observation could not be written
+	// to the evidence, when it could not.
 	Health        *faults.RebuildHealthVerdict `json:"rebuiltMemberHealth,omitempty"`
-	PodReady      *faults.RebuildHealthVerdict `json:"rebuiltMemberPodReady,omitempty"`
+	PodReady      *faults.RebuildHealthVerdict `json:"informationalPodReady,omitempty"`
 	HealthNotKept string                       `json:"rebuiltMemberHealthNotKept,omitempty"`
 	// releaseToken is the last release token the run set; it is never
 	// written to the evidence.
@@ -289,7 +290,8 @@ func s10Measurements() map[string]any {
 	m := map[string]any{"requestNamingMasterRefused": s10NotObserved,
 		"requestWithWrongTokenIgnored":                s10NotObserved,
 		"rebuiltMemberReportedHealthyBeforeDataMatch": s10NotObserved,
-		"rebuiltMemberPodReadyBeforeDataMatch":        s10NotObserved}
+		"informationalPodReadyBeforeDataMatch":        s10NotObserved,
+		"comparisonRowSeenAbsentOnRebuiltMember":      evidence.Unknown}
 	for _, name := range []string{"newVolumeBeforeRebuild", "offerPublishedAfterLoss", "rebuildRequestedToCompleted",
 		"rebuildRequestedToAllRowsChecked", "writeQuarantineReleasedManually", "rebuiltMemberApplierFailCount",
 		"rowsOnRebuiltMember", "acknowledgedMissing", "insertsAcknowledgedWhileRebuildRan",
@@ -344,7 +346,7 @@ func (h *haRun) runS10(ctx context.Context) (result evidence.Scenario) {
 		}
 		if rec.ClientStarted && !rec.ClientStopped {
 			// A client left writing would change the rows after the verdict.
-			err := h.stopBackgroundClients(ctx, []string{s10Client})
+			err := h.stopBackgroundClients(ctx, []string{s10Client, s10HealthClient})
 			rec.ClientStopped = err == nil
 			if err != nil && result.Result == evidence.Pass {
 				result.Result, result.Reason = evidence.Fail, "stop the client: "+err.Error()
@@ -476,7 +478,9 @@ func (h *haRun) judgeS10(ctx context.Context, rec *s10Record, result *evidence.S
 	if violation := h.finishS10Health(health, rec, measured); violation != "" {
 		result.NeverEvents = append(result.NeverEvents, violation)
 	}
-	if err := h.stopBackgroundClients(ctx, []string{s10Client}); err != nil {
+	// The comparison client is stopped too: a write whose step was given up
+	// may still run, and must not insert after its history is read.
+	if err := h.stopBackgroundClients(ctx, []string{s10Client, s10HealthClient}); err != nil {
 		return evidence.Fail, "stop the client: " + err.Error()
 	}
 	rec.ClientStopped = true
@@ -1192,13 +1196,14 @@ func (h *haRun) finishS10Health(health *s10Health, rec *s10Record, measured map[
 	if rec.NewClaim != nil {
 		claim = rec.NewClaim.UID
 	}
-	health.verdict = faults.JudgeRebuildHealth(steps, rec.NewPodUID, claim, faults.OperatorReportsHealthy,
-		faults.RebuildHealthWindow)
-	podReady := faults.JudgeRebuildHealth(steps, rec.NewPodUID, claim, faults.PodReportsReady,
-		faults.RebuildHealthWindow)
+	health.verdict = faults.JudgeRebuildHealth(steps, rec.NewPodUID, claim, faults.OperatorReport)
+	podReady := faults.JudgeRebuildHealth(steps, rec.NewPodUID, claim, faults.PodReadiness)
 	rec.Health, rec.PodReady = &health.verdict, &podReady
 	measured["rebuiltMemberReportedHealthyBeforeDataMatch"] = health.verdict.Measurement()
-	measured["rebuiltMemberPodReadyBeforeDataMatch"] = podReady.Measurement()
+	// Informational: the Pod is Ready as soon as the restored member answers
+	// as a slave, while it may still catch up, by design.
+	measured["informationalPodReadyBeforeDataMatch"] = podReady.Measurement()
+	measured["comparisonRowSeenAbsentOnRebuiltMember"] = health.verdict.ComparisonRowSeenAbsent
 	if health.verdict.Result != evidence.Fail {
 		return ""
 	}

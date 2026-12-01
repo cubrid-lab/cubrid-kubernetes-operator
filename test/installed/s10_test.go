@@ -158,6 +158,11 @@ type s10Fake struct {
 	// podReplacedAgain says that podReplacedAfter has replaced the Pod, and
 	// listedHolds that a listing showed the restored database.
 	podReplacedAgain, listedHolds bool
+	// rowsSinceHolds counts the reads of the member's rows since then.
+	rowsSinceHolds int
+	// healthScripts are the comparison client's write scripts, and
+	// healthEvents when the run stopped that client and read its history.
+	healthScripts, healthEvents []string
 
 	member, master     string
 	accepted           time.Time
@@ -207,9 +212,17 @@ func newS10Fixture(t *testing.T, cfg HAConfig, master string) (*haFixture, *s10F
 		switch {
 		case script == "touch /tmp/"+testHealthClient+".jsonl":
 			return "", nil, true
-		case !strings.HasPrefix(script, "CLIENT_ID="+testHealthClient+" "):
+		case strings.HasPrefix(script, "p=$(cat /tmp/"+testHealthClient+".pid "):
+			fake.mu.Lock()
+			fake.healthEvents = append(fake.healthEvents, "stop")
+			fake.mu.Unlock()
+			return "stopped\n", nil, true
+		case !strings.Contains(script, "CLIENT_ID="+testHealthClient+" "):
 			return "", nil, false
 		}
+		fake.mu.Lock()
+		fake.healthScripts = append(fake.healthScripts, script)
+		fake.mu.Unlock()
 		var seq int
 		if _, err := fmt.Sscanf(strings.SplitN(script, "START_SEQ=", 2)[1], "%d", &seq); err != nil {
 			t.Errorf("comparison write %q: %v", script, err)
@@ -227,6 +240,9 @@ func newS10Fixture(t *testing.T, cfg HAConfig, master string) (*haFixture, *s10F
 	}
 	f.csqlHook = func(pod, sql string) (string, error, bool) {
 		fake.mu.Lock()
+		if pod == member && strings.Contains(sql, "FROM ledger") && fake.listedHolds {
+			fake.rowsSinceHolds++
+		}
 		// The reads before the request are LAB01's and the checks of the
 		// starting state, which the knobs leave alone.
 		collected, rowsFail, lagging := fake.collected || len(fake.requests) == 0, fake.rowsFail, fake.lagging
@@ -259,6 +275,7 @@ func newS10Fixture(t *testing.T, cfg HAConfig, master string) (*haFixture, *s10F
 		if id == testHealthClient {
 			defer fake.mu.Unlock()
 			fake.collected = true
+			fake.healthEvents = append(fake.healthEvents, "collect")
 			return fake.healthHistory
 		}
 		at := fake.acceptedAt().Add(2 * time.Second)
@@ -464,9 +481,10 @@ func (s *s10Fake) operator(t *testing.T) func(context.Context, client.WithWatch,
 		for i := range cluster.Status.Instances {
 			if in := &cluster.Status.Instances[i]; in.Name == s.member {
 				in.Role, in.Ready = "", false
-				// The member answers as a slave only once its database is in
-				// place, as a listing of it shows.
-				if s.finished && s.listedHolds {
+				// The member answers as a slave once its database is in place,
+				// as a listing of it shows, and the Operator reports it
+				// released a pass later: here after two reads of its rows.
+				if s.finished && s.listedHolds && s.rowsSinceHolds >= 2 {
 					in.Role, in.Ready = databasev1alpha1.RoleSlave, true
 				}
 			}
@@ -1138,6 +1156,24 @@ func TestRunS10ObservesTheRebuiltMemberReportedHealthyOnlyAfterItsDataMatches(t 
 	if len(fake.healthWrites) == 0 || fake.healthWrites[0] != 0 {
 		t.Fatalf("comparison writes came after %v requests, want the first before the request", fake.healthWrites)
 	}
+	// Every comparison row was in the member's rows whenever they were read,
+	// so the pass shows nothing about a catch-up, and says so. The Pod's
+	// readiness is recorded under a name that is not a never-event.
+	if s10.Measurements["comparisonRowSeenAbsentOnRebuiltMember"] != false ||
+		s10.Measurements["informationalPodReadyBeforeDataMatch"] == nil ||
+		s10.Measurements["rebuiltMemberPodReadyBeforeDataMatch"] != nil {
+		t.Errorf("S10 measurements = %v", s10.Measurements)
+	}
+	// The comparison client is stopped before its history is read, and each
+	// write records its process, so that no insert lands after the read.
+	if !slices.Equal(fake.healthEvents, []string{"stop", "collect"}) {
+		t.Errorf("the comparison client was %v, want stopped, then read", fake.healthEvents)
+	}
+	for _, script := range fake.healthScripts {
+		if !strings.Contains(script, "> /tmp/"+testHealthClient+".pid") {
+			t.Errorf("comparison write %q records no process", script)
+		}
+	}
 	kinds := map[string]int{}
 	for _, s := range healthSteps(t, cfg.EvidenceDir) {
 		kinds[s.Kind]++
@@ -1184,7 +1220,8 @@ func TestRunS10FailsWhenTheRebuiltMemberIsReportedHealthyBeforeItsDataMatches(t 
 		!slices.Contains(s10.Evidence, testHealthFile) {
 		t.Fatalf("S10 = %+v, want failed for the report before the data matched", s10)
 	}
-	if s10.Measurements["acknowledgedMissing"] != 0.0 {
+	if s10.Measurements["acknowledgedMissing"] != 0.0 ||
+		s10.Measurements["comparisonRowSeenAbsentOnRebuiltMember"] != true {
 		t.Fatalf("S10 measurements = %v, want the data check to hold: the fail is the early report", s10.Measurements)
 	}
 }

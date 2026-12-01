@@ -70,13 +70,6 @@ const (
 	ListingHoldsDatabase = "holds-database"
 )
 
-// RebuildHealthWindow bounds how long before the first reading that reports
-// the rebuilt member healthy that report may have begun without a read of the
-// member's rows attesting it: from the end of the last reading that reported
-// it not healthy until the end of the read of its rows that showed every
-// comparison row. A longer window leaves the observation unverified.
-var RebuildHealthWindow = 30 * time.Second
-
 // RebuildHealthStepBound bounds each step of the observation.
 var RebuildHealthStepBound = 20 * time.Second
 
@@ -87,13 +80,19 @@ const rebuildHealthTail = 2
 
 // ComparisonWriteScript is the shell script that writes the comparison row of
 // sequence number seq as client, one insert through the read-write Service
-// with nothing rolled back, in the workload client. It prints the client's
-// history and also appends it to /tmp/<client>.jsonl, where the run collects
-// it into its history as it collects a background client's, so that an
-// answer the run did not receive is in the data check too.
+// with nothing rolled back, in the workload client. The client appends its
+// history straight to /tmp/<client>.jsonl, which must exist, where the run
+// collects it into its history as it collects a background client's, so that
+// an answer the run did not receive is in the data check too; the script
+// prints what this write appended. The client's process ID is in
+// /tmp/<client>.pid, as a background client's, so that the run stops a write
+// whose step it gave up on before it reads the history; a write still running
+// from an earlier step is stopped before the next one starts.
 func ComparisonWriteScript(client string, seq int) string {
-	return fmt.Sprintf("CLIENT_ID=%[1]s START_SEQ=%[2]d OPS=1 ROLLBACK_EVERY=0 READ_EVERY=0 workload run "+
-		"2>>/tmp/%[1]s.err | tee -a /tmp/%[1]s.jsonl", client, seq)
+	return fmt.Sprintf(`f=/tmp/%[1]s; p=$(cat "$f.pid" 2>/dev/null); [ -n "$p" ] && kill "$p" 2>/dev/null; `+
+		`s=$(wc -c < "$f.jsonl"); CLIENT_ID=%[1]s START_SEQ=%[2]d OPS=1 ROLLBACK_EVERY=0 READ_EVERY=0 `+
+		`workload run >> "$f.jsonl" 2>> "$f.err" & echo $! > /tmp/%[1]s.pid; wait $!; tail -c +$((s + 1)) "$f.jsonl"`,
+		client, seq)
 }
 
 // AcknowledgedInserts returns the rows of the inserts a client's history
@@ -135,13 +134,16 @@ type RebuildHealthReading struct {
 	ClaimUID string `json:"claimUID"`
 	// StatusLastObserved is status.lastObservedTime; zero when it is unset.
 	StatusLastObserved time.Time `json:"statusLastObservedTime"`
-	// InStatus says that status.instances has the member; Role, Ready and
-	// Unfinished are its role, its ready and the state of its
-	// unfinishedDatabase, "" when it has none.
-	InStatus   bool   `json:"inStatus"`
-	Role       string `json:"role,omitempty"`
-	Ready      bool   `json:"ready"`
-	Unfinished string `json:"unfinishedDatabase,omitempty"`
+	// InStatus says that status.instances has the member; Role and Ready are
+	// its role and its ready. HasUnfinished says that its entry carries an
+	// unfinishedDatabase (the ownership marker of a restore not released
+	// yet), whatever its state, and Unfinished is that state, which may be
+	// empty.
+	InStatus      bool   `json:"inStatus"`
+	Role          string `json:"role,omitempty"`
+	Ready         bool   `json:"ready"`
+	HasUnfinished bool   `json:"hasUnfinishedDatabase"`
+	Unfinished    string `json:"unfinishedDatabase,omitempty"`
 	// MemberRebuild and MemberRebuildState are the member and the state of
 	// status.memberRebuild, the rebuild in progress; "" when none is.
 	MemberRebuild      string `json:"memberRebuild,omitempty"`
@@ -173,7 +175,7 @@ func RebuildHealthReadingOf(cluster *databasev1alpha1.CubridCluster, pod *corev1
 		}
 		r.InStatus, r.Role, r.Ready = true, string(in.Role), in.Ready
 		if in.UnfinishedDatabase != nil {
-			r.Unfinished = string(in.UnfinishedDatabase.State)
+			r.HasUnfinished, r.Unfinished = true, string(in.UnfinishedDatabase.State)
 		}
 	}
 	if s.MemberRebuild != nil {
@@ -263,9 +265,10 @@ type RebuildHealthObserver struct {
 
 // StartRebuildHealthObserver takes a health reading and one cycle of steps
 // before it returns, so that they precede whatever the caller does next, and
-// goes on with a cycle every every until it is stopped or ctx ends. A cycle
-// writes a comparison row and lists the database directory while the member
-// has not been listed holding its database, then reads its rows unless it
+// goes on until it is stopped or ctx ends, starting each cycle every after
+// the previous one ended. A cycle writes a comparison row and lists the
+// database directory until a listing has shown the member's database (also
+// after a listing that failed), then reads its rows unless it
 // was just listed without its database, then takes a health reading. Once a
 // listing shows the database, no more rows are written or listings made:
 // rows written later cannot be comparison rows.
@@ -406,9 +409,21 @@ func (o *RebuildHealthObserver) health(ctx context.Context) {
 	})
 }
 
-// HealthSignal says whether a health step reports the member healthy; known
-// is false when the step cannot say.
-type HealthSignal func(step RebuildHealthStep) (healthy, known bool)
+// HealthSignal is one way the member can be reported healthy. Says tells
+// whether a health step reports it so; known is false when the step cannot
+// say. Name says what the report is, in the verdict's reason.
+type HealthSignal struct {
+	Name string
+	Says func(step RebuildHealthStep) (healthy, known bool)
+}
+
+// OperatorReport is the Operator's report of the member
+// (OperatorReportsHealthy), the signal S10 judges.
+var OperatorReport = HealthSignal{Name: "the Operator reported the member healthy", Says: OperatorReportsHealthy}
+
+// PodReadiness is the readiness of the member's Pod (PodReportsReady), which
+// S10 records and does not judge.
+var PodReadiness = HealthSignal{Name: "the member's Pod was Ready", Says: PodReportsReady}
 
 // OperatorReportsHealthy is the Operator's report that the rebuilt member is
 // healthy: in a status that is not stale by the reader rule of
@@ -421,7 +436,7 @@ func OperatorReportsHealthy(step RebuildHealthStep) (healthy, known bool) {
 		step.Start.Sub(r.StatusLastObserved) > staleAfter {
 		return false, false
 	}
-	return r.InStatus && r.Role == string(databasev1alpha1.RoleSlave) && r.Ready && r.Unfinished == "" &&
+	return r.InStatus && r.Role == string(databasev1alpha1.RoleSlave) && r.Ready && !r.HasUnfinished &&
 		r.MemberRebuild != r.Member, true
 }
 
@@ -444,10 +459,13 @@ type RebuildHealthVerdict struct {
 	// reading that reported it healthy.
 	ComparisonRows int `json:"comparisonRows"`
 	// FirstHealthy is the start of the first reading that reported the member
-	// healthy, and Window how long before it that report could have begun
-	// without a read of its rows attesting it.
+	// healthy.
 	FirstHealthy *time.Time `json:"firstHealthy,omitempty"`
-	Window       string     `json:"window,omitempty"`
+	// ComparisonRowSeenAbsent says that a successful read of the member's
+	// rows lacked a comparison row: the member had to catch up on it after
+	// its database appeared. Without it, every comparison row may have been
+	// in the restored copy already, and a pass shows nothing about catch-up.
+	ComparisonRowSeenAbsent bool `json:"comparisonRowSeenAbsent"`
 }
 
 // Measurement is the verdict as a scenario measurement: true when the member
@@ -479,19 +497,22 @@ func (v RebuildHealthVerdict) Measurement() any {
 //     or found it with other values: ledger rows are only inserted, so the
 //     member lacked that row when it was reported healthy.
 //   - It passes when the first reading that reported the member healthy
-//     followed one that reported it not healthy, the latest read of its rows
-//     before that reading found every comparison row, and that read ended no
-//     more than maxWindow after the reading that reported it not healthy.
+//     followed one that reported it not healthy, and the latest successful
+//     read of its rows that started after every comparison row was
+//     acknowledged and ended before that not-healthy reading started found
+//     every comparison row: the data was there while the member was still
+//     reported not healthy, so it was there whenever the report began.
 //
 // Anything else is blocked, with the reason: no reading, no healthy reading,
 // a first reading that already reported it healthy, no comparison row, no
-// read of the rows, a read that lacked a row before the report with none
-// after it to show the row still absent, a longer window, or another Pod or
-// claim. A report that began and ended between two readings is not seen;
-// rows acknowledged after the last listing without the database, and the
-// other signals the readings record, are not judged here.
-func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, signal HealthSignal,
-	maxWindow time.Duration) RebuildHealthVerdict {
+// such read of the rows, such a read that lacked a row with no later read to
+// show the row still absent when the member was reported healthy, or another
+// Pod or claim. A report that began and ended between two readings before
+// the last not-healthy one is not seen. Rows acknowledged after the last
+// listing without the database are not judged here. When every comparison
+// row was already in the restored copy (ComparisonRowSeenAbsent is false), a
+// pass shows nothing about the member's catch-up.
+func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, signal HealthSignal) RebuildHealthVerdict {
 	blocked := func(format string, args ...any) RebuildHealthVerdict {
 		return RebuildHealthVerdict{Result: evidence.Blocked, Reason: fmt.Sprintf(format, args...)}
 	}
@@ -546,7 +567,7 @@ func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, sign
 		if h.Kind != HealthStepHealth {
 			continue
 		}
-		if healthy, known := signal(h); !known || !healthy {
+		if healthy, known := signal.Says(h); !known || !healthy {
 			continue
 		}
 		rows, listing := comparison(h.Index)
@@ -556,11 +577,11 @@ func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, sign
 			}
 			if ids := lacking(d, rows); len(ids) > 0 {
 				return RebuildHealthVerdict{Result: evidence.Fail, ComparisonRows: len(rows),
-					FirstHealthy: &h.Start, Reason: fmt.Sprintf("the member was reported healthy by the reading at "+
-						"%s while it lacked the rows %s, or held them with other values, as the read of its rows "+
+					FirstHealthy: &h.Start, ComparisonRowSeenAbsent: true, Reason: fmt.Sprintf("%s by the reading "+
+						"at %s while it lacked the rows %s, or held them with other values, as the read of its rows "+
 						"that started at %s, after that reading, on the same Pod %s and claim %s, showed; each "+
 						"was acknowledged before the listing at %s showed the member without its database",
-						stamp(h.Start), strings.Join(ids, ", "), stamp(d.Start), podUID, claimUID,
+						signal.Name, stamp(h.Start), strings.Join(ids, ", "), stamp(d.Start), podUID, claimUID,
 						stamp(steps[listing].Start))}
 			}
 		}
@@ -574,7 +595,7 @@ func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, sign
 		if h.Kind != HealthStepHealth {
 			continue
 		}
-		healthy, known := signal(h)
+		healthy, known := signal.Says(h)
 		switch {
 		case !known:
 			continue
@@ -596,14 +617,17 @@ func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, sign
 	}
 	f, p := steps[first], steps[notHealthy]
 	rows, _ := comparison(first)
-	v := RebuildHealthVerdict{Result: evidence.Blocked, ComparisonRows: len(rows), FirstHealthy: &f.Start}
+	v := RebuildHealthVerdict{Result: evidence.Blocked, ComparisonRows: len(rows), FirstHealthy: &f.Start,
+		ComparisonRowSeenAbsent: seenAbsent(steps, rows)}
 	if len(rows) == 0 {
 		v.Reason = "no comparison row was acknowledged before a listing showed the member without its database, " +
 			"so the first report of its health has nothing to be compared with"
 		return v
 	}
-	// The latest read of the rows before the first healthy reading that
-	// started after every comparison row was acknowledged.
+	// The attesting read: the latest successful read of the rows that started
+	// after every comparison row was acknowledged and ended before the last
+	// reading that did not report the member healthy started. The data it
+	// found was there while the member was still not reported healthy.
 	last := 0
 	for _, s := range steps {
 		if s.Kind == HealthStepWrite && slices.ContainsFunc(s.Acknowledged, func(r workload.Row) bool {
@@ -613,35 +637,45 @@ func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, sign
 		}
 	}
 	attest := -1
-	for _, d := range steps[last:first] {
+	for _, d := range steps[last:notHealthy] {
 		if d.Kind == HealthStepRows && d.Error == "" {
 			attest = d.Index
 		}
 	}
 	if attest < 0 {
-		v.Reason = fmt.Sprintf("no read of its rows succeeded between the last comparison row and the first reading "+
-			"that reported the member healthy, at %s", stamp(f.Start))
+		v.Reason = fmt.Sprintf("no read of its rows succeeded between the last comparison row and the last reading "+
+			"that reported the member not healthy, at %s, before %s at %s", stamp(p.Start), signal.Name,
+			stamp(f.Start))
 		return v
 	}
 	d := steps[attest]
 	if ids := lacking(d, rows); len(ids) > 0 {
-		v.Reason = fmt.Sprintf("the read of its rows at %s, before the first reading that reported the member "+
-			"healthy, at %s, lacked the rows %s, and no later read showed whether they were still absent then",
-			stamp(d.Start), stamp(f.Start), strings.Join(ids, ", "))
-		return v
-	}
-	window := max(d.End.Sub(p.End), 0)
-	v.Window = window.Round(time.Millisecond).String()
-	if window > maxWindow {
-		v.Reason = fmt.Sprintf("the read of its rows that found every comparison row ended %s after the last reading "+
-			"that reported the member not healthy, a window longer than %s in which an earlier report of its health "+
-			"is not attested", v.Window, maxWindow)
+		v.Reason = fmt.Sprintf("the read of its rows at %s, the last before the reading at %s that reported the "+
+			"member not healthy, lacked the rows %s; %s by the reading at %s, and no read showed whether the rows "+
+			"were there when that report began", stamp(d.Start), stamp(p.Start), strings.Join(ids, ", "),
+			signal.Name, stamp(f.Start))
 		return v
 	}
 	v.Result = evidence.Pass
-	v.Reason = fmt.Sprintf("the member was first reported healthy by the reading at %s, after the reading at %s that "+
-		"reported it not healthy, and the read of its rows at %s, ending %s after that reading, already held all %d "+
-		"comparison rows; no read after a healthy report lacked one", stamp(f.Start), stamp(p.Start),
-		stamp(d.Start), v.Window, len(rows))
+	v.Reason = fmt.Sprintf("the read of its rows at %s held all %d comparison rows and ended before the reading at %s "+
+		"that reported the member not healthy; %s first by the reading at %s, and no read after a reading that "+
+		"reported it healthy lacked a comparison row", stamp(d.Start), len(rows), stamp(p.Start), signal.Name,
+		stamp(f.Start))
 	return v
+}
+
+// seenAbsent reports whether a successful read of the rows lacked one of the
+// comparison rows, or held it with other values.
+func seenAbsent(steps []RebuildHealthStep, rows []workload.Row) bool {
+	for _, s := range steps {
+		if s.Kind != HealthStepRows || s.Error != "" {
+			continue
+		}
+		if slices.ContainsFunc(rows, func(r workload.Row) bool {
+			return slices.Contains(s.Missing, r.OpID) || slices.Contains(s.WrongValues, r.OpID)
+		}) {
+			return true
+		}
+	}
+	return false
 }

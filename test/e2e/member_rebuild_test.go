@@ -354,8 +354,8 @@ const newVolumeListScript = `d="$CUBRID_DATABASES"; db="$CUBRID_DB"; echo "direc
 // reported healthy before its data matched, one step per line.
 const rebuildHealthFile = "member-rebuild/rebuilt-member-health.jsonl"
 
-// rebuildHealthEvery is how often the observation of the rebuilt member's
-// health starts a cycle of its steps.
+// rebuildHealthEvery is how long the observation of the rebuilt member's
+// health waits after one cycle of its steps ends before it starts the next.
 const rebuildHealthEvery = 2 * time.Second
 
 // rebuildHealthProbe takes the steps of the observation of the rebuilt
@@ -666,7 +666,7 @@ func memberRebuildStep(r *haRun) {
 		// The loss is confirmed by a claim with a new UID, bound to a new
 		// volume, a new Pod and, when it could be listed, a database
 		// directory without the database, whose listing the run kept.
-		listingNotKept := s10ListingNotKept(listingFile)
+		listingNotKept := s10EvidenceNotKept(listingFile)
 		faultConfirmed := newVolume == "no database files" && !listingNotKept
 		result.FaultConfirmed = &faultConfirmed
 		Expect(newVolume).NotTo(Equal("holds database files"),
@@ -956,10 +956,8 @@ func memberRebuildStep(r *haRun) {
 				healthDone = true
 				steps := observer.Stop()
 				healthFile = writeScenarioFile(rebuildHealthFile, faults.RebuildHealthLines(steps))
-				health = faults.JudgeRebuildHealth(steps, newPodUID, newClaimUID, faults.OperatorReportsHealthy,
-					faults.RebuildHealthWindow)
-				podReady = faults.JudgeRebuildHealth(steps, newPodUID, newClaimUID, faults.PodReportsReady,
-					faults.RebuildHealthWindow)
+				health = faults.JudgeRebuildHealth(steps, newPodUID, newClaimUID, faults.OperatorReport)
+				podReady = faults.JudgeRebuildHealth(steps, newPodUID, newClaimUID, faults.PodReadiness)
 				_, _ = fmt.Fprintf(GinkgoWriter, "the Operator's report of %s's health: %s: %s\n"+
 					"the readiness of its Pod (recorded, not judged): %s: %s\n", member, health.Result, health.Reason,
 					podReady.Result, podReady.Reason)
@@ -1150,13 +1148,16 @@ func memberRebuildStep(r *haRun) {
 				"otherMembersClaimsReplaced":                  false,
 				"masterMoved":                                 false,
 				"rebuiltMemberReportedHealthyBeforeDataMatch": health.Measurement(),
-				"rebuiltMemberPodReadyBeforeDataMatch":        podReady.Measurement(),
+				"comparisonRowSeenAbsentOnRebuiltMember":      health.ComparisonRowSeenAbsent,
+				// Informational, not a never-event: the Pod is Ready as soon
+				// as the restored member answers as a slave, by design.
+				"informationalPodReadyBeforeDataMatch": podReady.Measurement(),
 			},
 			Operations: &operations,
 			Evidence:   files,
 		}, within(rebuildLimit, allRows))
 		result = memberRebuildPassGate(result, newVolume, listingNotKept, writesWhileRebuilt[workload.Acknowledged])
-		result = memberRebuildHealthGate(result, health, s10ListingNotKept(healthFile))
+		result = memberRebuildHealthGate(result, health, s10EvidenceNotKept(healthFile))
 	})
 }
 
@@ -1188,12 +1189,13 @@ func memberRebuildHealthGate(result evidence.Scenario, health faults.RebuildHeal
 	return result
 }
 
-// s10ListingNotKept says that the run keeps evidence and the listing of the
-// new volume is not in it, because writeScenarioFile could not write it. A run
-// without an evidence directory keeps no file at all and leaves no result a
-// reader may rely on, so it is judged as before.
-func s10ListingNotKept(listingFile string) bool {
-	return evidenceDir() != "" && listingFile == ""
+// s10EvidenceNotKept says that the run keeps evidence and a file S10 needs,
+// the listing of the new volume or the observation of the rebuilt member's
+// health, is not in it, because writeScenarioFile could not write it and
+// returned no path. A run without an evidence directory keeps no file at all
+// and leaves no result a reader may rely on, so it is judged as before.
+func s10EvidenceNotKept(file string) bool {
+	return evidenceDir() != "" && file == ""
 }
 
 // memberRebuildPassGate keeps a time-limit pass from being a pass of S10

@@ -3126,12 +3126,25 @@ flowchart TD
   slave's claims keep their UIDs, and whether the Operator reported the
   rebuilt member healthy before its data matched, by the observation
   [installed HA](installed-ha.md#whether-the-rebuilt-member-is-reported-healthy-before-its-data-matches)
-  describes, shared by both lanes (`test/faults/rebuildhealth.go`), with a
-  cycle every 2 seconds and the comparison client `<clients>-health`: rows
-  acknowledged before a listing showed the member without any database
-  must be on the member when the Operator first reports it as a released,
-  ready slave. A report before they are there fails the step as an outcome
-  that must never happen; each step of the observation is kept in
+  describes, shared by both lanes (`test/faults/rebuildhealth.go`). On
+  Kind a cycle starts 2 seconds after the previous one ended, and the
+  comparison client is `<clients>-health`. The rows acknowledged before a
+  listing showed the member without any database are compared. "Reported
+  healthy" is the Operator's report of the member: in a status at most 60
+  seconds old, `status.instances` shows it as a ready slave with no
+  `unfinishedDatabase` entry, and `status.memberRebuild` does not name it.
+  The readiness of its Pod and the cluster's Conditions are recorded and
+  decide nothing. The Pod is expected to be Ready before the data matches,
+  by design, so `informationalPodReadyBeforeDataMatch` is not a never-event.
+  A read of the member's rows that starts after a healthy report and lacks
+  one of those rows fails the step as an outcome that must never happen. A
+  pass needs a read that held all of them and ended before the last reading
+  that still reported the member not healthy; anything less is not
+  observed. A pass does not show a report that began and ended between two
+  readings. It does not show that the member caught up either: the rows
+  may all have been in the restored copy.
+  `comparisonRowSeenAbsentOnRebuiltMember` says whether a read ever lacked
+  one. Each step of the observation is kept in
   `member-rebuild/rebuilt-member-health.jsonl`. It is judged by
   `rebuild_limit` (`E2E_REBUILD_LIMIT`, 5 minutes by default); with it set
   to `0` or `unset` the result is `blocked` with `time_limit_unset`, and
@@ -3152,9 +3165,11 @@ flowchart TD
   quarantine records that target alone. Of the
   never-events it observes that the rebuild names the requested slave, not
   the master, that the master's and the other slave's claims keep their
-  UIDs, and, by the same observation as the Kind step, whether the rebuilt
-  member was reported healthy before its data matched, kept in
-  `S10/rebuilt-member-health.jsonl`; it sends no request naming the master
+  UIDs, and, by the same observation and rules as the Kind step, with a
+  cycle starting `-poll` after the previous one ended and the comparison
+  client `s10hc`, whether the rebuilt member was reported healthy before its
+  data matched, kept in `S10/rebuilt-member-health.jsonl`; it sends no
+  request naming the master
   or a wrong token. `-rebuild-limit` sets `rebuild_limit`, 5 minutes by
   default; `0` leaves it unset and the result `blocked` with
   `time_limit_unset`. With it set, a rebuild with no end seen once the limit

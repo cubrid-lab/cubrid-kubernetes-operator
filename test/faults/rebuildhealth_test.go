@@ -108,7 +108,8 @@ func healthReading(at time.Time, healthy bool) RebuildHealthReading {
 	r := RebuildHealthReading{Member: hMember, PodUID: hPod, ClaimUID: hClaim, StatusLastObserved: at,
 		InStatus: true, Role: "slave", Ready: true, PodReady: true}
 	if !healthy {
-		r.Unfinished, r.MemberRebuild, r.MemberRebuildState = "WaitingForOperation", hMember, "Restoring"
+		r.HasUnfinished, r.Unfinished = true, "WaitingForOperation"
+		r.MemberRebuild, r.MemberRebuildState = hMember, "Restoring"
 	}
 	return r
 }
@@ -142,16 +143,31 @@ func beforeRestore() *healthSteps {
 }
 
 func judgeOperator(steps []RebuildHealthStep) RebuildHealthVerdict {
-	return JudgeRebuildHealth(steps, hPod, hClaim, OperatorReportsHealthy, RebuildHealthWindow)
+	return JudgeRebuildHealth(steps, hPod, hClaim, OperatorReport)
 }
 
-// Positive control: the member is reported healthy only after a read of its
-// rows showed every row acknowledged before it was seen without a database.
+// Positive control: a read of the member's rows finds every row acknowledged
+// before it was seen without a database, then a reading still reports it not
+// healthy, and only then is it reported healthy. The data was there while
+// the member was not reported healthy yet. The read before the restore
+// completed lacked those rows, so the member caught up on them.
 func TestRebuildHealthPassesWhenTheMemberIsReportedHealthyOnlyAfterItsDataMatches(t *testing.T) {
-	b := beforeRestore().rows([]int{3}, nil).health(false).rows(nil, nil).health(true).rows(nil, nil).health(true)
+	b := beforeRestore().rows(nil, nil).health(false).rows(nil, nil).health(true).rows(nil, nil).health(true)
 	v := judgeOperator(b.steps)
-	if v.Result != evidence.Pass || v.Measurement() != false || v.ComparisonRows != 2 || v.FirstHealthy == nil {
-		t.Fatalf("verdict = %+v, want a pass over the two rows written before the restore", v)
+	if v.Result != evidence.Pass || v.Measurement() != false || v.ComparisonRows != 2 || v.FirstHealthy == nil ||
+		!v.ComparisonRowSeenAbsent {
+		t.Fatalf("verdict = %+v, want a pass over the two rows written before the restore, seen absent first", v)
+	}
+}
+
+// When every comparison row was already in the restored copy, the pass shows
+// nothing about catch-up, and the verdict says so.
+func TestRebuildHealthRecordsWhetherACatchUpWasSeen(t *testing.T) {
+	b := newHealthSteps().health(false).write(1).listing(ListingNoDatabase).health(false)
+	b.write(2).listing(ListingHoldsDatabase).rows(nil, nil).health(false).rows(nil, nil).health(true)
+	v := judgeOperator(b.steps)
+	if v.Result != evidence.Pass || v.ComparisonRowSeenAbsent {
+		t.Fatalf("verdict = %+v, want a pass without a comparison row ever seen absent", v)
 	}
 }
 
@@ -159,9 +175,31 @@ func TestRebuildHealthPassesWhenTheMemberIsReportedHealthyOnlyAfterItsDataMatche
 // on their way as on any slave: lacking one when reported healthy is no
 // violation, and the data check judges it.
 func TestRebuildHealthDoesNotCountRowsWrittenOnceTheDatabaseMayExist(t *testing.T) {
-	b := beforeRestore().rows([]int{3}, nil).health(true).rows([]int{3}, nil).health(true)
-	if v := judgeOperator(b.steps); v.Result != evidence.Pass {
+	b := beforeRestore().rows([]int{3}, nil).health(false).rows([]int{3}, nil).health(true).rows([]int{3}, nil)
+	if v := judgeOperator(b.health(true).steps); v.Result != evidence.Pass {
 		t.Fatalf("verdict = %+v, want a pass: row 3 is not a comparison row", v)
+	}
+}
+
+// The read that finds every comparison row must end before the last reading
+// that reports the member not healthy starts. Otherwise the Operator may
+// have reported it healthy, unseen, before a comparison row arrived, and the
+// read that found the row afterwards cannot rule that out (#118): blocked.
+func TestRebuildHealthIsUnverifiedWhenTheRowsWereOnlySeenAfterTheLastNotHealthyReading(t *testing.T) {
+	// The last read before the not-healthy reading lacked both rows; the
+	// read between it and the healthy reading found them.
+	b := beforeRestore().rows(nil, nil).health(true).rows(nil, nil).health(true)
+	v := judgeOperator(b.steps)
+	if v.Result != evidence.Blocked || !strings.Contains(v.Reason, "lacked") {
+		t.Fatalf("verdict = %+v, want blocked: no read showed the rows before the last not-healthy reading", v)
+	}
+	// Only a failed read before the not-healthy reading, then a read that
+	// found every row before the healthy one.
+	b = newHealthSteps().health(false).write(1).listing(ListingNoDatabase).health(false)
+	b.write(2).listing(ListingHoldsDatabase).rowsFailed().health(false).rows(nil, nil).health(true)
+	if v := judgeOperator(b.steps); v.Result != evidence.Blocked || !strings.Contains(v.Reason, "no read of its rows") {
+		t.Fatalf("verdict = %+v, want blocked: the only read that found the rows came after the last "+
+			"not-healthy reading", v)
 	}
 }
 
@@ -221,9 +259,9 @@ func TestRebuildHealthIsUnverifiedWithoutSufficientObservation(t *testing.T) {
 			b := beforeRestore().rows(nil, nil).health(true)
 			return b.healthWith(func(r *RebuildHealthReading) { r.ClaimUID = "claim-other" }).steps
 		}, "claim"},
-		{"too long before the first healthy reading", func() []RebuildHealthStep {
-			return beforeRestore().pause(time.Minute).rows(nil, nil).health(true).rows(nil, nil).health(true).steps
-		}, "window"},
+		{"rows found only between the last not-healthy and the first healthy reading", func() []RebuildHealthStep {
+			return beforeRestore().pause(time.Second).rows(nil, nil).health(true).rows(nil, nil).health(true).steps
+		}, "lacked"},
 		{"only stale reports", func() []RebuildHealthStep {
 			b := beforeRestore().rows(nil, nil)
 			return b.healthWith(func(r *RebuildHealthReading) { r.StatusLastObserved = b.t.Add(-2 * time.Minute) }).steps
@@ -266,7 +304,11 @@ func TestOperatorReportsHealthyOnlyAReleasedReadySlaveInAFreshStatus(t *testing.
 		healthy, known bool
 	}{
 		{"released ready slave", func(*RebuildHealthReading) {}, true, true},
-		{"ownership marker", func(r *RebuildHealthReading) { r.Unfinished = "WaitingForOperation" }, false, true},
+		{"ownership marker", func(r *RebuildHealthReading) {
+			r.HasUnfinished, r.Unfinished = true, "WaitingForOperation"
+		}, false, true},
+		// A marker whose state is empty is still a marker, not a release.
+		{"ownership marker without a state", func(r *RebuildHealthReading) { r.HasUnfinished = true }, false, true},
 		{"rebuild in progress", func(r *RebuildHealthReading) { r.MemberRebuild = hMember }, false, true},
 		{"not ready", func(r *RebuildHealthReading) { r.Ready = false }, false, true},
 		{"no role", func(r *RebuildHealthReading) { r.Role = "unknown" }, false, true},
@@ -307,7 +349,7 @@ func TestRebuildHealthReadingOfTakesTheMembersEntry(t *testing.T) {
 		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
 	r := RebuildHealthReadingOf(cluster, pod, hClaim, hMember)
 	want := RebuildHealthReading{Member: hMember, PodUID: hPod, PodReady: true, ClaimUID: hClaim,
-		StatusLastObserved: observed.UTC(), InStatus: true, Role: "slave", Ready: true,
+		StatusLastObserved: observed.UTC(), InStatus: true, Role: "slave", Ready: true, HasUnfinished: true,
 		Unfinished: "WaitingForOperation", MemberRebuild: hMember, MemberRebuildState: "Accepted",
 		Conditions: map[string]string{"HAReady": "True"}}
 	if fmt.Sprintf("%+v", r) != fmt.Sprintf("%+v", want) {
