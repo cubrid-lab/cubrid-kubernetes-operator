@@ -307,6 +307,7 @@ func (o *RebuildHealthObserver) run(ctx context.Context) {
 		case <-time.After(time.Until(next)):
 		}
 		if tail == 0 {
+			o.close(ctx)
 			return
 		}
 		o.cycle(ctx)
@@ -316,10 +317,21 @@ func (o *RebuildHealthObserver) run(ctx context.Context) {
 		if tail > 0 {
 			tail--
 			if tail == 0 {
+				o.close(ctx)
 				return
 			}
 		}
 	}
+}
+
+// close ends the observation with a read of the member's rows and a health
+// reading, so that every health reading but the last one is followed by a
+// read of the rows, and that read by a reading of the member's Pod and claim.
+// A report of the member as healthy in the last cycle can then still be shown
+// to have come before its data matched.
+func (o *RebuildHealthObserver) close(ctx context.Context) {
+	o.rows(ctx)
+	o.health(ctx)
 }
 
 func (o *RebuildHealthObserver) cycle(ctx context.Context) {
@@ -334,7 +346,8 @@ func (o *RebuildHealthObserver) cycle(ctx context.Context) {
 }
 
 // step takes one step within RebuildHealthStepBound and records it.
-func (o *RebuildHealthObserver) step(ctx context.Context, kind string, take func(context.Context, *RebuildHealthStep) error) {
+func (o *RebuildHealthObserver) step(ctx context.Context, kind string,
+	take func(context.Context, *RebuildHealthStep) error) {
 	ctx, cancel := context.WithTimeout(ctx, RebuildHealthStepBound)
 	defer cancel()
 	s := RebuildHealthStep{Index: len(o.steps), Kind: kind, Start: time.Now().UTC()}
@@ -516,98 +529,17 @@ func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, sign
 	blocked := func(format string, args ...any) RebuildHealthVerdict {
 		return RebuildHealthVerdict{Result: evidence.Blocked, Reason: fmt.Sprintf(format, args...)}
 	}
-	// The steps attributed to the member's Pod and claim end at the last
-	// health reading that shows both.
-	end, changed := -1, ""
-	for _, s := range steps {
-		if s.Kind != HealthStepHealth || s.Error != "" || s.Health == nil {
-			continue
-		}
-		if s.Health.PodUID != podUID || s.Health.ClaimUID != claimUID {
-			changed = fmt.Sprintf("the reading at %s shows the Pod %q and the claim %q, not the Pod %s and the "+
-				"claim %s the observation began with", stamp(s.Start), s.Health.PodUID, s.Health.ClaimUID, podUID,
-				claimUID)
-			break
-		}
-		end = s.Index
-	}
-	steps = steps[:end+1]
-
-	// comparison returns the comparison rows of a reading at index i: the
-	// rows acknowledged before the last listing before it that showed the
-	// member without its database, with the index of that listing.
-	comparison := func(i int) ([]workload.Row, int) {
-		last := -1
-		for _, s := range steps[:i] {
-			if s.Kind == HealthStepListing && s.Error == "" && s.Listing == ListingNoDatabase {
-				last = s.Index
-			}
-		}
-		var rows []workload.Row
-		for _, s := range steps[:max(last, 0)] {
-			if s.Kind == HealthStepWrite {
-				rows = append(rows, s.Acknowledged...)
-			}
-		}
-		return rows, last
-	}
-	lacking := func(s RebuildHealthStep, rows []workload.Row) []string {
-		var ids []string
-		for _, r := range rows {
-			if slices.Contains(s.Missing, r.OpID) || slices.Contains(s.WrongValues, r.OpID) {
-				ids = append(ids, r.OpID)
-			}
-		}
-		return ids
-	}
-
-	// A violation: a healthy reading, then a read of the rows that lacks one
-	// of its comparison rows.
-	for _, h := range steps {
-		if h.Kind != HealthStepHealth {
-			continue
-		}
-		if healthy, known := signal.Says(h); !known || !healthy {
-			continue
-		}
-		rows, listing := comparison(h.Index)
-		for _, d := range steps[h.Index+1:] {
-			if d.Kind != HealthStepRows || d.Error != "" {
-				continue
-			}
-			if ids := lacking(d, rows); len(ids) > 0 {
-				return RebuildHealthVerdict{Result: evidence.Fail, ComparisonRows: len(rows),
-					FirstHealthy: &h.Start, ComparisonRowSeenAbsent: true, Reason: fmt.Sprintf("%s by the reading "+
-						"at %s while it lacked the rows %s, or held them with other values, as the read of its rows "+
-						"that started at %s, after that reading, on the same Pod %s and claim %s, showed; each "+
-						"was acknowledged before the listing at %s showed the member without its database",
-						signal.Name, stamp(h.Start), strings.Join(ids, ", "), stamp(d.Start), podUID, claimUID,
-						stamp(steps[listing].Start))}
-			}
-		}
+	steps, changed := attributedSteps(steps, podUID, claimUID)
+	if v := rebuildHealthViolation(steps, podUID, claimUID, signal); v != nil {
+		return *v
 	}
 	if changed != "" {
 		return blocked("the Pod or the claim of the member changed during the observation: %s", changed)
 	}
-
-	first, notHealthy := -1, -1
-	for _, h := range steps {
-		if h.Kind != HealthStepHealth {
-			continue
-		}
-		healthy, known := signal.Says(h)
-		switch {
-		case !known:
-			continue
-		case !healthy:
-			notHealthy = h.Index
-			continue
-		case notHealthy < 0:
-			return blocked("the first reading that could say, at %s, already reported the member healthy, so the "+
-				"observation started too late to see when it became so", stamp(h.Start))
-		}
-		first = h.Index
-		break
+	first, notHealthy, tooLate := healthTransition(steps, signal)
+	if tooLate != nil {
+		return blocked("the first reading that could say, at %s, already reported the member healthy, so the "+
+			"observation started too late to see when it became so", stamp(tooLate.Start))
 	}
 	switch {
 	case notHealthy < 0 && first < 0:
@@ -616,7 +548,7 @@ func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, sign
 		return blocked("the member was not seen reported healthy during the observation")
 	}
 	f, p := steps[first], steps[notHealthy]
-	rows, _ := comparison(first)
+	rows, _ := comparisonRows(steps, first)
 	v := RebuildHealthVerdict{Result: evidence.Blocked, ComparisonRows: len(rows), FirstHealthy: &f.Start,
 		ComparisonRowSeenAbsent: seenAbsent(steps, rows)}
 	if len(rows) == 0 {
@@ -649,7 +581,7 @@ func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, sign
 		return v
 	}
 	d := steps[attest]
-	if ids := lacking(d, rows); len(ids) > 0 {
+	if ids := lackingRows(d, rows); len(ids) > 0 {
 		v.Reason = fmt.Sprintf("the read of its rows at %s, the last before the reading at %s that reported the "+
 			"member not healthy, lacked the rows %s; %s by the reading at %s, and no read showed whether the rows "+
 			"were there when that report began", stamp(d.Start), stamp(p.Start), strings.Join(ids, ", "),
@@ -662,6 +594,114 @@ func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, sign
 		"reported it healthy lacked a comparison row", stamp(d.Start), len(rows), stamp(p.Start), signal.Name,
 		stamp(f.Start))
 	return v
+}
+
+// attributedSteps returns the steps attributed to the member's Pod and claim:
+// those up to the last health reading that shows both. changed describes the
+// first reading that shows another Pod or claim, or is "".
+func attributedSteps(steps []RebuildHealthStep, podUID, claimUID string) (_ []RebuildHealthStep, changed string) {
+	end := -1
+	for _, s := range steps {
+		if s.Kind != HealthStepHealth || s.Error != "" || s.Health == nil {
+			continue
+		}
+		if s.Health.PodUID != podUID || s.Health.ClaimUID != claimUID {
+			changed = fmt.Sprintf("the reading at %s shows the Pod %q and the claim %q, not the Pod %s and the "+
+				"claim %s the observation began with", stamp(s.Start), s.Health.PodUID, s.Health.ClaimUID, podUID,
+				claimUID)
+			break
+		}
+		end = s.Index
+	}
+	return steps[:end+1], changed
+}
+
+// comparisonRows returns the comparison rows of a reading at index i: the
+// rows acknowledged before the last listing before it that showed the member
+// without its database, with the index of that listing (-1 when none did).
+func comparisonRows(steps []RebuildHealthStep, i int) ([]workload.Row, int) {
+	last := -1
+	for _, s := range steps[:i] {
+		if s.Kind == HealthStepListing && s.Error == "" && s.Listing == ListingNoDatabase {
+			last = s.Index
+		}
+	}
+	var rows []workload.Row
+	for _, s := range steps[:max(last, 0)] {
+		if s.Kind == HealthStepWrite {
+			rows = append(rows, s.Acknowledged...)
+		}
+	}
+	return rows, last
+}
+
+// lackingRows returns the operation IDs of the rows a read of the rows did not
+// find, or found with other values.
+func lackingRows(s RebuildHealthStep, rows []workload.Row) []string {
+	var ids []string
+	for _, r := range rows {
+		if slices.Contains(s.Missing, r.OpID) || slices.Contains(s.WrongValues, r.OpID) {
+			ids = append(ids, r.OpID)
+		}
+	}
+	return ids
+}
+
+// rebuildHealthViolation returns the failed verdict of a reading that
+// reported the member healthy followed by a read of its rows that lacked one
+// of that reading's comparison rows, or nil when there is none.
+func rebuildHealthViolation(steps []RebuildHealthStep, podUID, claimUID string,
+	signal HealthSignal) *RebuildHealthVerdict {
+	for _, h := range steps {
+		if h.Kind != HealthStepHealth {
+			continue
+		}
+		if healthy, known := signal.Says(h); !known || !healthy {
+			continue
+		}
+		rows, listing := comparisonRows(steps, h.Index)
+		for _, d := range steps[h.Index+1:] {
+			if d.Kind != HealthStepRows || d.Error != "" {
+				continue
+			}
+			if ids := lackingRows(d, rows); len(ids) > 0 {
+				return &RebuildHealthVerdict{Result: evidence.Fail, ComparisonRows: len(rows),
+					FirstHealthy: &h.Start, ComparisonRowSeenAbsent: true, Reason: fmt.Sprintf("%s by the reading "+
+						"at %s while it lacked the rows %s, or held them with other values, as the read of its rows "+
+						"that started at %s, after that reading, on the same Pod %s and claim %s, showed; each "+
+						"was acknowledged before the listing at %s showed the member without its database",
+						signal.Name, stamp(h.Start), strings.Join(ids, ", "), stamp(d.Start), podUID, claimUID,
+						stamp(steps[listing].Start))}
+			}
+		}
+	}
+	return nil
+}
+
+// healthTransition returns the index of the first reading that reported the
+// member healthy and of the last one before it that reported it not healthy,
+// -1 for either when there is none. tooLate is the first reading that could
+// say, when it already reported the member healthy.
+func healthTransition(steps []RebuildHealthStep, signal HealthSignal) (first, notHealthy int,
+	tooLate *RebuildHealthStep) {
+	first, notHealthy = -1, -1
+	for _, h := range steps {
+		if h.Kind != HealthStepHealth {
+			continue
+		}
+		healthy, known := signal.Says(h)
+		switch {
+		case !known:
+			continue
+		case !healthy:
+			notHealthy = h.Index
+			continue
+		case notHealthy < 0:
+			return -1, -1, &h
+		}
+		return h.Index, notHealthy, nil
+	}
+	return first, notHealthy, nil
 }
 
 // seenAbsent reports whether a successful read of the rows lacked one of the

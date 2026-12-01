@@ -2531,7 +2531,9 @@ The contract forbids reporting the rebuilt member healthy before its data
 matches. From right before the request until two cycles after the member
 answers as a slave again (step 8), one goroutine of the run takes the steps
 below in turn, each within 20 seconds, so their order is the order in which
-they happened. A cycle starts `-poll` after the previous one ended, so the
+they happened. It ends with one more read of the member's rows and a health
+reading, so that a report of the member as healthy in the last cycle is
+still followed by a read of its rows. A cycle starts `-poll` after the previous one ended, so the
 time between two readings is the length of a cycle plus `-poll`.
 
 - **write:** the client `s10hc` writes one row through `<cluster>-rw`, and

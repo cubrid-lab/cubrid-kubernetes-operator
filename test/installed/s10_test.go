@@ -60,6 +60,10 @@ const (
 	// the evidence file of that observation.
 	testHealthClient = "s10hc"
 	testHealthFile   = "S10/rebuilt-member-health.jsonl"
+	// testHoldsDatabase is the verdict line of a listing that shows the
+	// database, and testNotKept the case whose observation is not kept.
+	testHoldsDatabase = "verdict: holds-database"
+	testNotKept       = "not kept"
 )
 
 // comparisonWrite is what the comparison client prints for its write of
@@ -200,7 +204,7 @@ func newS10Fixture(t *testing.T, cfg HAConfig, master string) (*haFixture, *s10F
 			listing := fake.listing
 			if fake.finished {
 				// The restore put the database in place.
-				listing, fake.listedHolds = "verdict: holds-database", true
+				listing, fake.listedHolds = testHoldsDatabase, true
 			}
 			return "directory: /var/lib/cubrid/databases, database: appdb\n" + listing + "\n", nil, true
 		case strings.Contains(script, "applyinfo") && fake.finished:
@@ -457,40 +461,49 @@ func (s *s10Fake) operator(t *testing.T) func(context.Context, client.WithWatch,
 				PodUID: s.member + "-new", ClaimUID: newClaim, VolumeName: "pv-new-" + s.member, Source: s.master,
 				Token: testOfferToken}}
 		}
-		if s.finished && s.podReplacedAfter && !s.podReplacedAgain {
-			s.podReplacedAgain = true
-			pod := &corev1.Pod{}
-			if err := c.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: s.member}, pod); err != nil {
-				return err
-			}
-			if err := c.Delete(ctx, pod); err != nil {
-				return err
-			}
-			pod.ResourceVersion, pod.UID = "", types.UID(s.member+"-later")
-			if err := c.Create(ctx, pod); err != nil {
-				return err
-			}
-		}
-		// Each read is a fresh observation, unless the knob keeps it stale;
-		// the emptied member gives no role until its rebuild ended.
-		observed := metav1.NewTime(time.Now().UTC())
-		if s.staleStatus {
-			observed = metav1.NewTime(observed.Add(-2 * time.Minute))
-		}
-		cluster.Status.LastObservedTime = &observed
-		for i := range cluster.Status.Instances {
-			if in := &cluster.Status.Instances[i]; in.Name == s.member {
-				in.Role, in.Ready = "", false
-				// The member answers as a slave once its database is in place,
-				// as a listing of it shows, and the Operator reports it
-				// released a pass later: here after two reads of its rows.
-				if s.finished && s.listedHolds && s.rowsSinceHolds >= 2 {
-					in.Role, in.Ready = databasev1alpha1.RoleSlave, true
-				}
-			}
+		if err := s.observeRebuiltMember(ctx, c, key.Namespace, cluster); err != nil {
+			return err
 		}
 		return c.Update(ctx, cluster)
 	}
+}
+
+// observeRebuiltMember plays the Operator's observation of the rebuilt member
+// in each read after its claim was replaced: the status is fresh, unless
+// staleStatus keeps it stale, and the emptied member gives no role until its
+// database is in place, as a listing of it shows, and the Operator reports it
+// released a pass later: here after two reads of its rows. podReplacedAfter
+// gives it another Pod once the rebuild ended.
+func (s *s10Fake) observeRebuiltMember(ctx context.Context, c client.WithWatch, namespace string,
+	cluster *databasev1alpha1.CubridCluster) error {
+	if s.finished && s.podReplacedAfter && !s.podReplacedAgain {
+		s.podReplacedAgain = true
+		pod := &corev1.Pod{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: s.member}, pod); err != nil {
+			return err
+		}
+		if err := c.Delete(ctx, pod); err != nil {
+			return err
+		}
+		pod.ResourceVersion, pod.UID = "", types.UID(s.member+"-later")
+		if err := c.Create(ctx, pod); err != nil {
+			return err
+		}
+	}
+	observed := metav1.NewTime(time.Now().UTC())
+	if s.staleStatus {
+		observed = metav1.NewTime(observed.Add(-2 * time.Minute))
+	}
+	cluster.Status.LastObservedTime = &observed
+	for i := range cluster.Status.Instances {
+		if in := &cluster.Status.Instances[i]; in.Name == s.member {
+			in.Role, in.Ready = "", false
+			if s.finished && s.listedHolds && s.rowsSinceHolds >= 2 {
+				in.Role, in.Ready = databasev1alpha1.RoleSlave, true
+			}
+		}
+	}
+	return nil
 }
 
 func s10Scenarios(t *testing.T, dir string) (evidence.Summary, evidence.Scenario, evidence.Scenario) {
@@ -681,7 +694,7 @@ func TestRunS10JudgesTheListingOfTheNewVolume(t *testing.T) {
 		reason  string
 		request bool
 	}{
-		{"verdict: holds-database", evidence.Fail, "already holds the database", false},
+		{testHoldsDatabase, evidence.Fail, "already holds the database", false},
 		{"verdict: unknown", evidence.Blocked, "the fault is not confirmed: " + s10NotListed, true},
 	} {
 		cfg := testS10Config(t)
@@ -720,7 +733,7 @@ func TestRunS10IsBlockedWhenTheListingOfTheNewVolumeIsNotKept(t *testing.T) {
 			"the listing of the new volume was not kept", true},
 		{"over rebuild_limit", "", time.Nanosecond, evidence.Fail,
 			"rebuild_limit exceeded", true},
-		{"holds the database", "verdict: holds-database", time.Hour, evidence.Fail,
+		{"holds the database", testHoldsDatabase, time.Hour, evidence.Fail,
 			"already holds the database", false},
 	} {
 		cfg := testS10Config(t)
@@ -1239,7 +1252,7 @@ func TestRunS10IsBlockedWhenTheRebuiltMembersHealthIsNotObserved(t *testing.T) {
 		{"rows not read", func(_ *haFixture, s *s10Fake) { s.rowsFail = true }, "no read of its rows"},
 		{"Pod replaced", func(_ *haFixture, s *s10Fake) { s.podReplacedAfter = true }, "changed"},
 		{"stale status", func(_ *haFixture, s *s10Fake) { s.staleStatus = true }, "could say"},
-		{"not kept", func(f *haFixture, _ *s10Fake) {
+		{testNotKept, func(f *haFixture, _ *s10Fake) {
 			// A directory where the observation goes makes its write fail.
 			blocker := filepath.Join(f.cfg.EvidenceDir, testHealthFile, "in-the-way")
 			write := f.clientHook
@@ -1251,7 +1264,7 @@ func TestRunS10IsBlockedWhenTheRebuiltMembersHealthIsNotObserved(t *testing.T) {
 				}
 				return write(script)
 			}
-		}, "not kept"},
+		}, testNotKept},
 	} {
 		cfg := testS10Config(t)
 		cfg.RebuildLimit = time.Hour
@@ -1266,7 +1279,7 @@ func TestRunS10IsBlockedWhenTheRebuiltMembersHealthIsNotObserved(t *testing.T) {
 		measured := fmt.Sprint(s10.Measurements["rebuiltMemberReportedHealthyBeforeDataMatch"])
 		if s10.Result != evidence.Blocked || !strings.Contains(s10.Reason, "reported healthy before its data matched") ||
 			!strings.Contains(s10.Reason, tc.reason) || len(s10.NeverEvents) != 0 ||
-			(tc.name != "not kept" && !strings.HasPrefix(measured, "not observed")) {
+			(tc.name != testNotKept && !strings.HasPrefix(measured, "not observed")) {
 			t.Errorf("%s: S10 = %+v, want blocked naming %q", tc.name, s10, tc.reason)
 		}
 	}

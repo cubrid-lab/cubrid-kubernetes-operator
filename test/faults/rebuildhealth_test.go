@@ -40,6 +40,10 @@ import (
 const (
 	hPod, hClaim = "pod-new", "claim-new"
 	hMember      = "ha-2"
+	// otherPod is a Pod UID the member's Pod is replaced with, and
+	// notSeenHealthy the reason of an observation without a healthy report.
+	otherPod       = "pod-other"
+	notSeenHealthy = "not seen reported healthy"
 )
 
 // healthSteps builds an observation one step after another, one second apart
@@ -54,9 +58,9 @@ func newHealthSteps() *healthSteps {
 	return &healthSteps{t: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)}
 }
 
-func (b *healthSteps) add(s RebuildHealthStep, took time.Duration) *healthSteps {
+func (b *healthSteps) add(s RebuildHealthStep) *healthSteps {
 	s.Index, s.Start = len(b.steps), b.t
-	b.t = b.t.Add(took)
+	b.t = b.t.Add(time.Second)
 	s.End = b.t
 	b.t = b.t.Add(time.Second)
 	b.steps = append(b.steps, s)
@@ -71,11 +75,11 @@ func comparisonRow(seq int) workload.Row {
 func (b *healthSteps) write(seq int) *healthSteps {
 	row := comparisonRow(seq)
 	b.acked = append(b.acked, row)
-	return b.add(RebuildHealthStep{Kind: HealthStepWrite, Seq: seq, Acknowledged: []workload.Row{row}}, time.Second)
+	return b.add(RebuildHealthStep{Kind: HealthStepWrite, Seq: seq, Acknowledged: []workload.Row{row}})
 }
 
 func (b *healthSteps) listing(verdict string) *healthSteps {
-	return b.add(RebuildHealthStep{Kind: HealthStepListing, Listing: verdict}, time.Second)
+	return b.add(RebuildHealthStep{Kind: HealthStepListing, Listing: verdict})
 }
 
 // rows reads the member's rows: every comparison row acknowledged so far, but
@@ -95,11 +99,11 @@ func (b *healthSteps) rows(missing, wrong []int) *healthSteps {
 		}
 	}
 	s.Rows = &n
-	return b.add(s, time.Second)
+	return b.add(s)
 }
 
 func (b *healthSteps) rowsFailed() *healthSteps {
-	return b.add(RebuildHealthStep{Kind: HealthStepRows, Error: "csql: connection refused"}, time.Second)
+	return b.add(RebuildHealthStep{Kind: HealthStepRows, Error: "csql: connection refused"})
 }
 
 // healthReading returns the reading of the member as a ready slave without a marker
@@ -108,7 +112,7 @@ func healthReading(at time.Time, healthy bool) RebuildHealthReading {
 	r := RebuildHealthReading{Member: hMember, PodUID: hPod, ClaimUID: hClaim, StatusLastObserved: at,
 		InStatus: true, Role: "slave", Ready: true, PodReady: true}
 	if !healthy {
-		r.HasUnfinished, r.Unfinished = true, "WaitingForOperation"
+		r.HasUnfinished, r.Unfinished = true, string(databasev1alpha1.UnfinishedWaitingForOperation)
 		r.MemberRebuild, r.MemberRebuildState = hMember, "Restoring"
 	}
 	return r
@@ -116,13 +120,13 @@ func healthReading(at time.Time, healthy bool) RebuildHealthReading {
 
 func (b *healthSteps) health(healthy bool) *healthSteps {
 	r := healthReading(b.t, healthy)
-	return b.add(RebuildHealthStep{Kind: HealthStepHealth, Health: &r}, time.Second)
+	return b.add(RebuildHealthStep{Kind: HealthStepHealth, Health: &r})
 }
 
 func (b *healthSteps) healthWith(change func(*RebuildHealthReading)) *healthSteps {
 	r := healthReading(b.t, true)
 	change(&r)
-	return b.add(RebuildHealthStep{Kind: HealthStepHealth, Health: &r}, time.Second)
+	return b.add(RebuildHealthStep{Kind: HealthStepHealth, Health: &r})
 }
 
 func (b *healthSteps) pause(d time.Duration) *healthSteps {
@@ -246,14 +250,14 @@ func TestRebuildHealthIsUnverifiedWithoutSufficientObservation(t *testing.T) {
 		}, "already reported the member healthy"},
 		{"never reported healthy", func() []RebuildHealthStep {
 			return beforeRestore().rows(nil, nil).health(false).steps
-		}, "not seen reported healthy"},
+		}, notSeenHealthy},
 		{"no listing without the database", func() []RebuildHealthStep {
 			b := newHealthSteps().health(false).write(1).listing(ListingHoldsDatabase).rows(nil, nil).health(false)
 			return b.rows(nil, nil).health(true).rows(nil, nil).health(true).steps
 		}, "no comparison row"},
 		{"Pod replaced", func() []RebuildHealthStep {
 			b := beforeRestore().rows(nil, nil).health(true)
-			return b.healthWith(func(r *RebuildHealthReading) { r.PodUID = "pod-other" }).steps
+			return b.healthWith(func(r *RebuildHealthReading) { r.PodUID = otherPod }).steps
 		}, "Pod"},
 		{"claim replaced", func() []RebuildHealthStep {
 			b := beforeRestore().rows(nil, nil).health(true)
@@ -265,11 +269,11 @@ func TestRebuildHealthIsUnverifiedWithoutSufficientObservation(t *testing.T) {
 		{"only stale reports", func() []RebuildHealthStep {
 			b := beforeRestore().rows(nil, nil)
 			return b.healthWith(func(r *RebuildHealthReading) { r.StatusLastObserved = b.t.Add(-2 * time.Minute) }).steps
-		}, "not seen reported healthy"},
+		}, notSeenHealthy},
 		{"health readings failed", func() []RebuildHealthStep {
 			b := beforeRestore().rows(nil, nil)
-			return b.add(RebuildHealthStep{Kind: HealthStepHealth, Error: "the API server timed out"}, time.Second).steps
-		}, "not seen reported healthy"},
+			return b.add(RebuildHealthStep{Kind: HealthStepHealth, Error: "the API server timed out"}).steps
+		}, notSeenHealthy},
 	} {
 		v := judgeOperator(tc.steps())
 		if v.Result != evidence.Blocked || !strings.Contains(v.Reason, tc.reason) ||
@@ -283,14 +287,14 @@ func TestRebuildHealthIsUnverifiedWithoutSufficientObservation(t *testing.T) {
 // database: it proves nothing about the report, which stays unverified.
 func TestRebuildHealthNeedsTheSameIdentityAroundTheReadThatShowsTheViolation(t *testing.T) {
 	b := beforeRestore().rows(nil, nil).health(true).rows([]int{1}, nil)
-	b.healthWith(func(r *RebuildHealthReading) { r.PodUID = "pod-other" })
+	b.healthWith(func(r *RebuildHealthReading) { r.PodUID = otherPod })
 	if v := judgeOperator(b.steps); v.Result != evidence.Blocked || !strings.Contains(v.Reason, "Pod") {
 		t.Fatalf("verdict = %+v, want blocked by the replaced Pod", v)
 	}
 	// Seen with the same Pod and claim around it, it is a violation, even
 	// when the Pod changes afterwards.
 	b = beforeRestore().rows(nil, nil).health(true).rows([]int{1}, nil).health(true)
-	b.healthWith(func(r *RebuildHealthReading) { r.PodUID = "pod-other" })
+	b.healthWith(func(r *RebuildHealthReading) { r.PodUID = otherPod })
 	if v := judgeOperator(b.steps); v.Result != evidence.Fail {
 		t.Fatalf("verdict = %+v, want a fail", v)
 	}
@@ -305,7 +309,7 @@ func TestOperatorReportsHealthyOnlyAReleasedReadySlaveInAFreshStatus(t *testing.
 	}{
 		{"released ready slave", func(*RebuildHealthReading) {}, true, true},
 		{"ownership marker", func(r *RebuildHealthReading) {
-			r.HasUnfinished, r.Unfinished = true, "WaitingForOperation"
+			r.HasUnfinished, r.Unfinished = true, string(databasev1alpha1.UnfinishedWaitingForOperation)
 		}, false, true},
 		// A marker whose state is empty is still a marker, not a release.
 		{"ownership marker without a state", func(r *RebuildHealthReading) { r.HasUnfinished = true }, false, true},
@@ -342,7 +346,7 @@ func TestRebuildHealthReadingOfTakesTheMembersEntry(t *testing.T) {
 				UnfinishedDatabase: &databasev1alpha1.InstanceUnfinishedDatabase{
 					State: databasev1alpha1.UnfinishedWaitingForOperation}}},
 		MemberRebuild: &databasev1alpha1.MemberRebuild{Member: hMember, State: databasev1alpha1.MemberRebuildAccepted},
-		Conditions: []metav1.Condition{{Type: "HAReady", Status: metav1.ConditionTrue},
+		Conditions: []metav1.Condition{{Type: condHAReady, Status: metav1.ConditionTrue},
 			{Type: "Degraded", Status: metav1.ConditionFalse}},
 	}}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: hPod}, Status: corev1.PodStatus{
@@ -350,8 +354,9 @@ func TestRebuildHealthReadingOfTakesTheMembersEntry(t *testing.T) {
 	r := RebuildHealthReadingOf(cluster, pod, hClaim, hMember)
 	want := RebuildHealthReading{Member: hMember, PodUID: hPod, PodReady: true, ClaimUID: hClaim,
 		StatusLastObserved: observed.UTC(), InStatus: true, Role: "slave", Ready: true, HasUnfinished: true,
-		Unfinished: "WaitingForOperation", MemberRebuild: hMember, MemberRebuildState: "Accepted",
-		Conditions: map[string]string{"HAReady": "True"}}
+		Unfinished:    string(databasev1alpha1.UnfinishedWaitingForOperation),
+		MemberRebuild: hMember, MemberRebuildState: "Accepted",
+		Conditions: map[string]string{condHAReady: condTrue}}
 	if fmt.Sprintf("%+v", r) != fmt.Sprintf("%+v", want) {
 		t.Fatalf("reading = %+v, want %+v", r, want)
 	}
@@ -471,6 +476,41 @@ func TestRebuildHealthObserverOrdersItsSteps(t *testing.T) {
 	}
 	if v := judgeOperator(steps); v.Result != evidence.Pass {
 		t.Fatalf("verdict = %+v of %+v, want a pass", v, steps)
+	}
+}
+
+// A member first reported healthy in the last cycle before the observation
+// ends, while it lacks a comparison row, must still fail: the observation
+// ends with one more read of the rows and a health reading, so that report is
+// followed by a read that shows the row absent.
+func TestRebuildHealthObserverCatchesAnEarlyReportInItsLastCycle(t *testing.T) {
+	f := &fakeRebuild{applied: map[string]workload.Row{}}
+	p := f.probe()
+	stopped, healthAfterStop := false, 0
+	p.Rows = func(context.Context) ([]workload.Row, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if !f.restored {
+			return nil, errors.New("no server")
+		}
+		return []workload.Row{}, nil // every comparison row is still absent
+	}
+	p.Health = func(context.Context) (RebuildHealthReading, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if stopped {
+			healthAfterStop++
+		}
+		// Reported healthy from the last tail cycle on.
+		return healthReading(time.Now().UTC(), healthAfterStop >= rebuildHealthTail), nil
+	}
+	o := StartRebuildHealthObserver(t.Context(), p, time.Millisecond)
+	f.mu.Lock()
+	f.restored, stopped = true, true
+	f.mu.Unlock()
+	steps := o.Stop()
+	if v := judgeOperator(steps); v.Result != evidence.Fail {
+		t.Fatalf("verdict = %+v of %+v, want a fail for the report in the last cycle", v, steps)
 	}
 }
 
