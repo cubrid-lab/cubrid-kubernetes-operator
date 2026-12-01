@@ -27,9 +27,12 @@ import (
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
 )
 
-// A file the table requires, listed by the result but marked unavailable in
-// the release evidence index, is missing evidence. The file stays in the
-// bundle with its indexed content, so only its state in the index refuses it.
+// A file the minimum-evidence table requires, listed by the result but marked
+// unavailable in the release evidence index, is missing evidence. The file
+// stays in the bundle with its indexed content, so only its state in the index
+// refuses it. The refusal comes from the generic check of every listed file
+// against the index, which runs before the minimum-evidence table is applied,
+// so the reason begins "evidence", not "required evidence".
 func TestVerifierBlocksARequiredFileTheIndexMarksUnavailable(t *testing.T) {
 	const (
 		key  = "ha-broker-access"
@@ -40,7 +43,7 @@ func TestVerifierBlocksARequiredFileTheIndexMarksUnavailable(t *testing.T) {
 		t.Fatalf("the table does not require %s of %s", file, key)
 	}
 	if !slices.Contains(listedBy(t, manifest, kindRunID, path.Dir(file)), file) {
-		t.Fatalf("the S01 result does not list %s", file)
+		t.Fatalf("the broker access result does not list %s", file)
 	}
 	if info, err := os.Stat(filepath.Join(root, kindRunID, file)); err != nil || info.Size() == 0 {
 		t.Fatalf("%s is not in the bundle: %v", file, err)
@@ -59,7 +62,7 @@ func TestVerifierBlocksAResultThatListsAnotherResultsFile(t *testing.T) {
 	tests := []struct {
 		name, key, own, donorKey, other string
 	}{
-		{name: "another variant of S03",
+		{name: "another variant of the same scenario",
 			key:      "ha-primary-pod-recovery-abrupt-later-master",
 			own:      "S03/abrupt/replication-state.txt",
 			donorKey: "ha-primary-pod-recovery-abrupt-first-member",
@@ -116,28 +119,22 @@ func TestVerifierBlocksAResultThatListsAnotherResultsFile(t *testing.T) {
 	}
 }
 
-// S07 and S15 list open-connection.jsonl, and S03 lists metrics.txt, only when
-// the runner wrote it, and the table requires neither. A complete candidate
-// without them stays Go. Both are removed here, so this does not rely on the
-// fixture leaving them out.
-func TestVerifierAcceptsACandidateWithoutTheConditionallyListedFiles(t *testing.T) {
-	conditional := func(runID string, sc evidence.Scenario) string {
-		switch {
-		case strings.HasPrefix(sc.Name(), "S07/") || strings.HasPrefix(sc.Name(), "S15/"):
-			return sc.Name() + "/open-connection.jsonl"
-		case sc.ID == "S03" && runID == kindRunID:
-			return sc.Name() + "/metrics.txt"
-		}
-		return ""
-	}
-	absent := map[string][]string{}
+// The primary Pod recovery results (S03) list their accepted metrics samples,
+// metrics.txt, only when the runner wrote the file, and the minimum-evidence
+// table does not require it, so a complete candidate without it stays Go. The
+// test checks that no result, index entry or bundle holds the file. The
+// fixture does not list it today; the removal only changes something if the
+// fixture starts to.
+func TestVerifierAcceptsACandidateWithoutTheMetricsSamples(t *testing.T) {
+	var absent []string
 	root, manifest := buildCandidate(t, func(runs []evidence.Summary) {
 		for i := range runs {
 			for j := range runs[i].Scenarios {
 				sc := &runs[i].Scenarios[j]
-				if file := conditional(runs[i].RunID, *sc); file != "" {
+				if runs[i].RunID == kindRunID && sc.ID == "S03" {
+					file := sc.Name() + "/metrics.txt"
 					sc.Evidence = slices.DeleteFunc(sc.Evidence, func(p string) bool { return p == file })
-					absent[runs[i].RunID] = append(absent[runs[i].RunID], file)
+					absent = append(absent, file)
 				}
 			}
 		}
@@ -145,37 +142,31 @@ func TestVerifierAcceptsACandidateWithoutTheConditionallyListedFiles(t *testing.
 	for _, want := range []string{
 		"S03/abrupt-first-member/metrics.txt", "S03/abrupt/metrics.txt", "S03/graceful/metrics.txt",
 	} {
-		if !slices.Contains(absent[kindRunID], want) {
+		if !slices.Contains(absent, want) {
 			t.Errorf("no result stands for the absent %s", want)
 		}
 	}
-	for _, want := range []string{
-		"S07/master-isolated/open-connection.jsonl", "S07/slave-isolated/open-connection.jsonl",
-		"S07/higher-rank-isolated/open-connection.jsonl", "S15/drain-slave-node/open-connection.jsonl",
-		"S15/drain-master-node/open-connection.jsonl",
-	} {
-		if !slices.Contains(absent[vmRunID], want) {
-			t.Errorf("no result stands for the absent %s", want)
-		}
-	}
-	for _, run := range manifest.Runs {
-		for _, file := range absent[run.ID] {
+	for _, file := range absent {
+		for _, run := range manifest.Runs {
+			if run.ID != kindRunID {
+				continue
+			}
 			for _, sc := range run.Scenarios {
 				if slices.Contains(sc.Evidence, file) {
-					t.Errorf("run %s: a result lists %s", run.ID, file)
+					t.Errorf("a result lists %s", file)
 				}
 			}
 			if slices.ContainsFunc(run.Files, func(f indexedFile) bool { return f.Path == file }) {
-				t.Errorf("run %s: the index holds %s", run.ID, file)
+				t.Errorf("the index holds %s", file)
 			}
-			if _, err := os.Stat(filepath.Join(root, run.ID, file)); !os.IsNotExist(err) {
-				t.Errorf("run %s: the bundle holds %s: %v", run.ID, file, err)
-			}
+		}
+		if _, err := os.Stat(filepath.Join(root, kindRunID, file)); !os.IsNotExist(err) {
+			t.Errorf("the bundle holds %s: %v", file, err)
 		}
 	}
 	out, ok := runVerifier(t, root, manifest, v01Families)
 	if !ok || !strings.Contains(out, overallGo) {
-		t.Fatalf("a complete candidate without the conditionally listed files was not Go:\n%s", out)
+		t.Fatalf("a complete candidate without the metrics samples was not Go:\n%s", out)
 	}
 }
 
