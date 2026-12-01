@@ -361,6 +361,9 @@ func verifyRun(c candidate, source run, dir string) verifiedRun {
 		if problem == "" {
 			problem = evidenceProblem(root, files, checked, result.Scenario.Evidence)
 		}
+		if problem == "" && goEligible(result) {
+			problem = minimumProblem(root, actual, result)
+		}
 		scope, verdict, reason := judgeV01(result, problem)
 		vr.results = append(vr.results, verifiedResult{run: source.ID, result: result, scope: scope,
 			verdict: verdict, reason: reason})

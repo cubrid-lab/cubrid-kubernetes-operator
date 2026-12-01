@@ -184,6 +184,16 @@ into the bundles. The rules, failing closed:
 - A must-pass record is Go only when its evidence supports a `pass` and
   its cleanup did not fail. `fail`, `blocked`, `not_run`,
   `not_applicable` or a pass without its evidence is No-Go.
+- A record that could count as Go (a `pass`, or a must-measure record
+  marked `timeLimitOnly` or `noPromotion`) must list every file the
+  [minimum evidence table](scenario-contract.md#minimum-evidence-of-each-required-result)
+  names for its result, and each must be well formed: one JSON object in a
+  `.json` file, a JSON object on every line of a `.jsonl` file, and every
+  `timeline.jsonl` line (and on Kind every `history.jsonl` line) timed
+  within the run. A missing, malformed, truncated or stale file is No-Go,
+  named in the reason. Logs, cluster snapshots, the manager's memory and
+  the optional files are not required. Any other record keeps its raw
+  verdict as its reason.
 - A must-measure record (S03 `graceful`, S04 `power-off`, the S07
   variants) must also record a confirmed fault and every measurement its
   rule lists, each of its kind: a duration or number of seconds, a whole

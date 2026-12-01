@@ -1090,6 +1090,132 @@ reader can tell what to expect.
 
 A scenario with variants keeps these files below `<scenario-id>/<variant>/`.
 
+### Minimum evidence of each required result
+
+The table names, for each registered result a v0.1 candidate requires, the
+files its `evidence` must list for the release-candidate verifier
+(`test/evidence/cmd/candidate-matrix`, `minimumEvidence`) to accept it as
+Go. A file is in the table only when this contract or the runner's own
+evidence description ([installed HA](installed-ha.md#evidence),
+[installed smoke](installed-smoke.md#evidence-and-verdict)) names it as
+evidence of that result **and** the current runner lists it on every result
+that can count as Go. No file is named here that the contract did not
+already name for that result, and no raw verdict changes; what is new is
+that the candidate verdict now checks each file's presence, form and time
+below. Change the table and `minimumEvidence` together; a test compares them.
+
+The verifier applies the table only to a result that could count as Go: a
+`pass`, or a `fail` or `blocked` must-measure result its runner marked as a
+disclosed measurement (`timeLimitOnly`, `noPromotion`). Any other result,
+including a must-pass `fail` with such a marker, is already No-Go for its
+raw verdict, which stays its reason. Every listed file must
+already be the indexed one, present and not empty
+([Release evidence index](#release-evidence-index)). Beyond that, a file of
+the table is checked as far as the bundle alone can decide:
+
+| Check | What is refused | What cannot be decided |
+|---|---|---|
+| Missing | A file of the table not listed in the result's `evidence`, also when the index marks it `unavailable` | — |
+| `.json` | Anything but one JSON object, alone in the file: a file cut short does not parse | A whole object that lacks a field |
+| `.jsonl` | A line that is not a JSON object; when it is the last line, it is reported as truncated. Blank lines are skipped, as the history reader skips them | A file cut exactly at the end of a line |
+| `.txt`, `member-log.jsonl` | Only what every listed file must pass: present and not empty | Where a text ends. A graceful-stop variant's `member-log.jsonl` is the followed container log as read, cut at the run's byte limit and not JSON, so it is checked as text |
+| Stale | A `timeline.jsonl` line whose `t` lies outside the run's `startedAt` to `finishedAt`, with one second of slack for times written in whole seconds; on Kind also a `history.jsonl` line, since its clients share the run's clock ([Measurements](#measurements)) | A VM-lab history: its times are the client node's clock. Any other file: it records no time the run's clock can be compared with |
+
+These are never required, because this contract lets them be missing or says
+that they decide nothing: `logs/` and `cluster/` (collected on the VM lab
+only when LAB01 did not pass, and a Kind step abandoned at the deadline may
+leave none; the logs never decide a result), `manager-memory.txt` (judges
+nothing), and the files this contract calls optional or keeps only on a
+failure (`S03/<variant>/recovery-observations.json`,
+`S02/marker-write-failure.json`, `S14/<variant>/overlap-state.txt`,
+`clients/<client>.jsonl`, `unsettled-rows.json`, `engine-logs/`). A
+required result's other files are not required either.
+
+| Result key | Files the result must list |
+|---|---|
+| `standalone-database-sql` | `S00/record.json`, `S00/timeline.jsonl`, `S00/conditions.jsonl`, `S00/agreement.txt` |
+| `ha-broker-access` | `S01/history.jsonl`, `S01/data-check.json` |
+| `ha-replication` | `S02/history.jsonl`, `S02/data-check.json`, `S02/timeline.jsonl` |
+| `ha-primary-pod-recovery-abrupt-first-member` | `S03/abrupt-first-member/history.jsonl`, `S03/abrupt-first-member/data-check.json`, `S03/abrupt-first-member/timeline.jsonl`, `S03/abrupt-first-member/roles.jsonl`, `S03/abrupt-first-member/conditions.jsonl`, `S03/abrupt-first-member/agreement.txt`, `S03/abrupt-first-member/replication-state.txt` |
+| `ha-primary-pod-recovery-abrupt-later-master` | `S03/abrupt/history.jsonl`, `S03/abrupt/data-check.json`, `S03/abrupt/timeline.jsonl`, `S03/abrupt/roles.jsonl`, `S03/abrupt/conditions.jsonl`, `S03/abrupt/agreement.txt`, `S03/abrupt/replication-state.txt` |
+| `ha-primary-pod-recovery-graceful` | `S03/graceful/history.jsonl`, `S03/graceful/data-check.json`, `S03/graceful/timeline.jsonl`, `S03/graceful/roles.jsonl`, `S03/graceful/conditions.jsonl`, `S03/graceful/agreement.txt` |
+| `broker-failure-recovery-process` | `S05/broker-process/history.jsonl`, `S05/broker-process/data-check.json`, `S05/broker-process/timeline.jsonl`, `S05/broker-process/conditions.jsonl`, `S05/broker-process/agreement.txt` |
+| `broker-failure-recovery-one-pod` | `S05/one-broker-pod/history.jsonl`, `S05/one-broker-pod/data-check.json`, `S05/one-broker-pod/timeline.jsonl`, `S05/one-broker-pod/conditions.jsonl`, `S05/one-broker-pod/agreement.txt` |
+| `broker-failure-recovery-all-rw-pods` | `S05/all-rw-brokers/history.jsonl`, `S05/all-rw-brokers/data-check.json`, `S05/all-rw-brokers/timeline.jsonl`, `S05/all-rw-brokers/conditions.jsonl`, `S05/all-rw-brokers/agreement.txt` |
+| `operator-failure-recovery-restart` | `S06/restart/history.jsonl`, `S06/restart/data-check.json`, `S06/restart/timeline.jsonl`, `S06/restart/roles.jsonl`, `S06/restart/conditions.jsonl`, `S06/restart/agreement.txt` |
+| `operator-failure-recovery-absent-during-failover` | `S06/absent-during-failover/history.jsonl`, `S06/absent-during-failover/data-check.json`, `S06/absent-during-failover/timeline.jsonl`, `S06/absent-during-failover/roles.jsonl`, `S06/absent-during-failover/conditions.jsonl`, `S06/absent-during-failover/agreement.txt` |
+| `ha-pvc-loss-rebuild` | `member-rebuild/history.jsonl`, `member-rebuild/data-check.json`, `member-rebuild/new-volume-before-rebuild.txt` |
+| `cluster-deletion-retention-retain` | `S13/retain/record.json`, `S13/retain/timeline.jsonl` |
+| `cluster-deletion-retention-delete` | `S13/delete/record.json`, `S13/delete/timeline.jsonl` |
+| `instance-manager-access-and-secret-protection` | `S14/history.jsonl`, `S14/data-check.json`, `S14/rbac.txt` |
+| `ha-token-rotation` | `S14/token-rotation/history.jsonl`, `S14/token-rotation/data-check.json`, `S14/token-rotation/result.txt` |
+| `ha-legacy-token-migration` | `S14/token-migration/history.jsonl`, `S14/token-migration/data-check.json`, `S14/token-migration/result.txt` |
+| `installed-standalone-sql-smoke` | `LAB00/record.json` |
+| `installed-preallocated-standalone-smoke` | `LAB00/record.json` |
+| `installed-ha-sql-smoke` | `LAB01/record.json`, `LAB01/history.jsonl`, `LAB01/data-check.json` |
+| `installed-ha-primary-vm-failure-power-off` | `S04/power-off/record.json`, `S04/power-off/timeline.jsonl`, `S04/power-off/data-check.json` |
+| `installed-operator-failure-recovery-restart` | `S06/restart/record.json`, `S06/restart/timeline.jsonl`, `S06/restart/data-check.json` |
+| `installed-node-drain-slave-node` | `S15/drain-slave-node/record.json`, `S15/drain-slave-node/cordon.json`, `S15/drain-slave-node/timeline.jsonl`, `S15/drain-slave-node/data-check.json` |
+| `installed-node-drain-master-node` | `S15/drain-master-node/record.json`, `S15/drain-master-node/cordon.json`, `S15/drain-master-node/timeline.jsonl`, `S15/drain-master-node/data-check.json` |
+| `installed-ha-network-partition-master-isolated` | `S07/master-isolated/record.json`, `S07/master-isolated/cut.json`, `S07/master-isolated/timeline.jsonl`, `S07/master-isolated/data-check.json` |
+| `installed-ha-network-partition-slave-isolated` | `S07/slave-isolated/record.json`, `S07/slave-isolated/cut.json`, `S07/slave-isolated/timeline.jsonl`, `S07/slave-isolated/data-check.json` |
+| `installed-ha-network-partition-higher-rank-isolated` | `S07/higher-rank-isolated/record.json`, `S07/higher-rank-isolated/cut.json`, `S07/higher-rank-isolated/timeline.jsonl`, `S07/higher-rank-isolated/data-check.json` |
+| `installed-ha-pvc-loss-rebuild` | `S10/record.json`, `S10/new-volume-before-rebuild.txt`, `S10/data-check.json` |
+| `installed-backup-complete` | `S11/complete/record.json`, `S11/complete/manifest.json` |
+| `installed-backup-missing-destination` | `S11/missing-destination/record.json`, `S11/missing-destination/source-data-check.json` |
+| `installed-backup-denied-credentials` | `S11/denied-credentials/record.json`, `S11/denied-credentials/source-data-check.json` |
+| `installed-backup-signature-mismatch` | `S11/signature-mismatch/record.json`, `S11/signature-mismatch/source-data-check.json` |
+| `installed-backup-interrupted-upload` | `S11/interrupted-upload/record.json`, `S11/interrupted-upload/source-data-check.json` |
+| `installed-backup-operator-restart` | `S11/operator-restart/record.json`, `S11/operator-restart/timeline.jsonl`, `S11/operator-restart/manifest.json`, `S11/operator-restart/source-data-check.json` |
+| `installed-backup-instance-manager-restart` | `S11/instance-manager-restart/record.json`, `S11/instance-manager-restart/timeline.jsonl`, `S11/instance-manager-restart/source-data-check.json` |
+| `installed-backup-overlapping` | `S11/overlapping/record.json`, `S11/overlapping/manifest-a.json`, `S11/overlapping/manifest-b.json`, `S11/overlapping/source-data-check.json` |
+| `installed-backup-operation-store-loss` | `S11/operation-store-loss/record.json`, `S11/operation-store-loss/timeline.jsonl`, `S11/operation-store-loss/source-data-check.json` |
+| `installed-backup-graceful-stop` | `S11/graceful-stop/record.json`, `S11/graceful-stop/sampler.jsonl`, `S11/graceful-stop/member-log.jsonl`, `S11/graceful-stop/source-data-check.json` |
+| `installed-restore-new-cluster-exact` | `S12/exact/record.json`, `S12/exact/data-check.json`, `S12/exact/source-data-check.json`, `S12/exact/expected-history.jsonl`, `S12/exact/post-backup-history.jsonl` |
+| `installed-restore-new-cluster-tampered` | `S12/tampered/record.json`, `S12/tampered/source-data-check.json` |
+| `installed-restore-new-cluster-wrong-target` | `S12/wrong-target/record.json`, `S12/wrong-target/source-data-check.json` |
+| `installed-restore-new-cluster-operator-restart` | `S12/operator-restart/record.json`, `S12/operator-restart/timeline.jsonl`, `S12/operator-restart/data-check.json`, `S12/operator-restart/source-data-check.json` |
+| `installed-restore-new-cluster-instance-manager-restart-restoring` | `S12/instance-manager-restart/record.json`, `S12/instance-manager-restart/timeline.jsonl`, `S12/instance-manager-restart/data-check.json`, `S12/instance-manager-restart/source-data-check.json` |
+| `installed-restore-new-cluster-instance-manager-restart-preparing` | `S12/instance-manager-restart-preparing/record.json`, `S12/instance-manager-restart-preparing/timeline.jsonl`, `S12/instance-manager-restart-preparing/data-check.json`, `S12/instance-manager-restart-preparing/source-data-check.json` |
+| `installed-restore-new-cluster-instance-manager-restart-seeding` | `S12/instance-manager-restart-seeding/record.json`, `S12/instance-manager-restart-seeding/timeline.jsonl`, `S12/instance-manager-restart-seeding/data-check.json`, `S12/instance-manager-restart-seeding/source-data-check.json` |
+| `installed-restore-new-cluster-instance-manager-restart-starting` | `S12/instance-manager-restart-starting/record.json`, `S12/instance-manager-restart-starting/timeline.jsonl`, `S12/instance-manager-restart-starting/data-check.json`, `S12/instance-manager-restart-starting/source-data-check.json` |
+| `installed-restore-new-cluster-instance-manager-restart-seed-backup` | `S12/instance-manager-restart-seed-backup/record.json`, `S12/instance-manager-restart-seed-backup/timeline.jsonl`, `S12/instance-manager-restart-seed-backup/data-check.json`, `S12/instance-manager-restart-seed-backup/source-data-check.json` |
+| `installed-restore-new-cluster-graceful-stop-restoring` | `S12/graceful-stop/record.json`, `S12/graceful-stop/sampler.jsonl`, `S12/graceful-stop/member-log.jsonl`, `S12/graceful-stop/data-check.json`, `S12/graceful-stop/source-data-check.json` |
+| `installed-restore-new-cluster-graceful-stop-seeding` | `S12/graceful-stop-seeding/record.json`, `S12/graceful-stop-seeding/sampler.jsonl`, `S12/graceful-stop-seeding/member-log.jsonl`, `S12/graceful-stop-seeding/data-check.json`, `S12/graceful-stop-seeding/source-data-check.json` |
+
+Each installed client's operations are in `LAB01/history.jsonl`, which only
+LAB01's result lists; every lab lane requires LAB01, so a run without that
+file's result cannot be Go.
+
+**Where this contract and the runners differ.** The verifier does not
+enforce these items:
+
+- The list at the top of this section names `history.jsonl`, `timeline.jsonl`
+  and `data-check.json` for every scenario. The runners write no
+  `timeline.jsonl` for Kind S01, S14 (all three results) and S10, nor for
+  VM-lab S10, S11 `complete`, `missing-destination`, `denied-credentials`,
+  `signature-mismatch`, `interrupted-upload`, `overlapping` and
+  `graceful-stop`, and S12 `exact`, `tampered`, `wrong-target` and both
+  `graceful-stop` placements; no `history.jsonl` or `data-check.json` for
+  S00 and S13, which run no workload client; no per-scenario
+  `history.jsonl` on the VM lab (all of it is in LAB01's); no data check for
+  S11 `complete`; and only a `source-data-check.json` for the other S11
+  variants and S12 `tampered` and `wrong-target`.
+- The Kind S10 step writes its files under `member-rebuild/`, not `S10/`.
+- S03 keeps the accepted metrics samples as `S03/<variant>/metrics.txt`
+  ([Conditions during the fault](#conditions-during-the-fault)); the Kind
+  runner writes the file but does not list it in the result's `evidence`,
+  so no index covers it.
+- S07 and S15 name `open-connection.jsonl` among their evidence
+  ([installed HA](installed-ha.md#evidence)); the runner lists it only when
+  its diagnostic read and write succeeded.
+
+The S10 listing `new-volume-before-rebuild.txt` is in the table at both
+levels, although neither runner fails a pass whose listing could not be
+written: the Kind runner leaves out any file it could not write, and the
+installed one discards that write's error. For the candidate, such a pass
+is No-Go, as is a pass missing any other file of the table.
+
 ### Conditions during the fault
 
 In a scenario that names this section, a background reader reads the
@@ -2970,7 +3096,8 @@ flowchart TD
   replaces a slave's data claim and Pod, and confirms the fault by a
   claim with a new UID bound to a new volume, a new Pod, and a read-only
   listing of the new Pod's database directory before the request that
-  shows neither the database's directory nor its `databases.txt` line. A
+  shows neither the database's directory nor its `databases.txt` line,
+  kept as `member-rebuild/new-volume-before-rebuild.txt`. A
   client keeps writing through the read-write Service from before the
   request until the member answers as a slave again, and the step counts
   the inserts answered between the rebuild's recorded acceptance and end.
