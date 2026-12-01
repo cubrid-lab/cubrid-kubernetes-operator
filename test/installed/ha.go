@@ -460,6 +460,8 @@ type haRecord struct {
 	// available before the run created anything, when a minimum was set.
 	NodeAvailableMemoryBytes map[string]int64 `json:"nodeAvailableMemoryBytes,omitempty"`
 	Seed                     seedRecord       `json:"seed"`
+	// HarnessBuild is the build of the command that made the run.
+	HarnessBuild harnessBuild `json:"harnessBuild"`
 	// MemberSpread is the spec.placement.memberSpread of the run's clusters.
 	MemberSpread string `json:"memberSpread"`
 	// SchedulableNodes are the nodes a member could be scheduled to, read
@@ -601,6 +603,7 @@ func (r *Runner) RunHA(ctx context.Context, cfg HAConfig) (runErr error) {
 		ExpectedOperatorImage: cfg.OperatorImage, ExpectedInstanceImage: cfg.InstanceManagerImage,
 		ExpectedWorkloadImage: cfg.WorkloadImage, StorageClass: cfg.StorageClass, Cleanup: "not owned",
 		CleanupScope: "namespace-uid", Members: []imageIdentity{}, MembersAfter: []imageIdentity{},
+		HarnessBuild: readHarnessBuild(),
 		Seed: seedRecord{Endpoint: cfg.SeedEndpoint, Bucket: cfg.SeedBucket, Prefix: "lab-runs/" + runID,
 			Residue: "the seed backups under the prefix are not removed by this run"}}
 	summary := evidence.Summary{RunID: runID, StartedAt: time.Now().UTC(),
@@ -610,7 +613,8 @@ func (r *Runner) RunHA(ctx context.Context, cfg HAConfig) (runErr error) {
 			ClientDriver: "CUBRID JDBC (workload client)"},
 		Notes: []string{"Three-member HA cluster against an installed Operator; no fault and no S00-S15 qualification",
 			"Commit is selected by the campaign; actual runtime image identities are recorded separately",
-			"Namespace cleanup does not certify deletion of retained backend volumes or of the seed backups"}}
+			"Namespace cleanup does not certify deletion of retained backend volumes or of the seed backups",
+			h.rec.HarnessBuild.note()}}
 	lane, requirements, declarationErr := planHARun(cfg, &summary)
 	if declarationErr != nil {
 		return fmt.Errorf("declare installed HA requirements: %w", declarationErr)
