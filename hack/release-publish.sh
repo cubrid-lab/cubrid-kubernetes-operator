@@ -10,7 +10,8 @@
 #            answer is lost, at most one draft exists, and the next attempt
 #            finds and resumes it.
 #            resume: the one draft of TAG for EXPECTED_SHA an earlier attempt
-#            left. Its notes are replaced.
+#            left. Its notes are replaced, and it is set to a full release
+#            that becomes the latest, as a created draft is.
 #            Then every file already on the draft is deleted, every file in
 #            ASSET_DIR is uploaded, and the draft is checked as below.
 #   publish  the version check must answer resume: the draft, no tag and no
@@ -234,8 +235,13 @@ if [ "$mode" = draft ]; then
       ;;
     resume)
       id=$(find_draft)
+      # Another token may have made this draft as a prerelease or as not the
+      # latest release. Reset both to what the POST above gets by GitHub's
+      # defaults: a full release (boolean false) that becomes the latest
+      # (the string "true").
       code=$(call PATCH "$API_URL/repos/$REPOSITORY/releases/$id" \
-        --data-binary "$(jq -n --arg tag "$TAG" --rawfile body "$NOTES_FILE" '{name: $tag, body: $body}')")
+        --data-binary "$(jq -n --arg tag "$TAG" --rawfile body "$NOTES_FILE" \
+          '{name: $tag, body: $body, prerelease: false, make_latest: "true"}')")
       if [ "$code" != 200 ] || ! jq -e '.draft == true' "$work/body" > /dev/null 2>&1; then
         fail "Could not update the notes of the draft $id of $TAG (answered $code): $(detail)"
       fi

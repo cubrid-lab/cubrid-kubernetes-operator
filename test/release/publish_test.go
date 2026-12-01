@@ -55,6 +55,10 @@ type ghRelease struct {
 	Target string
 	Body   string
 	Assets []*ghAsset
+	// Prerelease and MakeLatest are the fields of that name. GitHub does not
+	// return make_latest, so the stand-in only keeps it for the tests.
+	Prerelease bool
+	MakeLatest string
 }
 
 // github is the stand-in API. Fields named fail* make one request fail once.
@@ -103,7 +107,7 @@ func (g *github) release(id int) *ghRelease {
 
 func (g *github) releaseJSON(r *ghRelease) map[string]any {
 	return map[string]any{"id": r.ID, "tag_name": r.Tag, "draft": r.Draft, "target_commitish": r.Target,
-		fieldName: r.Tag, "body": r.Body}
+		fieldName: r.Tag, "body": r.Body, "prerelease": r.Prerelease}
 }
 
 func reply(w http.ResponseWriter, code int, v any) {
@@ -233,6 +237,22 @@ func (g *github) patchRelease(r *ghRelease, body []byte) bool {
 	}
 	if b, ok := in["body"].(string); ok {
 		r.Body = b
+	}
+	// The API takes prerelease as a boolean and make_latest as one of the
+	// strings "true", "false" or "legacy".
+	if v, ok := in["prerelease"]; ok {
+		if b, isBool := v.(bool); isBool {
+			r.Prerelease = b
+		} else {
+			g.problems = append(g.problems, "prerelease is not a boolean: "+string(body))
+		}
+	}
+	if v, ok := in["make_latest"]; ok {
+		if s, isString := v.(string); isString && (s == "true" || s == "false" || s == "legacy") {
+			r.MakeLatest = s
+		} else {
+			g.problems = append(g.problems, `make_latest is not "true", "false" or "legacy": `+string(body))
+		}
 	}
 	if d, ok := in["draft"].(bool); !ok || d {
 		return true
@@ -500,6 +520,35 @@ func TestPublishRefusesAnExistingVersion(t *testing.T) {
 			requireClean(t, g)
 		})
 	}
+}
+
+// A draft of this version and commit made by another token, marked as a
+// prerelease and not to become the latest release, is resumed as a full
+// release that becomes the latest: the resumed draft's PATCH resets both
+// fields to the values a draft the script creates has by GitHub's defaults
+// (security review of #1164).
+func TestPublishResetsTheFieldsOfAResumedDraft(t *testing.T) {
+	g := newGitHub()
+	g.releases = append(g.releases, &ghRelease{ID: 1, Tag: version, Draft: true, Target: sha,
+		Prerelease: true, MakeLatest: "false"})
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	assets := assetDir(t)
+	if code, out := publish(t, srv, modeDraft, assets); code != 0 || !strings.Contains(out, outResume) {
+		t.Fatalf("resuming the draft: exit %d\n%s", code, out)
+	}
+	rels, _, _ := g.snapshot()
+	if len(rels) != 1 || rels[0].Prerelease || rels[0].MakeLatest != "true" {
+		t.Fatalf("the resumed draft has prerelease %v and make_latest %q; want false and \"true\"",
+			rels[0].Prerelease, rels[0].MakeLatest)
+	}
+	if code, out := publish(t, srv, modePublish, assets); code != 0 {
+		t.Fatalf("publish: exit %d\n%s", code, out)
+	}
+	if rels, tags, _ := g.snapshot(); rels[0].Draft || rels[0].Prerelease || tags[version] != sha {
+		t.Errorf("after publishing: releases %+v, tags %v", rels, tags)
+	}
+	requireClean(t, g)
 }
 
 // A draft whose file was changed after it was checked is not published.

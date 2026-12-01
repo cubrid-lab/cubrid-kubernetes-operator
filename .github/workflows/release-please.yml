@@ -18,8 +18,10 @@ name: Release PR
 # is no bypass actor of the `v*` tag ruleset, so its token cannot create a
 # release tag. An admin stores its Client ID and private key as the secrets
 # RELEASE_PR_APP_CLIENT_ID and RELEASE_PR_APP_PRIVATE_KEY of the `release-pr`
-# environment (docs/testing/release-version-check.md). Until then this job
-# warns and updates no PR.
+# environment, and the App's slug as its variable RELEASE_PR_APP_SLUG
+# (docs/testing/release-version-check.md). Until the secrets are set this job
+# warns and updates no PR; with them set, a missing or different slug fails
+# it.
 on:
   push:
     branches: [main]
@@ -82,6 +84,25 @@ jobs:
           private-key: ${{ secrets.RELEASE_PR_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
+
+      # A key of another App stored under the release-PR secret names still
+      # mints a token; the publishing App's could create release tags. Use
+      # the token only if it belongs to the App named by the release-pr
+      # environment variable RELEASE_PR_APP_SLUG.
+      - name: Check that the token belongs to the release-PR App
+        if: steps.app.outputs.ready == 'true'
+        env:
+          APP_SLUG: ${{ steps.token.outputs.app-slug }}
+          EXPECTED_APP_SLUG: ${{ vars.RELEASE_PR_APP_SLUG }}
+        run: |
+          if [ -z "$EXPECTED_APP_SLUG" ]; then
+            echo "::error::The release-pr environment has no RELEASE_PR_APP_SLUG variable naming the release-PR App; the release PR was not updated"
+            exit 1
+          fi
+          if [ "$APP_SLUG" != "$EXPECTED_APP_SLUG" ]; then
+            echo "::error::The token belongs to the App '$APP_SLUG', not to the release-PR App '$EXPECTED_APP_SLUG'; the release PR was not updated"
+            exit 1
+          fi
 
       - name: Open or update the release PR
         if: steps.app.outputs.ready == 'true'

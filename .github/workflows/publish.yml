@@ -255,6 +255,23 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
+      # A key of another App stored under the publishing secret names still
+      # mints a token. Before the token is used, it must belong to the App
+      # named by the production environment variable RELEASE_APP_SLUG.
+      - name: Check that the token belongs to the publishing App
+        env:
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          EXPECTED_APP_SLUG: ${{ vars.RELEASE_APP_SLUG }}
+        run: |
+          if [ -z "$EXPECTED_APP_SLUG" ]; then
+            echo "::error::The production environment has no RELEASE_APP_SLUG variable naming the publishing App; nothing was published"
+            exit 1
+          fi
+          if [ "$APP_SLUG" != "$EXPECTED_APP_SLUG" ]; then
+            echo "::error::The token belongs to the App '$APP_SLUG', not to the publishing App '$EXPECTED_APP_SLUG'; nothing was published"
+            exit 1
+          fi
+
       - name: Download the verified files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

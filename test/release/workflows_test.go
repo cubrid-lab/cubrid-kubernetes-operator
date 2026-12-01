@@ -471,6 +471,81 @@ func TestPublishRequiresAProtectedEnvironment(t *testing.T) {
 	})
 }
 
+// checkAppSlug requires, in steps, a step right after the App token step
+// tokenID that compares the slug of the App that minted the token with the
+// variable expectedVar, and runs that step's script: a token of any other
+// App, or an unset variable, stops the job before the token is used. A key
+// of the wrong App stored under the expected secret name still mints a
+// token, so the secret name alone does not prove the App (security review
+// of #1164).
+func checkAppSlug(t *testing.T, steps []step, tokenID, expectedVar string) step {
+	t.Helper()
+	token := -1
+	for k, s := range steps {
+		if strings.HasPrefix(s.Uses, "actions/create-github-app-token@") {
+			token = k
+		}
+	}
+	if token < 0 || token+1 >= len(steps) {
+		t.Fatal("no App token step, or nothing after it")
+	}
+	check := steps[token+1]
+	if check.Env["APP_SLUG"] != "${{ steps."+tokenID+".outputs.app-slug }}" ||
+		check.Env["EXPECTED_APP_SLUG"] != "${{ vars."+expectedVar+" }}" {
+		t.Fatalf("the step after the App token step does not compare its App slug with %s: %+v", expectedVar, check)
+	}
+	const slug = "cubrid-release"
+	for _, c := range []struct {
+		name, slug, expected string
+		ok                   bool
+	}{
+		{"the expected App", slug, slug, true},
+		{"another App", slug + "-pr", slug, false},
+		{"the variable is unset", slug, "", false},
+		{"no slug and no variable", "", "", false},
+		{"no slug", "", slug, false},
+	} {
+		code, out := runStep(t, t.TempDir(), check.Run, "APP_SLUG="+c.slug, "EXPECTED_APP_SLUG="+c.expected)
+		if (code == 0) != c.ok {
+			t.Errorf("%s: exit %d, want ok=%t\n%s", c.name, code, c.ok, out)
+		}
+	}
+	return check
+}
+
+// The release-PR job uses its token only after checking that the token
+// belongs to the release-PR App. The check runs only when a token was
+// minted, so an unprovisioned App still warns and skips.
+func TestReleasePleaseChecksTheAppOfItsToken(t *testing.T) {
+	_, wf := readWorkflow(t, "release-please.yml")
+	steps := wf.Jobs["release-pr"].Steps
+	check := checkAppSlug(t, steps, "token", "RELEASE_PR_APP_SLUG")
+	if check.If != "steps.app.outputs.ready == 'true'" {
+		t.Errorf("the App check runs if %q; want only when the token was minted", check.If)
+	}
+}
+
+// publish-production writes nothing with its token before checking that the
+// token belongs to the publishing App.
+func TestPublishChecksTheAppOfItsToken(t *testing.T) {
+	_, wf := readWorkflow(t, "publish.yml")
+	steps := wf.Jobs["publish-production"].Steps
+	check := checkAppSlug(t, steps, "app", "RELEASE_APP_SLUG")
+	if check.If != "" {
+		t.Errorf("the App check runs only if %q", check.If)
+	}
+	for k, s := range steps {
+		if s.Name == publishOrder[0] {
+			for _, prev := range steps[:k] {
+				if prev.Name == check.Name {
+					return
+				}
+			}
+		}
+	}
+	t.Errorf("the App check does not run before %q", publishOrder[0])
+}
+
 // runStepWithPath runs a step's script like runStep with bin first on PATH.
 func runStepWithPath(t *testing.T, bin, script string, env ...string) (int, string) {
 	t.Helper()
