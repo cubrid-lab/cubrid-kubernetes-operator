@@ -543,6 +543,62 @@ func TestRunS10JudgesTheListingOfTheNewVolume(t *testing.T) {
 	}
 }
 
+// If the listing of the new volume cannot be kept as evidence, the volume
+// loss is not confirmed by a saved record, so a run that would otherwise pass
+// is blocked with that reason; the rebuild still runs as before, and a run
+// that fails keeps its fail.
+func TestRunS10IsBlockedWhenTheListingOfTheNewVolumeIsNotKept(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// listing is the new volume's verdict line, the fixture's
+		// no-database one when empty.
+		listing string
+		limit   time.Duration
+		result  evidence.Result
+		reason  string
+		request bool
+	}{
+		{"would pass", "", time.Hour, evidence.Blocked,
+			"the listing of the new volume was not kept", true},
+		{"over rebuild_limit", "", time.Nanosecond, evidence.Fail,
+			"rebuild_limit exceeded", true},
+		{"holds the database", "verdict: holds-database", time.Hour, evidence.Fail,
+			"already holds the database", false},
+	} {
+		cfg := testS10Config(t)
+		cfg.RebuildLimit = tc.limit
+		f, fake := newS10Fixture(t, cfg, testHAPrimary)
+		if tc.listing != "" {
+			fake.listing = tc.listing
+		}
+		// A directory where the listing goes makes its write fail.
+		blocker := filepath.Join(cfg.EvidenceDir, s10ListingFile, "in-the-way")
+		list := f.memberHook
+		f.memberHook = func(ctx context.Context, pod, script string) (string, error, bool) {
+			if strings.Contains(script, "CUBRID_DATABASES") {
+				if err := os.MkdirAll(blocker, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return list(ctx, pod, script)
+		}
+		if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+			t.Fatalf("%s: RunHA() passed", tc.name)
+		}
+		_, _, s10 := s10Scenarios(t, cfg.EvidenceDir)
+		if s10.Result != tc.result || !strings.Contains(s10.Reason, tc.reason) ||
+			s10.FaultConfirmed == nil || *s10.FaultConfirmed {
+			t.Errorf("%s: S10 = %+v, want %s with %q and the fault not confirmed", tc.name, s10, tc.result, tc.reason)
+		}
+		if slices.Contains(s10.Evidence, s10ListingFile) {
+			t.Errorf("%s: S10 evidence = %v lists the listing that was not kept", tc.name, s10.Evidence)
+		}
+		if requested := len(fake.requests) > 0; requested != tc.request {
+			t.Errorf("%s: requests = %v, want a request: %t", tc.name, fake.requests, tc.request)
+		}
+	}
+}
+
 // A claim of a member that was not rebuilt with another UID afterwards is an
 // outcome that must never happen, and fails S10.
 func TestRunS10FailsWhenAnotherMembersClaimIsReplaced(t *testing.T) {

@@ -354,9 +354,10 @@ func conditionIs(c *databasev1alpha1.CubridCluster, conditionType string, status
 // wrote, so a scrape between two equal reads mirrors that status. It fails
 // the step with the last disagreement, naming the gauge's value and the
 // status field or Condition it should mirror, and stores the agreeing
-// samples under file in the evidence.
+// samples under file in the evidence. It returns file when it was stored,
+// and "" when no evidence is kept or the file could not be written.
 func (r *haRun) metricsFollowStatus(file string,
-	want func(*databasev1alpha1.CubridCluster, map[string]float64) error) {
+	want func(*databasev1alpha1.CubridCluster, map[string]float64) error) string {
 	Expect(startHAMetricsClient()).To(Succeed(), "starting the Pod that reads the manager's metrics")
 	read := func() (*databasev1alpha1.CubridCluster, error) {
 		out, err := r.kubectlQuiet(context.Background(), "get", "cubridcluster", r.cluster, "-o", "json")
@@ -403,13 +404,20 @@ func (r *haRun) metricsFollowStatus(file string,
 		agreed, version = samples, after.ResourceVersion
 		return nil
 	}, time.Minute, 2*time.Second).Should(Succeed(), func() string { return last })
+	return storeMetricsSamples(file, version, agreed, time.Now())
+}
+
+// storeMetricsSamples writes the samples that agreed with the status of
+// resourceVersion version, read at at, under file in the evidence. It
+// returns file when it was stored, and "" otherwise.
+func storeMetricsSamples(file, version string, agreed map[string]float64, at time.Time) string {
 	lines := make([]string, 0, len(agreed)+1)
 	lines = append(lines, fmt.Sprintf("read at %s, status resourceVersion %s",
-		time.Now().UTC().Format(time.RFC3339), version))
+		at.UTC().Format(time.RFC3339), version))
 	for _, key := range slices.Sorted(maps.Keys(agreed)) {
 		lines = append(lines, fmt.Sprintf("%s %g", key, agreed[key]))
 	}
-	writeScenarioFile(file, []byte(strings.Join(lines, "\n")+"\n"))
+	return writeScenarioFile(file, []byte(strings.Join(lines, "\n")+"\n"))
 }
 
 // afterFailover accepts a status and its metrics in which newMaster is the

@@ -380,8 +380,9 @@ const memberRebuildLimit = 10 * time.Minute
 // require it; the release-candidate verifier does. A client keeps
 // writing through the read-write Service while the rebuild runs, so the data
 // check includes rows written during it; with the limit set, the result is
-// still blocked when no such insert was acknowledged or when the new
-// volume's database directory could not be listed. It runs in every full
+// still blocked when no such insert was acknowledged, when the new
+// volume's database directory could not be listed, or when a run that keeps
+// evidence could not keep that listing. It runs in every full
 // Kind run; E2E_LABEL_FILTER='ha-setup || member-rebuild' (or
 // ha-pvc-loss-rebuild) runs it alone on a formed cluster.
 func memberRebuildStep(r *haRun) {
@@ -602,8 +603,9 @@ func memberRebuildStep(r *haRun) {
 		_, _ = fmt.Fprintf(GinkgoWriter, "the new volume of %s before the rebuild: %s\n%s\n", member, newVolume, listing)
 		// The loss is confirmed by a claim with a new UID, bound to a new
 		// volume, a new Pod and, when it could be listed, a database
-		// directory without the database.
-		faultConfirmed := newVolume == "no database files"
+		// directory without the database, whose listing the run kept.
+		listingNotKept := s10ListingNotKept(listingFile)
+		faultConfirmed := newVolume == "no database files" && !listingNotKept
 		result.FaultConfirmed = &faultConfirmed
 		Expect(newVolume).NotTo(Equal("holds database files"),
 			"the new claim of %s already holds the database before any rebuild", member)
@@ -1032,16 +1034,36 @@ func memberRebuildStep(r *haRun) {
 			Operations: &operations,
 			Evidence:   files,
 		}, within(rebuildLimit, allRows))
-		// A time-limit pass is not a pass of S10 unless the fault and the
-		// rows written while the rebuild ran were observed.
-		if result.Result == evidence.Pass {
-			switch {
-			case !faultConfirmed:
-				result.Result, result.Reason = evidence.Blocked, "the fault is not confirmed: "+newVolume
-			case writesWhileRebuilt[workload.Acknowledged] == 0:
-				result.Result, result.Reason = evidence.Blocked, "no insert was acknowledged while the "+
-					"rebuild ran, so the data check includes no row written during it"
-			}
-		}
+		result = memberRebuildPassGate(result, newVolume, listingNotKept, writesWhileRebuilt[workload.Acknowledged])
 	})
+}
+
+// s10ListingNotKept says that the run keeps evidence and the listing of the
+// new volume is not in it, because writeScenarioFile could not write it. A run
+// without an evidence directory keeps no file at all and leaves no result a
+// reader may rely on, so it is judged as before.
+func s10ListingNotKept(listingFile string) bool {
+	return evidenceDir() != "" && listingFile == ""
+}
+
+// memberRebuildPassGate keeps a time-limit pass from being a pass of S10
+// unless the fault was confirmed, the listing that confirms it was kept, and
+// an insert was acknowledged while the rebuild ran: without any of them the
+// result is blocked. Any other result is returned unchanged.
+func memberRebuildPassGate(result evidence.Scenario, newVolume string, listingNotKept bool,
+	acknowledgedWhileRebuilt int) evidence.Scenario {
+	if result.Result != evidence.Pass {
+		return result
+	}
+	switch {
+	case listingNotKept:
+		result.Result, result.Reason = evidence.Blocked, "the fault is not confirmed: the listing of the new "+
+			"volume was not kept as evidence (see the test output)"
+	case newVolume != "no database files":
+		result.Result, result.Reason = evidence.Blocked, "the fault is not confirmed: "+newVolume
+	case acknowledgedWhileRebuilt == 0:
+		result.Result, result.Reason = evidence.Blocked, "no insert was acknowledged while the "+
+			"rebuild ran, so the data check includes no row written during it"
+	}
+	return result
 }

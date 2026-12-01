@@ -2458,6 +2458,9 @@ What the run does:
    requested. A listing that shows the database fails S10 before any
    request. A listing that could not be made within 2 minutes leaves the
    fault unconfirmed: the run goes on, and S10 is then `blocked`, not passed.
+   So does a listing that could not be written to
+   `S10/new-volume-before-rebuild.txt`: the fault is then not confirmed by a
+   kept record, and the reason names the write error.
 4. When the target outranks the master, its loss starts a
    `WriteQuarantinedMemberUnverified` quarantine that does not end by itself,
    and no rebuild is offered under it. A manual release accepts, for every
