@@ -656,9 +656,11 @@ func disclosedProblem(result evidence.RecordedResult) string {
 }
 
 // markedLimits are the limits each runner records for a must-measure
-// result; a marked record must record every one of them with a value.
+// result; a marked record must record every one of them with a value. S03
+// is no longer judged by rejoin_limit, which the S09 clean result now
+// judges; an earlier S03 record that has it must still have it set.
 var markedLimits = map[string][]string{
-	gracefulKey:       {limitFailover, limitRejoin, limitStable},
+	gracefulKey:       {limitFailover, limitStable},
 	powerOffKey:       {limitFailover, limitStable, limitVMReturn},
 	masterIsolatedKey: {limitPartition, limitQuarantine},
 	higherRankKey:     {limitPartition, limitQuarantine},
@@ -669,8 +671,9 @@ var markedLimits = map[string][]string{
 // overrun alone may make its fail a disclosed measurement: limits a
 // measurement must not exceed, each with the measurement the runner judges
 // by it (S03 in test/e2e/s03_test.go, S04 finishS04 and S07 judgeS07 in
-// test/installed). A limit a measurement must reach (stable_period,
-// partition_duration) is never one of them.
+// test/installed). rejoin_limit is kept for S03 records written before
+// S03 stopped being judged by it. A limit a measurement must reach
+// (stable_period, partition_duration) is never one of them.
 var exceededLimits = map[string]map[string]string{
 	gracefulKey:       {limitFailover: recoveryTime, limitRejoin: "allMembersBackWithin"},
 	powerOffKey:       {limitFailover: failoverWithin},

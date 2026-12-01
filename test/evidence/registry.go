@@ -115,6 +115,7 @@ const (
 	brokerHAText    = "Three-member HA and read-write/read-only Broker access"
 	replicationText = "Normal HA replication"
 	rebuildText     = "Rebuild after persistent-volume data loss"
+	rejoinText      = "Rejoin of a former primary member"
 	deletionText    = "Cluster deletion and data-retention policy"
 	accessText      = "Instance Manager network isolation, token-checked requests, service-account permissions " +
 		"and a search for leaked credentials"
@@ -179,7 +180,7 @@ var registry = scenarioRegistry{
 		{"S07", "ha-network-partition", partitionText, "s07-network-partition"},
 		{"S08", "ha-replication-lag-repeated-faults", "Replication lag under repeated faults",
 			"s08-replication-lag-followed-by-repeated-failures"},
-		{"S09", "ha-former-primary-rejoin", "Rejoin of a former primary member", "s09-former-primary-rejoins"},
+		{"S09", "ha-former-primary-rejoin", rejoinText, "s09-former-primary-rejoins"},
 		{"S10", "ha-pvc-loss-rebuild", rebuildText, "s10-rebuild-after-pvc-loss"},
 		{"S11", "installed-backup", backupText, "s11-backup-failure-and-restart"},
 		{"S12", "installed-restore-new-cluster", restoreText, "s12-restore-into-a-new-cluster"},
@@ -209,6 +210,11 @@ var registry = scenarioRegistry{
 		// rebuild_limit (5 minutes). The kind lane's own gate does not
 		// require it; the release-candidate verifier does.
 		kindResult("ha-pvc-loss-rebuild", "S10", rebuildText),
+		// S09 clean is recorded by each S03 step, from the deleted master's
+		// return, and judged by rejoin_limit. Automatic rejoin of retained
+		// data is deferred to v0.2: no lane requires it, and the
+		// release-candidate verifier does not count it.
+		kindResult("ha-former-primary-rejoin-clean", "S09/clean", rejoinText+" - clean"),
 		kindResult("cluster-deletion-retention-retain", "S13/retain", deletionText+" - retain"),
 		kindResult("cluster-deletion-retention-delete", "S13/delete", deletionText+" - delete"),
 		kindResult("instance-manager-access-and-secret-protection", "S14", accessText),
