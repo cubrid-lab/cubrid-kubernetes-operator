@@ -1096,9 +1096,12 @@ the common list does not require it of them:
 
 | File | Where a result has none |
 |---|---|
-| `timeline.jsonl` | Kind: S01, the three S14 results, and S10. VM lab: S10; the S11 variants `complete`, `missing-destination`, `denied-credentials`, `signature-mismatch`, `interrupted-upload`, `overlapping` and `graceful-stop`; the S12 variants `exact`, `tampered` and `wrong-target`, and both `graceful-stop` placements |
-| `history.jsonl` | S00 and S13, which run no workload client. On the VM lab, no scenario after LAB01 writes a `history.jsonl` of its own: the shared client history is `LAB01/history.jsonl`, which the LAB01 result lists |
-| `data-check.json` | S00 and S13. On the VM lab, S11 `complete` has no data check; the other S11 variants, and S12 `tampered` and `wrong-target`, keep the source's check as `source-data-check.json` |
+| `timeline.jsonl` | Kind: S01, the three S14 results, and S10. VM lab: S10; the S11 variants `complete`, `missing-destination`, `denied-credentials`, `signature-mismatch`, `interrupted-upload`, `overlapping` and `graceful-stop`; the S12 variants `exact`, `tampered` and `wrong-target`, and both `graceful-stop` placements; also LAB00 (both variants), LAB01 and the soak run (`SOAK`) |
+| `history.jsonl` | S00 and S13, which run no workload client, and LAB00 (both variants). On the VM lab, no scenario after LAB01 writes a `history.jsonl` of its own: the shared client history is `LAB01/history.jsonl`, which the LAB01 result lists |
+| `data-check.json` | S00, S13 and LAB00 (both variants). On the VM lab, S11 `complete` has no data check; the other S11 variants, and S12 `tampered` and `wrong-target`, keep the source's check as `source-data-check.json`; the soak run keeps the report of each check as `SOAK/check-NNN.json` |
+
+The Kind S09 `clean` result keeps none of the three files of its own. It is
+observed during an S03 variant, and the files it lists are that variant's.
 
 This changes no result rule. `pass` still needs all required evidence
 ([Results](#results)): the files the scenario's own section names, and for a
