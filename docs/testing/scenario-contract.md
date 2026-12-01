@@ -1105,9 +1105,10 @@ that the candidate verdict now checks each file's presence, form and time
 below. Change the table and `minimumEvidence` together; a test compares them.
 
 The verifier applies the table only to a result that could count as Go: a
-`pass`, or a `fail` or `blocked` result its runner marked as a disclosed
-measurement (`timeLimitOnly`, `noPromotion`). Any other result is already
-No-Go for its raw verdict, which stays its reason. Every listed file must
+`pass`, or a `fail` or `blocked` must-measure result its runner marked as a
+disclosed measurement (`timeLimitOnly`, `noPromotion`). Any other result,
+including a must-pass `fail` with such a marker, is already No-Go for its
+raw verdict, which stays its reason. Every listed file must
 already be the indexed one, present and not empty
 ([Release evidence index](#release-evidence-index)). Beyond that, a file of
 the table is checked as far as the bundle alone can decide:
@@ -1182,18 +1183,12 @@ required result's other files are not required either.
 | `installed-restore-new-cluster-graceful-stop-restoring` | `S12/graceful-stop/record.json`, `S12/graceful-stop/sampler.jsonl`, `S12/graceful-stop/member-log.jsonl`, `S12/graceful-stop/data-check.json`, `S12/graceful-stop/source-data-check.json` |
 | `installed-restore-new-cluster-graceful-stop-seeding` | `S12/graceful-stop-seeding/record.json`, `S12/graceful-stop-seeding/sampler.jsonl`, `S12/graceful-stop-seeding/member-log.jsonl`, `S12/graceful-stop-seeding/data-check.json`, `S12/graceful-stop-seeding/source-data-check.json` |
 
-The VM-lab rows come from the installed commands' code and their evidence
-description; no VM-lab bundle was checked against them. The Kind rows were
-checked against the evidence of a full `kind` lane run on 2026-12-01 UTC
-([E2E run 46563636056](https://github.com/cubrid-lab/cubrid-kubernetes-operator/actions/runs/46563636056),
-commit `9451563f6b6b65db906fe8fba188e88b4c2fb5b9`), whose 17 recorded required
-results each list every file of their row and verify as Go. Each installed
-client's operations are in `LAB01/history.jsonl`, which only LAB01's result
-lists; every lab lane requires LAB01, so a run without that file's result
-cannot be Go.
+Each installed client's operations are in `LAB01/history.jsonl`, which only
+LAB01's result lists; every lab lane requires LAB01, so a run without that
+file's result cannot be Go.
 
-**Where this contract and the runners differ** (not enforced; each needs a
-maintainer's decision, #1180):
+**Where this contract and the runners differ.** The verifier does not
+enforce these items:
 
 - The list at the top of this section names `history.jsonl`, `timeline.jsonl`
   and `data-check.json` for every scenario. The runners write no
@@ -1214,11 +1209,12 @@ maintainer's decision, #1180):
 - S07 and S15 name `open-connection.jsonl` among their evidence
   ([installed HA](installed-ha.md#evidence)); the runner lists it only when
   its diagnostic read and write succeeded.
-- The S10 listing `new-volume-before-rebuild.txt` (both levels) is enforced,
-  but neither runner fails a pass whose listing could not be written (the
-  Kind runner leaves out any file it could not write, the installed one
-  discards that write's error); such a pass is now No-Go for the candidate,
-  as every other file of the table whose write failed is.
+
+The S10 listing `new-volume-before-rebuild.txt` is in the table at both
+levels, although neither runner fails a pass whose listing could not be
+written: the Kind runner leaves out any file it could not write, and the
+installed one discards that write's error. For the candidate, such a pass
+is No-Go, as is a pass missing any other file of the table.
 
 ### Conditions during the fault
 
@@ -3100,7 +3096,8 @@ flowchart TD
   replaces a slave's data claim and Pod, and confirms the fault by a
   claim with a new UID bound to a new volume, a new Pod, and a read-only
   listing of the new Pod's database directory before the request that
-  shows neither the database's directory nor its `databases.txt` line. A
+  shows neither the database's directory nor its `databases.txt` line,
+  kept as `member-rebuild/new-volume-before-rebuild.txt`. A
   client keeps writing through the read-write Service from before the
   request until the member answers as a slave again, and the step counts
   the inserts answered between the rebuild's recorded acceptance and end.

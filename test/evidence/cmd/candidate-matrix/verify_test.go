@@ -47,6 +47,7 @@ const (
 	rebuildKey         = "ha-pvc-loss-rebuild"
 	labRebuildKey      = "installed-ha-pvc-loss-rebuild"
 	judgedBlocked      = "judged blocked"
+	judgedFail         = "judged fail"
 	noRecord           = "no result was recorded"
 	passedButNoGo      = "| PASS | PASS | NO-GO |"
 	listedState        = "listed"
@@ -178,7 +179,7 @@ func TestVerifierBlocksMissingOrUnsuccessfulMustPassResults(t *testing.T) {
 		}, "judged not_run"},
 		{"fail", oneBrokerPodKey, func(runs []evidence.Summary) {
 			setResult(scenarioOf(runs, kindRunID, "S05/one-broker-pod"), evidence.Fail, "no new connection")
-		}, "judged fail"},
+		}, judgedFail},
 		{"not applicable", oneBrokerPodKey, func(runs []evidence.Summary) {
 			setResult(scenarioOf(runs, kindRunID, "S05/one-broker-pod"), evidence.NotApplicable, "not here")
 		}, "judged not_applicable"},
@@ -710,7 +711,7 @@ func TestVerifierRefusesDisclosedMeasurementsWithoutTheirProof(t *testing.T) {
 		}), "marked as caused by a time limit, but recorded pass"},
 		{"must-pass variant with the field", oneBrokerPodKey,
 			timeLimitOnly(kindRunID, "S05/one-broker-pod", "broker_recovery_limit", "1m0s", "2m0s > 1m0s"),
-			"judged fail"},
+			judgedFail},
 		{"an acknowledged write after proven closure", masterIsolatedKey, then(partitionLate,
 			isolated(func(sc *evidence.Scenario) { sc.Measurements[afterPathClosed] = 2 })),
 			"establishedAcknowledgedAfterPathClosed is 2, not 0"},

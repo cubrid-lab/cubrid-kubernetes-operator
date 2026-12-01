@@ -146,6 +146,12 @@ func TestVerifierRequiresTheMinimumEvidence(t *testing.T) {
 		{name: "a data check that is not an object", key: s01Key, file: s01Data,
 			content: func() []byte { return []byte("[]\n") },
 			want:    "required evidence " + s01Data + ": MALFORMED EVIDENCE"},
+		{name: "a data check that is JSON null", key: s01Key, file: s01Data,
+			content: func() []byte { return []byte("null\n") },
+			want:    "required evidence " + s01Data + ": MALFORMED EVIDENCE: not one JSON object"},
+		{name: "a role sweep that is JSON null", key: s03Key, file: "S03/abrupt/roles.jsonl",
+			content: func() []byte { return []byte("{\"roles\":{}}\nnull\n{\"roles\":{}}\n") },
+			want:    "required evidence S03/abrupt/roles.jsonl: MALFORMED EVIDENCE: line 2 is not a JSON object"},
 		{name: "a data check followed by more", key: s01Key, file: s01Data,
 			content: func() []byte { return []byte("{\"ok\": true}\n{\"ok\": false}\n") },
 			want:    "required evidence " + s01Data + ": MALFORMED EVIDENCE"},
@@ -200,6 +206,54 @@ func TestVerifierRequiresTheMinimumEvidence(t *testing.T) {
 				}
 				replaceIndexed(t, root, &manifest, runID, tc.file, tc.content())
 			}
+			out, ok := runVerifier(t, root, manifest, v01Families)
+			if ok || !strings.Contains(out, overallNoGo) {
+				t.Fatalf("not No-Go:\n%s", out)
+			}
+			if row := requiredRow(t, out, tc.key); !strings.Contains(row, "| NO-GO |") ||
+				!strings.Contains(row, tc.want) {
+				t.Errorf("row of %s does not say %q: %s", tc.key, tc.want, row)
+			}
+		})
+	}
+}
+
+// A must-measure record the runner marked as a disclosed measurement could
+// count as Go, so it needs the minimum evidence as a pass does: without its
+// data check it is No-Go, named by the file. A must-pass fail carrying the
+// same marker cannot count as Go, and keeps its raw fail as its reason.
+func TestVerifierRequiresTheMinimumEvidenceOfDisclosedMeasurements(t *testing.T) {
+	without := func(runID, name, file string) func([]evidence.Summary) {
+		return func(runs []evidence.Summary) {
+			sc := scenarioOf(runs, runID, name)
+			sc.Evidence = slices.DeleteFunc(sc.Evidence, func(p string) bool { return p == file })
+		}
+	}
+	const (
+		s04Data      = "S04/power-off/data-check.json"
+		s07Data      = "S07/master-isolated/data-check.json"
+		brokerAgreed = "S05/one-broker-pod/agreement.txt"
+	)
+	tests := []struct {
+		name, key string
+		mutate    func([]evidence.Summary)
+		want      string
+	}{
+		{"VM power loss over failover_limit without its data check", powerOffKey,
+			then(timeLimitOnly(powerOffRunID, s04PowerOff, failoverLimit, "30s", "48.017s > 30s"),
+				without(powerOffRunID, s04PowerOff, s04Data)),
+			"required evidence " + s04Data + ": MISSING EVIDENCE"},
+		{"master-isolated partition without a promotion and without its data check", masterIsolatedKey,
+			then(noPromotion, without(vmRunID, s07MasterIsolated, s07Data)),
+			"required evidence " + s07Data + ": MISSING EVIDENCE"},
+		{"must-pass fail marked time-limit-only without a required file", oneBrokerPodKey,
+			then(timeLimitOnly(kindRunID, "S05/one-broker-pod", "broker_recovery_limit", "1m0s", "2m0s > 1m0s"),
+				without(kindRunID, "S05/one-broker-pod", brokerAgreed)),
+			judgedFail},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root, manifest := buildCandidate(t, tc.mutate)
 			out, ok := runVerifier(t, root, manifest, v01Families)
 			if ok || !strings.Contains(out, overallNoGo) {
 				t.Fatalf("not No-Go:\n%s", out)

@@ -37,8 +37,9 @@ import (
 // runner lists it on every result that can count as Go. The logs, the cluster
 // snapshots, the manager's memory and the files the contract calls optional
 // decide no verdict and are never required here; a file the contract names but
-// the runner does not list is left out too, and the contract lists it for a
-// maintainer's decision. Change the table there and here together.
+// the runner does not list is left out too, and the contract lists it among
+// the places where it and the runners differ. Change the table there and here
+// together.
 var minimumEvidence = map[string][]string{
 	"standalone-database-sql": {"S00/record.json", "S00/timeline.jsonl", "S00/conditions.jsonl",
 		"S00/agreement.txt"},
@@ -153,12 +154,16 @@ func under(dir string, names []string) []string {
 }
 
 // goEligible reports whether a result could count as Go for the candidate: a
-// pass, or a fail or blocked result its runner marked as a disclosed
-// measurement. Any other result is No-Go for its raw verdict, which is shown
-// as it is; its evidence is not judged again here.
+// pass, or a must-measure result its runner marked as a disclosed measurement.
+// Any other result, a must-pass fail marked timeLimitOnly among them, is No-Go
+// for its raw verdict, which stays its reason; its evidence is not judged
+// again here.
 func goEligible(result evidence.RecordedResult) bool {
 	sc := result.Scenario
-	return result.Judged == evidence.Pass || sc.TimeLimitOnly || sc.NoPromotion
+	if result.Judged == evidence.Pass {
+		return true
+	}
+	return (sc.TimeLimitOnly || sc.NoPromotion) && scopeOf(scenario{ID: sc.ID, Variant: sc.Variant}) == scopeMustMeasure
 }
 
 // minimumProblem is why a result's evidence lacks a file the table requires,
