@@ -3133,8 +3133,9 @@ flowchart TD
   healthy" is the Operator's report of the member: in a status at most 60
   seconds old, `status.instances` shows it as a ready slave with no
   `unfinishedDatabase` entry, and `status.memberRebuild` does not name it.
-  The readiness of its Pod and the cluster's Conditions are recorded and
-  decide nothing. The Pod is expected to be Ready before the data matches,
+  The readiness of its Pod and the cluster's `Ready`, `HAReady` and
+  `ReplicationHealthy` are recorded and decide nothing
+  ([maintainer decision of 2026-12-01 on #118](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/118#issuecomment-7313222861)). The Pod is expected to be Ready before the data matches,
   by design, so `informationalPodReadyBeforeDataMatch` is not a never-event.
   A read of the member's rows that starts after a healthy report and lacks
   one of those rows fails the step as an outcome that must never happen. A
