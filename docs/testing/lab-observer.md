@@ -172,5 +172,4 @@ Not covered:
 - The deletion of a cluster or member, whose series must then disappear.
 - A fault on the node that runs Prometheus, during which the metrics are
   unavailable.
-- Node faults (S04), and partitions (S07/S08), which need lab fault controls
-  that do not exist yet (#110, #114).
+- Partitions (S07/S08).

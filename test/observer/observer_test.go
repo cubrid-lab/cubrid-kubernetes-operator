@@ -17,6 +17,7 @@ limitations under the License.
 package observer
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -133,6 +134,66 @@ func TestJudgeHealthyOnlyWithFreshStatusAndMeasuredMetrics(t *testing.T) {
 			}
 			if !strings.Contains(strings.Join(v.Reasons, "; "), tc.want) {
 				t.Fatalf("Judge() reasons = %q, want one containing %q", v.Reasons, tc.want)
+			}
+		})
+	}
+}
+
+// conditionsFalse is a fresh, successfully scraped sample in which the named
+// Conditions are False, every other health Condition is True and each gauge
+// mirrors its Condition.
+func conditionsFalse(names ...string) Sample {
+	s := Sample{At: at(100), Status: healthyStatus(100, 10), Metrics: healthyMetrics(80)}
+	for i, c := range HealthConditions {
+		if slices.Contains(names, c) {
+			cond := s.Status.Conditions[c]
+			cond.Status = "False"
+			s.Status.Conditions[c] = cond
+			s.Metrics.Series[i] = gaugeSeries(conditionGauges[i], 0, 80)
+		}
+	}
+	return s
+}
+
+// While the primary was unresolved in the VM power-off run of 2026-11-22
+// (scenario S04, #546), Ready for a time and ReplicationHealthy throughout
+// stayed True, as docs/observability.md allows for each of them, while
+// PrimaryResolved, HAReady and RoutingReady were False. Neither True
+// Condition may make the sample as a whole healthy. The exact reasons show
+// that each False Condition is caught on its own, not only through its gauge.
+func TestJudgeIsNotHealthyWhileReadyAndReplicationStayTrueWithoutAPrimary(t *testing.T) {
+	rules := DefaultRules()
+	cases := map[string]struct {
+		conditions []string
+		want       []string
+	}{
+		"the pattern of the VM power-off run": {
+			[]string{"HAReady", "PrimaryResolved", "RoutingReady"},
+			[]string{"HAReady is False", "PrimaryResolved is False", "RoutingReady is False",
+				"cubrid_cluster_ha_ready is 0", "cubrid_cluster_primary_resolved is 0",
+				"cubrid_cluster_routing_ready is 0"},
+		},
+		"only HAReady is False": {
+			[]string{"HAReady"},
+			[]string{"HAReady is False", "cubrid_cluster_ha_ready is 0"},
+		},
+		"only PrimaryResolved is False": {
+			[]string{"PrimaryResolved"},
+			[]string{"PrimaryResolved is False", "cubrid_cluster_primary_resolved is 0"},
+		},
+		"only RoutingReady is False": {
+			[]string{"RoutingReady"},
+			[]string{"RoutingReady is False", "cubrid_cluster_routing_ready is 0"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			v := Judge(conditionsFalse(tc.conditions...), rules)
+			if v.State != NotHealthy {
+				t.Fatalf("Judge() = %+v, want %s", v, NotHealthy)
+			}
+			if !slices.Equal(v.Reasons, tc.want) {
+				t.Fatalf("Judge() reasons = %q, want %q", v.Reasons, tc.want)
 			}
 		})
 	}
