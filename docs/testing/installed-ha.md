@@ -45,6 +45,9 @@ make test-lab LAB_CONTEXT=<context> LAB_TARGET=<lab> LAB_COMMAND='bin/installed-
   -level vm-lab -evidence-dir <empty directory outside the lab>'
 ```
 
+Build it as the [harness build](installed-smoke.md#harness-build) record
+requires: in a clone, not a linked Git worktree.
+
 In addition to the smoke's inputs:
 - `-workload-image` is the SQL workload client that the Development images
   workflow publishes ([compatibility](../compatibility.md)). It must be
