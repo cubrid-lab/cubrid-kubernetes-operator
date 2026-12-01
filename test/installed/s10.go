@@ -187,6 +187,9 @@ type s10Record struct {
 	NewClaim   *s10Claim `json:"newClaim,omitempty"`
 	NewPodUID  string    `json:"newPodUID,omitempty"`
 	NewVolume  string    `json:"newVolumeBeforeRebuild,omitempty"`
+	// ListingNotKept is why the listing of the new volume could not be
+	// written to the evidence, when it could not.
+	ListingNotKept string `json:"newVolumeListingNotKept,omitempty"`
 	// ReleasedQuarantine is the generation of the write quarantine the run
 	// released manually, when it released one.
 	ReleasedQuarantine string      `json:"releasedQuarantine,omitempty"`
@@ -363,9 +366,11 @@ func (h *haRun) runS10(ctx context.Context) (result evidence.Scenario) {
 	}
 	lostAt := *rec.PodDeletedAt
 
-	rec.NewVolume = h.s10ListNewVolume(ctx, member)
+	rec.NewVolume, rec.ListingNotKept = h.s10ListNewVolume(ctx, member)
 	measured["newVolumeBeforeRebuild"] = rec.NewVolume
-	confirmed = rec.NewVolume == s10NoDatabase
+	// The listing is what confirms the loss, so a loss whose listing was
+	// not kept as evidence is not confirmed.
+	confirmed = rec.NewVolume == s10NoDatabase && rec.ListingNotKept == ""
 	rec.FaultConfirmed = confirmed
 	if rec.NewVolume == s10HoldsDatabase {
 		return end(evidence.Fail, "the new claim of %s already holds the database before any rebuild", member)
@@ -496,6 +501,9 @@ func (h *haRun) judgeS10(ctx context.Context, rec *s10Record, result *evidence.S
 	// A time-limit pass is not a pass of S10 unless the fault and the rows
 	// written while the rebuild ran were observed.
 	switch {
+	case rec.ListingNotKept != "":
+		return evidence.Blocked, "the fault is not confirmed: the listing of the new volume was not kept as " +
+			"evidence: " + rec.ListingNotKept
 	case !rec.FaultConfirmed:
 		return evidence.Blocked, "the fault is not confirmed: " + rec.NewVolume
 	case during[workload.Acknowledged] == 0:
@@ -679,8 +687,9 @@ func (h *haRun) s10StillTarget(ctx context.Context, rec *s10Record) error {
 // s10ListNewVolume lists, read-only, the database directory of the new Pod
 // before any rebuild and keeps the listing. The container may not accept a
 // command at first; when it accepts none within s10ListBound, the listing is
-// not observed.
-func (h *haRun) s10ListNewVolume(ctx context.Context, member string) string {
+// not observed. It returns the verdict and, when the listing could not be
+// written to the evidence, why.
+func (h *haRun) s10ListNewVolume(ctx context.Context, member string) (verdict, notKept string) {
 	verdict, listing := s10NotListed, ""
 	deadline := time.Now().Add(s10ListBound)
 	for {
@@ -704,8 +713,10 @@ func (h *haRun) s10ListNewVolume(ctx context.Context, member string) string {
 		case <-time.After(h.cfg.Poll):
 		}
 	}
-	_ = h.write(s10ListingFile, []byte(verdict+"\n"+listing))
-	return verdict
+	if err := h.write(s10ListingFile, []byte(verdict+"\n"+listing)); err != nil {
+		return verdict, err.Error()
+	}
+	return verdict, ""
 }
 
 // s10WaitOffer waits for the Operator's offer for the target's new claim and

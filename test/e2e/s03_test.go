@@ -635,7 +635,8 @@ func (r *haRun) s03(spec context.Context, variant string) {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(primary).To(Equal(newMaster))
 	By("checking that the manager's metrics report the new master as the status does (#253)")
-	r.metricsFollowStatus("S03/"+variant+"/metrics.txt", afterFailover(master, newMaster))
+	metricsFile := r.metricsFollowStatus("S03/"+variant+"/metrics.txt", afterFailover(master, newMaster))
+	addEvidence(&result, metricsFile)
 
 	By("checking that the members the fault did not touch kept their Pods and containers")
 	// A read that fails is retried; one that keeps failing counts as changed.
@@ -724,6 +725,8 @@ func (r *haRun) s03(spec context.Context, variant string) {
 		},
 		Evidence: files,
 	}, bounds...)
+	// The metrics are evidence of S03 only, not of S09's clean result.
+	addEvidence(&result, metricsFile)
 	var agreement faults.Agreement
 	result, agreement = s03Conditions(variant, result, rounds, events, outcome.Timeline, newMaster)
 	// Every other check of the variant held above; the Conditions were
