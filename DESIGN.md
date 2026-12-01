@@ -445,7 +445,7 @@ flowchart TD
     M --> D["Local CUBRID processes"]
 ```
 
-`IM` = Instance Manager (see Section 9). Brokers run as a separate
+The Instance Manager is described in Section 9. Brokers run as a separate
 operator-managed tier, not in the DB pods (ADR-0002, see Section 10).
 
 The single most important structural requirement:

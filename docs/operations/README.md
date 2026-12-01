@@ -294,8 +294,6 @@ procedure, not a verified customer installation guide.
 
 ## 3. Diagnose access and Native HA without intervening in election
 
-For an existing, explicitly selected namespace and cluster:
-
 Use the following read-only checks to distinguish Broker availability from HA write quarantine.
 
 ```mermaid
@@ -308,6 +306,8 @@ flowchart TD
     B --> R["Check fresh member roles and the client SQL error"]
     H --> D["After authorized recovery, compare acknowledged writes with stored rows"]
 ```
+
+For an existing, explicitly selected namespace and cluster:
 
 ```sh
 kubectl -n "$NS" describe cubridcluster "$CLUSTER"

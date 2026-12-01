@@ -130,7 +130,7 @@ sequenceDiagram
 | Stop CUBRID in order when a Pod is deleted | runs the preStop hook, then stops the container | the Instance Manager drives the stop | defines the hook in the Pod template |
 | Detect the lost master and promote a slave | — | yes | never; it does not choose, promote or demote |
 | Send writes to the new master | — | Brokers follow the host list | generated the host list in advance |
-| Bring the returning member back as a slave | — | yes | preserve suspicious retained data for investigation |
+| Bring the returning member back as a slave | — | yes | does not check the returning member's data; for the write quarantine it checks only role answers |
 | Report roles, primary and routing state | — | — | yes: `PrimaryResolved`, `HAReady`, `RoutingReady`, `currentPrimary`, Events, metrics |
 | Close the write endpoint while the primary is ambiguous | — | — | holds managed RW Brokers at zero on a quarantine trigger |
 | Fence a suspected stale master | — | native heartbeat handles roles but does not guarantee split-brain prevention | never automatically in `v1alpha1`; manual investigation/intervention |
@@ -148,6 +148,15 @@ managed RW Broker replicas at zero and records enforcement when both the Pods
 and the RW Service endpoints are gone. RO Brokers and direct database clients
 have separate paths. Compare acknowledged writes with rows on the recovered
 members, including writes that succeeded before enforcement.
+
+Outside these triggers, the Operator only reports an unresolved or ambiguous
+primary (`RoutingReady=False`). The read-write Brokers keep running, and new
+and open connections through `-rw` may keep accepting writes.
+
+The Operator does not verify the data of a member that returns with its
+retained volume; CUBRID brings it back by itself. Automatic rejoin of retained
+data is deferred to v0.2. A member whose data is suspect needs an explicitly
+requested rebuild on replacement storage.
 
 The [operating procedure](../observability.md#the-write-quarantine) explains
 automatic release, token-bound manual release, and the administrator's

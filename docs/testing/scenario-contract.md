@@ -2076,7 +2076,9 @@ endpoint, and the data rules satisfied on all three members. The **cleanup**
 is: remove the fault, delete the cluster and its volumes, and confirm that
 nothing is left.
 
-S00–S15 identify scenario families. See [candidate acceptance](#v01-candidate-acceptance--2026-11-21-decision) for the required variants, repeated-fault coverage and former-primary rejoin scope. Each diagram summarizes the scenario. The detailed expectations and evidence below it determine the verdict.
+S00–S15 identify scenario families. See [candidate acceptance](#v01-candidate-acceptance--2026-11-21-decision) for the required variants, repeated-fault coverage and former-primary rejoin scope. Each diagram summarizes the scenario. The detailed expectations and evidence below it determine the verdict. Every
+scenario that candidate acceptance requires needs the evidence listed in
+[Evidence](#evidence); a scenario adds to that list where it needs more.
 
 ### S00: install and single-database smoke test
 

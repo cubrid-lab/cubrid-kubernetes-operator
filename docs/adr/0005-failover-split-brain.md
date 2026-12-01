@@ -61,15 +61,18 @@ Grounded in CUBRID 11.4 + prior ADRs:
 ```mermaid
 sequenceDiagram
     participant M as Member managers
+    participant A as Kubernetes API
     participant C as Controller
     participant B as RW Broker tier
-    C->>M: Observe roles and member identities
+    C->>M: Ask for roles
     M-->>C: Return available observations
-    opt Quarantine policy triggered
-    C->>C: Persist quarantine
+    C->>A: Read member Pod identities
+    opt New quarantine triggered
     C->>B: Request zero replicas
-    C->>C: Check Pods and endpoints for enforcement
+    C->>A: Check RW Pods and endpoints for enforcement
+    C->>A: Write quarantine to status
     end
+    Note over C,B: A quarantine already in status is enforced before other reconciliation
 ```
 
 > For v1alpha1 the operator is a **conservative HA observer and
