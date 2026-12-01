@@ -1161,10 +1161,13 @@ func (h *haRun) startS10Health(ctx context.Context, rec *s10Record) (*faults.Reb
 			return workload.ReadRows(strings.NewReader(strings.Join(values, "\n")))
 		},
 		Health: func(ctx context.Context) (faults.RebuildHealthReading, error) {
+			// The status's freshness is judged over its own read.
+			statusStart := time.Now().UTC()
 			cluster, err := h.s07OwnCluster(ctx)
 			if err != nil {
 				return faults.RebuildHealthReading{}, err
 			}
+			statusEnd := time.Now().UTC()
 			pod := &corev1.Pod{}
 			if err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: member}, pod); err != nil {
 				return faults.RebuildHealthReading{}, fmt.Errorf("read the Pod %s: %w", member, err)
@@ -1173,7 +1176,9 @@ func (h *haRun) startS10Health(ctx context.Context, rec *s10Record) (*faults.Reb
 			if err != nil {
 				return faults.RebuildHealthReading{}, err
 			}
-			return faults.RebuildHealthReadingOf(cluster, pod, claim.UID, member), nil
+			reading := faults.RebuildHealthReadingOf(cluster, pod, claim.UID, member)
+			reading.StatusReadStart, reading.StatusReadEnd = statusStart, statusEnd
+			return reading, nil
 		},
 	}
 	return faults.StartRebuildHealthObserver(ctx, probe, h.cfg.Poll), nil

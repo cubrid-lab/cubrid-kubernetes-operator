@@ -2560,12 +2560,32 @@ the member's rows that ended before a health reading shows what it held then,
 and a read that started after the reading shows what it lacked then.
 
 The **health signal** judged is the Operator's report of the member
-(`faults.OperatorReport`). The status must have a `lastObservedTime` at most
-60 seconds old ([Freshness](../observability.md#freshness), as for the
-Conditions of #92). In it, `status.instances` has the member as a ready slave
-with no `unfinishedDatabase` entry, whatever that entry's state, and
-`status.memberRebuild` does not name it. A failed or stale reading says
-nothing.
+(`faults.OperatorReport`). The status must be fresh by the reader rule of
+[Freshness](../observability.md#freshness), as for the Conditions of #92. In
+it, `status.instances` has the member as a ready slave with no
+`unfinishedDatabase` entry, whatever that entry's state, and
+`status.memberRebuild` does not name it.
+
+The status was answered at some time during its read, which is not known
+more precisely, so the run takes the strictest end of the read for each
+bound:
+
+- its `lastObservedTime` must be at most 60 seconds (plus one second for
+  times kept in whole seconds) before the end of the read, the oldest the
+  status can have been;
+- it must be no more than 5 seconds after the start of the read, the
+  furthest ahead it can have been. This is the clock skew the lab observer
+  tolerates (`test/observer`).
+
+Exactly at either bound counts as fresh. A failed reading says nothing.
+
+A reading whose status is stale or dated too far ahead still counts against
+the member in one way. If its status shows the member healthy, the Operator
+wrote that before the run read it, so a later read of the rows that lacks a
+comparison row still fails S10. When the first reading showing the member
+healthy is such a reading, it is not known when that report began, and the
+observation is not observed. A reading that is not fresh never counts as the
+last not-healthy reading either, so a pass can only get harder, never easier.
 
 The readiness of the member's Pod and the cluster's `Ready`, `HAReady` and
 `ReplicationHealthy` are recorded in each reading and decide nothing. The

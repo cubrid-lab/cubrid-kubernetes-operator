@@ -3130,9 +3130,12 @@ flowchart TD
   Kind a cycle starts 2 seconds after the previous one ended, and the
   comparison client is `<clients>-health`. The rows acknowledged before a
   listing showed the member without any database are compared. "Reported
-  healthy" is the Operator's report of the member: in a status at most 60
-  seconds old, `status.instances` shows it as a ready slave with no
+  healthy" is the Operator's report of the member: in a fresh status,
+  `status.instances` shows it as a ready slave with no
   `unfinishedDatabase` entry, and `status.memberRebuild` does not name it.
+  A status is fresh when its `lastObservedTime` is at most 60 seconds
+  before the end of its read and no more than 5 seconds after the start of
+  that read (the lab observer's clock tolerance).
   The readiness of its Pod and the cluster's `Ready`, `HAReady` and
   `ReplicationHealthy` are recorded and decide nothing
   ([maintainer decision of 2026-12-01 on #118](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/118#issuecomment-7313222861)). The Pod is expected to be Ready before the data matches,

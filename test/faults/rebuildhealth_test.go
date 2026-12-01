@@ -269,7 +269,7 @@ func TestRebuildHealthIsUnverifiedWithoutSufficientObservation(t *testing.T) {
 		{"only stale reports", func() []RebuildHealthStep {
 			b := beforeRestore().rows(nil, nil)
 			return b.healthWith(func(r *RebuildHealthReading) { r.StatusLastObserved = b.t.Add(-2 * time.Minute) }).steps
-		}, notSeenHealthy},
+		}, "not fresh"},
 		{"health readings failed", func() []RebuildHealthStep {
 			b := beforeRestore().rows(nil, nil)
 			return b.add(RebuildHealthStep{Kind: HealthStepHealth, Error: "the API server timed out"}).steps
@@ -279,6 +279,102 @@ func TestRebuildHealthIsUnverifiedWithoutSufficientObservation(t *testing.T) {
 		if v.Result != evidence.Blocked || !strings.Contains(v.Reason, tc.reason) ||
 			!strings.HasPrefix(fmt.Sprint(v.Measurement()), "not observed: ") {
 			t.Errorf("%s: verdict = %+v, want blocked naming %q", tc.name, v, tc.reason)
+		}
+	}
+}
+
+// took is how long a status read of the fixtures below takes.
+const took = 900 * time.Millisecond
+
+// readAt sets the interval of the status read of r to start at start and take
+// took, and its lastObservedTime to age before the end of that read (a
+// negative age dates it after the read).
+func readAt(r *RebuildHealthReading, start time.Time, age time.Duration) {
+	r.StatusReadStart, r.StatusReadEnd = start, start.Add(took)
+	r.StatusLastObserved = start.Add(took - age)
+}
+
+// The status is judged fresh by its age at the end of its read, the oldest it
+// can have been when it was answered, and not dated ahead of the start of its
+// read by more than the observer's clock tolerance, the furthest ahead it
+// can have been. Exactly at either bound is fresh.
+func TestOperatorReportsHealthyJudgesFreshnessOverTheWholeStatusRead(t *testing.T) {
+	start := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		age   time.Duration // at the end of the read
+		known bool
+	}{
+		{"fresh throughout", 10 * time.Second, true},
+		{"stale only by the end of the read", staleAfter + 400*time.Millisecond, false},
+		{"exactly at the stale bound at the end", staleAfter, true},
+		// Dated 5 seconds and 1 millisecond, then exactly 5 seconds, after
+		// the start of the read.
+		{"dated ahead beyond the tolerance", took - 5*time.Second - time.Millisecond, false},
+		{"dated ahead exactly by the tolerance", took - 5*time.Second, true},
+	} {
+		r := healthReading(start, true)
+		readAt(&r, start, tc.age)
+		step := RebuildHealthStep{Kind: HealthStepHealth, Start: start, End: start.Add(time.Second), Health: &r}
+		if healthy, known := OperatorReportsHealthy(step); known != tc.known || healthy != tc.known {
+			t.Errorf("%s: healthy, known = %t, %t, want known %t", tc.name, healthy, known, tc.known)
+		}
+	}
+	// Without a recorded status read, the step's own interval stands for it.
+	r := healthReading(start, true)
+	r.StatusLastObserved = start.Add(time.Second - staleAfter - time.Millisecond)
+	step := RebuildHealthStep{Kind: HealthStepHealth, Start: start, End: start.Add(time.Second), Health: &r}
+	if _, known := OperatorReportsHealthy(step); known {
+		t.Error("a status stale by the end of the step is known")
+	}
+}
+
+// A first report of the member as healthy whose status was stale by the end
+// of its read, or dated too far ahead, says the Operator reported it healthy
+// at some time no later than that read, which cannot be placed: it cannot
+// attest a pass, and a later fresh healthy reading cannot either.
+func TestRebuildHealthIsUnverifiedWhenTheFirstHealthyStatusIsNotFresh(t *testing.T) {
+	for name, age := range map[string]time.Duration{"stale by the end of its read": staleAfter + time.Second,
+		"dated too far ahead": -7 * time.Second} {
+		b := beforeRestore().rows(nil, nil).health(false).rows(nil, nil)
+		start := b.t
+		b.healthWith(func(r *RebuildHealthReading) { readAt(r, start, age) })
+		b.rows(nil, nil).health(true).rows(nil, nil).health(true)
+		if v := judgeOperator(b.steps); v.Result != evidence.Blocked || !strings.Contains(v.Reason, "not fresh") {
+			t.Errorf("%s: verdict = %+v, want blocked: the first healthy status was not fresh", name, v)
+		}
+	}
+}
+
+// A not-healthy reading whose status was stale by the end of its read no
+// longer counts as the last not-healthy reading. The rows must then have been
+// seen before an earlier, fresh one, which makes a pass harder, never easier.
+func TestRebuildHealthDoesNotAttestAPassWithANotHealthyStatusThatWasStale(t *testing.T) {
+	b := beforeRestore().rows(nil, nil)
+	start := b.t
+	b.add(RebuildHealthStep{Kind: HealthStepHealth, Health: func() *RebuildHealthReading {
+		r := healthReading(start, false)
+		readAt(&r, start, staleAfter+400*time.Millisecond)
+		return &r
+	}()})
+	b.health(true).rows(nil, nil).health(true)
+	if v := judgeOperator(b.steps); v.Result != evidence.Blocked {
+		t.Fatalf("verdict = %+v, want blocked: the only not-healthy reading after the read was stale", v)
+	}
+}
+
+// A status whose content reports the member healthy was written by the
+// Operator before it was read, whatever its age. A read of the rows after it
+// that lacks a comparison row still proves the report came first: the
+// violation is kept.
+func TestRebuildHealthKeepsAViolationShownByAStatusThatWasNotFresh(t *testing.T) {
+	for name, age := range map[string]time.Duration{"two minutes old": 2 * time.Minute, "dated ahead": -time.Minute} {
+		b := beforeRestore()
+		start := b.t
+		b.healthWith(func(r *RebuildHealthReading) { readAt(r, start, age) })
+		b.rows([]int{1}, nil).health(false)
+		if v := judgeOperator(b.steps); v.Result != evidence.Fail || !strings.Contains(v.Reason, "hc-000001") {
+			t.Errorf("%s: verdict = %+v, want a fail naming hc-000001", name, v)
 		}
 	}
 }

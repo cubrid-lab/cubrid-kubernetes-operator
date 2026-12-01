@@ -1251,7 +1251,7 @@ func TestRunS10IsBlockedWhenTheRebuiltMembersHealthIsNotObserved(t *testing.T) {
 	}{
 		{"rows not read", func(_ *haFixture, s *s10Fake) { s.rowsFail = true }, "no read of its rows"},
 		{"Pod replaced", func(_ *haFixture, s *s10Fake) { s.podReplacedAfter = true }, "changed"},
-		{"stale status", func(_ *haFixture, s *s10Fake) { s.staleStatus = true }, "could say"},
+		{"stale status", func(_ *haFixture, s *s10Fake) { s.staleStatus = true }, "not fresh"},
 		{testNotKept, func(f *haFixture, _ *s10Fake) {
 			// A directory where the observation goes makes its write fail.
 			blocker := filepath.Join(f.cfg.EvidenceDir, testHealthFile, "in-the-way")

@@ -30,6 +30,7 @@ import (
 
 	databasev1alpha1 "github.com/cubrid-lab/cubrid-kubernetes-operator/api/v1alpha1"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
+	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/observer"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/workload"
 )
 
@@ -134,6 +135,11 @@ type RebuildHealthReading struct {
 	ClaimUID string `json:"claimUID"`
 	// StatusLastObserved is status.lastObservedTime; zero when it is unset.
 	StatusLastObserved time.Time `json:"statusLastObservedTime"`
+	// StatusReadStart and StatusReadEnd are when the read of the cluster's
+	// status started and ended, on the run's clock; zero when they were not
+	// recorded, and the step's own start and end stand for them.
+	StatusReadStart time.Time `json:"statusReadStart,omitzero"`
+	StatusReadEnd   time.Time `json:"statusReadEnd,omitzero"`
 	// InStatus says that status.instances has the member; Role and Ready are
 	// its role and its ready. HasUnfinished says that its entry carries an
 	// unfinishedDatabase (the ownership marker of a restore not released
@@ -422,45 +428,98 @@ func (o *RebuildHealthObserver) health(ctx context.Context) {
 	})
 }
 
-// HealthSignal is one way the member can be reported healthy. Says tells
-// whether a health step reports it so; known is false when the step cannot
-// say. Name says what the report is, in the verdict's reason.
+// HealthSignal is one way the member can be reported healthy. Shows tells
+// what a health step's content says, whatever its age, and read is false when
+// the step read nothing; Fresh tells whether that content describes the time
+// of the step. Name says what the report is, in the verdict's reason.
 type HealthSignal struct {
-	Name string
-	Says func(step RebuildHealthStep) (healthy, known bool)
+	Name  string
+	Shows func(step RebuildHealthStep) (healthy, read bool)
+	Fresh func(step RebuildHealthStep) bool
 }
 
-// OperatorReport is the Operator's report of the member
-// (OperatorReportsHealthy), the signal S10 judges.
-var OperatorReport = HealthSignal{Name: "the Operator reported the member healthy", Says: OperatorReportsHealthy}
+// Says is what a step says of the member now: whether it reports it healthy,
+// and known only when it read something fresh.
+func (s HealthSignal) Says(step RebuildHealthStep) (healthy, known bool) {
+	healthy, read := s.Shows(step)
+	if !read || !s.Fresh(step) {
+		return false, false
+	}
+	return healthy, true
+}
+
+// OperatorReport is the Operator's report of the member, the signal S10
+// judges (OperatorReportsHealthy).
+var OperatorReport = HealthSignal{Name: "the Operator reported the member healthy", Shows: operatorShows,
+	Fresh: statusFresh}
 
 // PodReadiness is the readiness of the member's Pod (PodReportsReady), which
-// S10 records and does not judge.
-var PodReadiness = HealthSignal{Name: "the member's Pod was Ready", Says: PodReportsReady}
+// S10 records and does not judge. The Pod is read in the step itself, so it is
+// always fresh.
+var PodReadiness = HealthSignal{Name: "the member's Pod was Ready", Shows: podShows,
+	Fresh: func(RebuildHealthStep) bool { return true }}
 
-// OperatorReportsHealthy is the Operator's report that the rebuilt member is
-// healthy: in a status that is not stale by the reader rule of
-// docs/observability.md ("Freshness"), status.instances has the member as a
-// ready slave without the ownership marker of an unfinished database, and no
-// rebuild of it is in progress. A failed or stale reading says nothing.
-func OperatorReportsHealthy(step RebuildHealthStep) (healthy, known bool) {
+// statusAheadTolerance is how far ahead of the run's clock a status's
+// lastObservedTime may be dated and still be read as fresh: the clock skew the
+// lab observer tolerates (test/observer, DefaultRules' Tolerance).
+var statusAheadTolerance = observer.DefaultRules().Tolerance
+
+// statusFresh reports whether the status a step read was fresh when it was
+// answered, by the reader rule of docs/observability.md ("Freshness"). The
+// answer came at some time inside the status read, which is not known more
+// precisely, so both ends are taken where they are strictest. The age is taken
+// at the end of the read, the oldest the status can have been: at most
+// staleAfter. The lead is taken at the start of the read, the furthest ahead
+// it can have been: at most statusAheadTolerance. Without a recorded status
+// read, the step's own start and end, which enclose it, stand for it.
+func statusFresh(step RebuildHealthStep) bool {
 	r := step.Health
-	if step.Error != "" || r == nil || r.StatusLastObserved.IsZero() ||
-		step.Start.Sub(r.StatusLastObserved) > staleAfter {
+	if r == nil || r.StatusLastObserved.IsZero() {
+		return false
+	}
+	start, end := r.StatusReadStart, r.StatusReadEnd
+	if start.IsZero() || end.IsZero() {
+		start, end = step.Start, step.End
+	}
+	if end.Before(start) {
+		end = start
+	}
+	return end.Sub(r.StatusLastObserved) <= staleAfter && r.StatusLastObserved.Sub(start) <= statusAheadTolerance
+}
+
+// operatorShows is what a status says of the member, whatever its age: a ready
+// slave without the ownership marker of an unfinished database, and no
+// rebuild of it in progress.
+func operatorShows(step RebuildHealthStep) (healthy, read bool) {
+	r := step.Health
+	if step.Error != "" || r == nil {
 		return false, false
 	}
 	return r.InStatus && r.Role == string(databasev1alpha1.RoleSlave) && r.Ready && !r.HasUnfinished &&
 		r.MemberRebuild != r.Member, true
 }
 
-// PodReportsReady is Kubernetes' readiness of the member's Pod, which the
-// Instance Manager's /readyz gives once the member's server holds a master or
-// slave role. It is recorded beside the Operator's report and judges nothing.
-func PodReportsReady(step RebuildHealthStep) (healthy, known bool) {
+func podShows(step RebuildHealthStep) (healthy, read bool) {
 	if step.Error != "" || step.Health == nil {
 		return false, false
 	}
 	return step.Health.PodReady, true
+}
+
+// OperatorReportsHealthy is the Operator's report that the rebuilt member is
+// healthy: in a status that is fresh (statusFresh), status.instances has the
+// member as a ready slave without the ownership marker of an unfinished
+// database, and no rebuild of it is in progress. A failed reading, or one
+// whose status is stale or dated too far ahead, says nothing.
+func OperatorReportsHealthy(step RebuildHealthStep) (healthy, known bool) {
+	return OperatorReport.Says(step)
+}
+
+// PodReportsReady is Kubernetes' readiness of the member's Pod, which the
+// Instance Manager's /readyz gives once the member's server holds a master or
+// slave role. It is recorded beside the Operator's report and judges nothing.
+func PodReportsReady(step RebuildHealthStep) (healthy, known bool) {
+	return PodReadiness.Says(step)
 }
 
 // RebuildHealthVerdict is what the observation shows.
@@ -546,6 +605,15 @@ func JudgeRebuildHealth(steps []RebuildHealthStep, podUID, claimUID string, sign
 		return blocked("no reading of the member's health could say whether it was reported healthy")
 	case first < 0:
 		return blocked("the member was not seen reported healthy during the observation")
+	case !signal.Fresh(steps[first]):
+		// The report came no later than this reading, but when cannot be
+		// placed against the readings and reads before it.
+		return blocked("the first reading that shows %s, at %s, was not fresh (stale by the end of its read, or "+
+			"dated more than %s ahead of its start), so when that report began is not known", signal.Name,
+			stamp(steps[first].Start), statusAheadTolerance)
+	case notHealthy < 0:
+		return blocked("no fresh reading reported the member not healthy before the first one that reported it " +
+			"healthy, so the observation does not show when it became so")
 	}
 	f, p := steps[first], steps[notHealthy]
 	rows, _ := comparisonRows(steps, first)
@@ -656,7 +724,10 @@ func rebuildHealthViolation(steps []RebuildHealthStep, podUID, claimUID string,
 		if h.Kind != HealthStepHealth {
 			continue
 		}
-		if healthy, known := signal.Says(h); !known || !healthy {
+		// Whatever its age, a status that shows the member healthy was
+		// written before it was read, so the report came no later than this
+		// reading.
+		if healthy, read := signal.Shows(h); !read || !healthy {
 			continue
 		}
 		rows, listing := comparisonRows(steps, h.Index)
@@ -678,10 +749,12 @@ func rebuildHealthViolation(steps []RebuildHealthStep, podUID, claimUID string,
 	return nil
 }
 
-// healthTransition returns the index of the first reading that reported the
-// member healthy and of the last one before it that reported it not healthy,
-// -1 for either when there is none. tooLate is the first reading that could
-// say, when it already reported the member healthy.
+// healthTransition returns the index of the first reading whose content shows
+// the member healthy, whatever its age, and of the last fresh reading before
+// it that reported it not healthy, -1 for either when there is none. tooLate
+// is the first reading that could say, when it already reported the member
+// healthy. A reading that is not fresh never serves as the not-healthy one,
+// so it can only move that reading earlier.
 func healthTransition(steps []RebuildHealthStep, signal HealthSignal) (first, notHealthy int,
 	tooLate *RebuildHealthStep) {
 	first, notHealthy = -1, -1
@@ -689,14 +762,17 @@ func healthTransition(steps []RebuildHealthStep, signal HealthSignal) (first, no
 		if h.Kind != HealthStepHealth {
 			continue
 		}
-		healthy, known := signal.Says(h)
+		healthy, read := signal.Shows(h)
+		fresh := read && signal.Fresh(h)
 		switch {
-		case !known:
+		case !read:
 			continue
 		case !healthy:
-			notHealthy = h.Index
+			if fresh {
+				notHealthy = h.Index
+			}
 			continue
-		case notHealthy < 0:
+		case notHealthy < 0 && fresh:
 			return -1, -1, &h
 		}
 		return h.Index, notHealthy, nil

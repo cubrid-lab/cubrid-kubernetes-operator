@@ -395,11 +395,17 @@ func (r *haRun) rebuildHealthProbe(member, claim, client string) faults.RebuildH
 				return json.Unmarshal([]byte(out), into)
 			}
 			pod, pvc, cluster := &corev1.Pod{}, &corev1.PersistentVolumeClaim{}, &databasev1alpha1.CubridCluster{}
-			if err := errors.Join(read(pod, "pod", member), read(pvc, "pvc", claim),
-				read(cluster, "cubridcluster", r.cluster)); err != nil {
+			if err := errors.Join(read(pod, "pod", member), read(pvc, "pvc", claim)); err != nil {
 				return faults.RebuildHealthReading{}, err
 			}
-			return faults.RebuildHealthReadingOf(cluster, pod, string(pvc.UID), member), nil
+			// The status's freshness is judged over its own read.
+			statusStart := time.Now().UTC()
+			if err := read(cluster, "cubridcluster", r.cluster); err != nil {
+				return faults.RebuildHealthReading{}, err
+			}
+			reading := faults.RebuildHealthReadingOf(cluster, pod, string(pvc.UID), member)
+			reading.StatusReadStart, reading.StatusReadEnd = statusStart, time.Now().UTC()
+			return reading, nil
 		},
 	}
 }
