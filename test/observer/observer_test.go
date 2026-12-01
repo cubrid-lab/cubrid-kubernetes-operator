@@ -161,7 +161,7 @@ func conditionsFalse(names ...string) Sample {
 // PrimaryResolved, HAReady and RoutingReady were False. Neither True
 // Condition may make the sample as a whole healthy. The exact reasons show
 // that each False Condition is caught on its own, not only through its gauge.
-func TestJudgeIsNotHealthyWhileReadyAndReplicationStayTrueWithoutAPrimary(t *testing.T) {
+func TestJudgeIsNotHealthyWhileReadyAndReplicationStayTrue(t *testing.T) {
 	rules := DefaultRules()
 	cases := map[string]struct {
 		conditions []string

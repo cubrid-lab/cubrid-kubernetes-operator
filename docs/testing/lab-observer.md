@@ -172,4 +172,5 @@ Not covered:
 - The deletion of a cluster or member, whose series must then disappear.
 - A fault on the node that runs Prometheus, during which the metrics are
   unavailable.
-- Partitions (S07/S08).
+- Network partitions (S07), and replication lag followed by repeated failures
+  (S08).
