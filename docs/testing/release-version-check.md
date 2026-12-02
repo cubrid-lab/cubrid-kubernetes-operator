@@ -192,6 +192,62 @@ only, sets `--instance-manager-image` only when `IM_IMG` is given on the
 command line or in the environment; otherwise the deployed manager keeps
 its built-in default, as before.
 
+### Promote mode: the candidate images, copied by digest
+
+The release candidate is the pair of images `dev-images.yml` built and
+pushed as `main-<full sha>` from the frozen commit, the merge commit of the
+release PR (maintainer decision of 2026-12-02 UTC on
+[#126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7332933723)).
+A release publishes those bytes; a rebuild is a new candidate. Given both
+candidate digests, the dry run builds nothing:
+
+```sh
+gh workflow run release-dry-run.yml --ref main -f sha=<release PR merge commit> -f version=v0.1.0 \
+  -f manager-digest=sha256:<manager digest> -f instance-manager-digest=sha256:<Instance Manager digest>
+```
+
+A step right after the format check chooses the mode: no digest builds as
+above, both digests promote, and one digest alone or a digest that is not
+`sha256:<64 lowercase hex digits>` stops the run. In promote mode
+`build-images` sets up no Buildx and runs neither build step. Instead,
+after the commit and version checks, it runs the workflow's own
+`hack/release-candidate-images.sh copy`, which refuses, before anything is
+copied:
+
+- a commit that is not on `main` or is not the release PR merge for the
+  version (`.release-please-manifest.json` sets the version at the commit and
+  not at its first parent, the rule `publish.yml` applies), checked before
+  any registry request;
+- a `main-<sha>` tag that does not exist, or that answers another digest
+  than the candidate's;
+- a manifest at the candidate digest whose bytes do not hash to it, that is
+  an image index rather than one image, or whose configuration does not
+  hash to the digest it names;
+- an `org.opencontainers.image.revision` label other than the commit, or a
+  platform other than `linux/amd64`.
+
+It then copies each image by digest with `skopeo copy --src-no-creds
+--preserve-digests` into the archive the build would have written, and
+requires the manifest inside it to have the candidate digest, checked after
+the copy. The archive step, the `installer` job and the rehearsal then run
+as in build mode on those archives, so `install.yaml` names both images by
+the candidate digests. The record adds `mode` and, in promote mode,
+`promotedFrom` with the development tag and `releaseMergeCommitChecked`;
+the job summary says which mode ran.
+
+A manual dry run may set `allow-non-release-commit` to rehearse promote mode
+on a `main` commit that is not a release PR merge, for example before the
+release PR has merged; the record then says
+`releaseMergeCommitChecked: false`. `publish.yml` cannot set it: the input
+exists only on the manual trigger, so the called dry run always checks the
+release commit.
+
+The registry is read without credentials, so the job keeps only
+`contents: read`; this needs the two GHCR packages to stay public, and a
+private package stops the copy. A promoted image carries the labels
+`dev-images.yml` gave it (source, revision, creation time), not an
+`org.opencontainers.image.version` label.
+
 Any failed step fails its job, and the `installer` job summary shows how far
 it got. It writes nothing outside the run (the Go setup's module cache is
 turned off too), so a rerun starts from the same state.
@@ -204,8 +260,9 @@ Its limits:
   check's draft refusals (a draft for this or another commit, several
   drafts) will in practice not trigger. The publishing workflow must run the
   same check with its write token.
-- **The digests identify this build only.** The base images are mutable
-  tags, so a later build of the same commit can produce other digests. The
+- **In build mode, the digests identify this build only.** The base images
+  are mutable tags, so a later build of the same commit can produce other
+  digests. Promote mode copies the candidate's digests instead. The
   image archives are kept 1 day, or 7 with `keep-images`.
 - The installer names both images by tag and digest, and the digests are
   those of this build; the record keeps the tag references.
@@ -239,8 +296,13 @@ Three workflows take part, and only the last one publishes.
   maintainer starts it from `main` after the release PR has merged:
 
   ```sh
-  gh workflow run publish.yml --ref main -f sha=<merge commit of the release PR> -f version=v0.1.0
+  gh workflow run publish.yml --ref main -f sha=<merge commit of the release PR> -f version=v0.1.0 \
+    -f manager-digest=sha256:<manager digest> -f instance-manager-digest=sha256:<Instance Manager digest>
   ```
+
+  Both digests are required: they are the candidate's, as the candidate
+  record names them ([promote mode](#promote-mode-the-candidate-images-copied-by-digest)).
+  `publish.yml` never rebuilds the images.
 
 `publish.yml` has no push, pull request or schedule trigger. Its jobs run in
 this order, and a failure stops every later step:
@@ -255,16 +317,20 @@ this order, and a failure stops every later step:
    deployment branch policy that lists exactly the branch `main` (GitHub
    would otherwise create the environment unprotected; both environment
    endpoints are readable by anyone who can read the repository, and a
-   failed read stops the run); checks that the workflow revision and the
+   failed read stops the run); refuses a candidate digest that is not
+   `sha256:<64 lowercase hex digits>`; checks that the workflow revision and the
    commit are on `main`; and checks that the commit is the release PR's
    merge for this version:
    `.release-please-manifest.json` at the commit sets the version and at its
    first parent does not. A later ordinary commit, which still names the same
    version, is refused. It takes the version's `CHANGELOG.md` section as the
    release notes.
-2. **`verify`** calls the release dry run with the same commit and version
-   and `keep-images`, with a read-only token. It refuses a version with a tag
-   or a published release, builds both images and `install.yaml`, requires
+2. **`verify`** calls the release dry run in promote mode with the same
+   commit, version and candidate digests and `keep-images`, with a read-only
+   token. It refuses a version with a tag or a published release, copies both
+   candidate images by digest after the checks of
+   [promote mode](#promote-mode-the-candidate-images-copied-by-digest),
+   builds `install.yaml`, requires
    the installer to use the Instance Manager image of the same build, and
    rehearses the image push on the runner's own registry. Its outputs are
    `build-images`' digests, archive SHA-256s and checker SHA-256.
@@ -287,17 +353,24 @@ this order, and a failure stops every later step:
       record: each archive's SHA-256 and the manifest digest inside it, the
       checker binary's SHA-256, and then, with that checker, that
       `install.yaml` names both images by tag and those digests
-      (`-require-digest`). It writes the image record the push and the
-      notes use from the outputs, and requires the installer job's record
-      to name this version and commit;
+      (`-require-digest`). It requires `verify` to have run in promote mode,
+      with the release commit checked and exactly the candidate digests
+      this run was started with. It
+      writes the image record the push and the notes use from the outputs,
+      and requires the installer job's record to name this version and
+      commit;
    3. runs the version check with the App token, which can write and so
       also sees drafts: a tag, a published release, a draft for another
       commit or several drafts stop the run;
    4. pushes the verified image archives with `hack/release-push-images.sh`
-      (below);
+      (below), then reads back from GHCR, without credentials, with
+      `hack/release-candidate-images.sh compare`, that each image's release
+      tag and its `main-<sha>` tag both answer the candidate digest; a
+      difference or a missing tag stops the run before the draft;
    5. drafts the release with `hack/release-publish.sh draft`: the files are
       `install.yaml` and its `SHA256SUMS`, and the notes end with the two
-      image digests;
+      image digests and a line saying they are the `main-<sha>` images,
+      copied unchanged;
    6. publishes it with `hack/release-publish.sh publish`, only after the
       draft is checked again and the version's tag is confirmed absent right
       before the publishing request, which also sends `make_latest: "true"`
@@ -310,7 +383,14 @@ this order, and a failure stops every later step:
       must still hold exactly the verified files;
    7. moves the release PR's label from `autorelease: pending` to
       `autorelease: tagged`, so that release-please opens the next release
-      PR.
+      PR. Until then a merged, untagged release PR blocks new ones: in
+      release-please 17.6.0, the version `release-please-action` v5.0.0
+      bundles, `Manifest.createPullRequests` returns without opening or
+      updating any release PR while a merged PR carries the
+      `autorelease: pending` label, and logs "There are untagged, merged
+      release PRs outstanding - aborting". With `skip-github-release: true`
+      nothing else removes that label. This was read from the release-please
+      source, not observed on this repository.
 
 ### Failures and reruns
 
@@ -329,9 +409,10 @@ this order, and a failure stops every later step:
 
 Rerun the **failed job** (*Re-run failed jobs*), not the whole run: the
 rerun uses the artifacts the same run already verified, which are kept for
-7 days. A new run rebuilds the images. The base images are mutable tags, so
-the rebuild can have other digests; tags that an earlier run pushed then
-hold other bytes, and the new run is refused. Until the draft is published,
+7 days. A new run copies the same candidate digests again, so tags that an
+earlier run pushed already hold them and are not pushed again; a new run
+with other digests is a new candidate, and its push is refused over tags
+that hold the earlier digests. Until the draft is published,
 nothing is announced: a draft is visible only to people who can push to the
 repository. Image tags that a failed run pushed are public on GHCR, but no
 release refers to them.
@@ -483,7 +564,23 @@ files that do not match `SHA256SUMS`. It runs `hack/release-push-images.sh`
 against a stand-in registry and a stand-in skopeo: a push that fails after
 the first image and its reruns; a taken tag, a changed archive, an archive
 whose manifest is not the built digest and a registry error, each refused
-before any push; and the registry token exchange. It also reads the
+before any push; and the registry token exchange. It runs
+`hack/release-candidate-images.sh` against a stand-in registry, a stand-in
+skopeo and a git history holding a release PR merge: a copy of both
+candidates by digest, with and without an anonymous token exchange; a wrong
+candidate digest, a missing `main-<sha>` tag, a revision label of another
+commit, another platform, an image index and a registry error, each refused
+before anything is copied; a commit that does not set the version, a later
+commit that still names it and a commit off `main`, each refused before any
+registry request; a rehearsal with the release commit check off; a copy
+whose manifest is not the candidate's; malformed input, not echoed; and,
+after a push, a release tag holding other bytes or missing. The workflow
+tests check that the dry run builds only without digests and copies only
+with both, with the workflow's own script after the commit check, that a
+calling workflow cannot switch the release commit check off, and that
+`publish.yml` requires both digests, passes them to `verify`, requires the
+verified digests to be them and reads the tags back between the push and
+the draft. It also reads the
 workflows: `publish.yml` has only the manual trigger and runs only from
 `main`; only `publish-production` can write and read secrets (besides the
 key-visibility check), runs in `production` and writes the release with the
@@ -509,7 +606,13 @@ gives `GITHUB_TOKEN` no permission, and the configuration keeps
 `release-type: go`.
 
 Not shown by these tests or by the dry run: the real GitHub API's answers to
-the draft, upload and publication requests; that publishing a draft creates
+the draft, upload and publication requests; promote mode in a workflow run,
+with the runner's own skopeo (on 2026-12-02 UTC, the script's registry
+checks passed read-only against the public `main-2200c216` images with a
+stand-in skopeo, and skopeo 1.20.0 in a container copied the manager image
+by digest into an OCI archive whose manifest kept the digest
+`sha256:7e95407c…`; neither was a workflow run);
+that publishing a draft creates
 the tag at its target commit on this repository; the tag ruleset and
 immutable releases in effect; a push to GHCR; the App token and the
 `app-slug` it reports for the real Apps; how the real API treats

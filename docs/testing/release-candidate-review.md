@@ -35,6 +35,14 @@ an empty string that happens to compare equal.
 | Approved VM-lab reservation, context/ownership and fault authority | _Not assessed_ |
 | Evidence destination, custodian, access and retention/expiry policy | _Not assessed_ |
 
+The candidate images are the manager and Instance Manager images that
+`dev-images.yml` pushed as `main-<full sha>` for the frozen commit, the
+merge commit of the release PR (maintainer decision of 2026-12-02 UTC on
+#126). Record both registry digests from that run. Publication copies
+exactly those digests and builds nothing (promote mode, described in
+[release-version-check.md](release-version-check.md#promote-mode-the-candidate-images-copied-by-digest));
+a rebuild, or any other digest, is a new candidate.
+
 The tag requested in a manifest is not proof of the image the Pod ran.
 The derived Instance Manager digest does not identify the CUBRID base
 image on its own. Record both intended and **observed** identities.

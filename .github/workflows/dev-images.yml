@@ -6,7 +6,9 @@ name: Development Images
 # (test/workload/client), so that a lab scenario can run the client the Kind
 # E2E runs (#554); that image is never a release image. These are development images, not releases: release
 # candidates, versioned tags, signing and SBOMs belong to #123 and #124, and an
-# ordinary merge still never publishes a release (#94). No mutable tag is
+# ordinary merge still never publishes a release (#94). The manager and
+# Instance Manager images of the release PR merge commit are the release
+# candidate: publish.yml copies them by digest, unchanged (#126). No mutable tag is
 # pushed. linux/amd64 only: the official CUBRID image has no other
 # architecture, and the lab and Kind run amd64.
 #

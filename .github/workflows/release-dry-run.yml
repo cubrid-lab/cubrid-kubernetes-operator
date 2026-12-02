@@ -25,7 +25,15 @@ name: Release Dry Run
 #                 build-images' outputs.
 #   rehearsal     pushes build-images' archives to a registry on its runner.
 #
-# Run it from main: `gh workflow run release-dry-run.yml -f sha=<full sha> -f version=vX.Y.Z`.
+# Promote mode (#126): given the candidate digests, build-images builds
+# nothing. It copies the images dev-images.yml pushed as main-<sha> by digest
+# into the same archives, after hack/release-candidate-images.sh checked the
+# tag, the digests, the revision label and that the commit is the release PR
+# merge commit, so a release publishes exactly the tested bytes.
+#
+# Run it from main: `gh workflow run release-dry-run.yml -f sha=<full sha> -f version=vX.Y.Z`,
+# adding `-f manager-digest=sha256:... -f instance-manager-digest=sha256:...`
+# for promote mode.
 # The publishing workflow (publish.yml) calls it as its verify job, with
 # keep-images, and checks what it downloads against the build-images outputs.
 # See docs/testing/release-version-check.md#release-dry-run.
@@ -38,6 +46,18 @@ on:
       version:
         description: "Proposed release version, vMAJOR.MINOR.PATCH (for example v0.1.0)"
         required: true
+      manager-digest:
+        description: "Promote mode: the candidate manager digest (sha256:...) of main-<sha>; empty builds the images"
+        required: false
+        default: ""
+      instance-manager-digest:
+        description: "Promote mode: the candidate Instance Manager digest (sha256:...) of main-<sha>; empty builds the images"
+        required: false
+        default: ""
+      allow-non-release-commit:
+        description: "Promote mode rehearsal only: accept a main commit that is not the release PR merge commit (publish.yml never does)"
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       sha:
@@ -48,6 +68,14 @@ on:
         description: "Release version, vMAJOR.MINOR.PATCH"
         type: string
         required: true
+      manager-digest:
+        description: "Promote mode: the candidate manager digest of main-<sha>; empty builds the images"
+        type: string
+        default: ""
+      instance-manager-digest:
+        description: "Promote mode: the candidate Instance Manager digest of main-<sha>; empty builds the images"
+        type: string
+        default: ""
       keep-images:
         description: "Keep the image archives for 7 days instead of 1, for the publish job of the same run"
         type: boolean
@@ -77,6 +105,12 @@ on:
       instance-manager-archive-sha256:
         description: "SHA-256 of the Instance Manager image archive"
         value: ${{ jobs.build-images.outputs.instance-manager-archive-sha256 }}
+      mode:
+        description: "build, or promote when the candidate images were copied by digest"
+        value: ${{ jobs.build-images.outputs.mode }}
+      release-commit-checked:
+        description: "true when promote mode checked that the commit is the release PR merge commit"
+        value: ${{ jobs.build-images.outputs.release-commit-checked }}
 
 permissions: {}
 
@@ -97,11 +131,13 @@ jobs:
       sha: ${{ steps.meta.outputs.sha }}
       created: ${{ steps.meta.outputs.created }}
       built: ${{ steps.meta.outputs.built }}
+      mode: ${{ steps.mode.outputs.mode }}
+      release-commit-checked: ${{ steps.candidate.outputs.release-commit-checked || 'false' }}
       manager-digest: ${{ steps.archives.outputs.manager-digest }}
-      manager-id: ${{ steps.manager.outputs.imageid }}
+      manager-id: ${{ steps.manager.outputs.imageid || steps.candidate.outputs.manager-id }}
       manager-archive-sha256: ${{ steps.archives.outputs.manager-archive-sha256 }}
       instance-manager-digest: ${{ steps.archives.outputs.instance-manager-digest }}
-      instance-manager-id: ${{ steps.instance-manager.outputs.imageid }}
+      instance-manager-id: ${{ steps.instance-manager.outputs.imageid || steps.candidate.outputs.instance-manager-id }}
       instance-manager-archive-sha256: ${{ steps.archives.outputs.instance-manager-archive-sha256 }}
       checker-sha256: ${{ steps.checker.outputs.sha256 }}
       images-artifact: release-images-${{ inputs.version }}-${{ steps.meta.outputs.sha }}-attempt-${{ github.run_attempt }}
@@ -123,6 +159,34 @@ jobs:
             echo "::error::version must be vMAJOR.MINOR.PATCH, for example v0.1.0"
             exit 1
           fi
+
+      # Build mode without candidate digests; promote mode with both. One
+      # digest alone, or a digest that is not sha256:<64 hex>, stops the run
+      # before anything is fetched. The rehearsal switch, which only a manual
+      # dry run has, is refused outside promote mode.
+      - name: Choose between building and promoting the images
+        id: mode
+        env:
+          INPUT_MANAGER_DIGEST: ${{ inputs.manager-digest }}
+          INPUT_IM_DIGEST: ${{ inputs.instance-manager-digest }}
+          ALLOW_NON_RELEASE: ${{ inputs.allow-non-release-commit == true }}
+        run: |
+          if [ -z "$INPUT_MANAGER_DIGEST" ] && [ -z "$INPUT_IM_DIGEST" ]; then
+            mode=build
+            if [ "$ALLOW_NON_RELEASE" != false ]; then
+              echo "::error::allow-non-release-commit applies only to promote mode"
+              exit 1
+            fi
+          else
+            for d in "$INPUT_MANAGER_DIGEST" "$INPUT_IM_DIGEST"; do
+              if [[ ! "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "::error::Promote mode needs both candidate digests, each sha256:<64 lowercase hex digits>"
+                exit 1
+              fi
+            done
+            mode=promote
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
       # Begin from the trusted workflow commit, not untrusted inputs.sha.
       # Fetch full history to validate both workflow and candidate against
@@ -147,6 +211,7 @@ jobs:
           sparse-checkout: |
             hack/release-version-check.sh
             hack/release-push-images.sh
+            hack/release-candidate-images.sh
             hack/check-installer-image/
             go.mod
             go.sum
@@ -236,6 +301,7 @@ jobs:
           fi
 
       - name: Set up Docker Buildx
+        if: steps.mode.outputs.mode == 'build'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # Same Dockerfile, context and build arguments as `make docker-build`
@@ -245,6 +311,7 @@ jobs:
       # artifact. The digest is that of this build: the base images are
       # mutable, so a later rebuild can differ.
       - name: Build the manager image without pushing
+        if: steps.mode.outputs.mode == 'build'
         id: manager
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
@@ -267,6 +334,7 @@ jobs:
       # Same Dockerfile, context and build arguments as
       # `make docker-build-instance-manager`.
       - name: Build the Instance Manager image without pushing
+        if: steps.mode.outputs.mode == 'build'
         id: instance-manager
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
@@ -286,16 +354,37 @@ jobs:
             org.opencontainers.image.version=${{ inputs.version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
 
+      # Promote mode: the candidate's images are copied, not built. The
+      # workflow's own script requires main-<sha> to answer the candidate
+      # digests, the revision label to be the commit and the commit to be the
+      # release PR merge commit, then copies each image by digest into the
+      # archive the build would have written, and requires the copied
+      # manifest to have the candidate digest. The registry is read without
+      # credentials. The candidate's code does not run here.
+      - name: Copy the candidate images by digest
+        if: steps.mode.outputs.mode == 'promote'
+        id: candidate
+        env:
+          REGISTRY_HOST: ghcr.io
+          REPOSITORY: cubrid-lab/cubrid-kubernetes-operator
+          SHA: ${{ steps.meta.outputs.sha }}
+          VERSION: ${{ inputs.version }}
+          MANAGER_DIGEST: ${{ inputs.manager-digest }}
+          INSTANCE_MANAGER_DIGEST: ${{ inputs.instance-manager-digest }}
+          REQUIRE_RELEASE_COMMIT: ${{ inputs.allow-non-release-commit != true }}
+          ARCHIVE_DIR: ${{ runner.temp }}/images
+        run: .release-check/hack/release-candidate-images.sh copy
+
       # The trusted values of the release: each archive's SHA-256 and the
       # digest of the image manifest inside it, which must be the digest the
-      # build reported. They leave this job as job outputs, which no later job
+      # build reported, or in promote mode the candidate digest. They leave this job as job outputs, which no later job
       # can change. No candidate code runs on this runner (no make), so
       # nothing can replace an archive or a tool between the build and here.
       - name: Record the archive checksums before any candidate code runs
         id: archives
         env:
-          MANAGER_DIGEST: ${{ steps.manager.outputs.digest }}
-          IM_DIGEST: ${{ steps.instance-manager.outputs.digest }}
+          MANAGER_DIGEST: ${{ steps.manager.outputs.digest || steps.candidate.outputs.manager-digest }}
+          IM_DIGEST: ${{ steps.instance-manager.outputs.digest || steps.candidate.outputs.instance-manager-digest }}
         run: |
           command -v skopeo > /dev/null || { echo "::error::skopeo is not installed on the runner"; exit 1; }
           check() {
@@ -442,6 +531,8 @@ jobs:
           IM_ID: ${{ needs.build-images.outputs.instance-manager-id }}
           MANAGER_ARCHIVE: ${{ needs.build-images.outputs.manager-archive-sha256 }}
           IM_ARCHIVE: ${{ needs.build-images.outputs.instance-manager-archive-sha256 }}
+          MODE: ${{ needs.build-images.outputs.mode }}
+          RELEASE_COMMIT_CHECKED: ${{ needs.build-images.outputs.release-commit-checked }}
         run: |
           for d in "$MANAGER_DIGEST" "$IM_DIGEST"; do
             if [[ ! "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -491,11 +582,16 @@ jobs:
             --arg imId "$IM_ID" --arg imArchive "$IM_ARCHIVE" \
             --arg installer "$(sum "$out/install.yaml")" \
             --argjson imBuilt "$im_built" --arg imUsed "$im_used" \
+            --arg mode "$MODE" --arg releaseCommitChecked "$RELEASE_COMMIT_CHECKED" \
             '{
               dryRun: true,
               published: false,
               version: $version,
               commit: $commit,
+              mode: $mode,
+              promotedFrom: (if $mode == "promote" then
+                {tag: ("main-" + $commit), releaseMergeCommitChecked: ($releaseCommitChecked == "true")}
+                else null end),
               commitTime: $created,
               builtAt: $built,
               workflowCommit: $workflowCommit,
@@ -545,6 +641,8 @@ jobs:
           MANAGER_DIGEST: ${{ needs.build-images.outputs.manager-digest }}
           IM_DIGEST: ${{ needs.build-images.outputs.instance-manager-digest }}
           IM_USED: ${{ steps.record.outputs.im_used }}
+          MODE: ${{ needs.build-images.outputs.mode }}
+          RELEASE_COMMIT_CHECKED: ${{ needs.build-images.outputs.release-commit-checked }}
           JOB_STATUS: ${{ job.status }}
         run: |
           {
@@ -552,6 +650,10 @@ jobs:
             echo
             echo "Nothing was published. Job status: $JOB_STATUS."
             echo
+            if [ "$MODE" = promote ]; then
+              echo "Promote mode: the images are the development images main-<commit>, copied by digest, not rebuilt. Release PR merge commit checked: $RELEASE_COMMIT_CHECKED."
+              echo
+            fi
             if [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
               echo "Version \`$VERSION\` from commit \`$SHA\`."
               echo
