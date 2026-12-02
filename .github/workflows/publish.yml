@@ -19,7 +19,10 @@ name: Publish Release
 # reviewers of the `production` environment. In order:
 #   release-commit      the commit is on main and is the release PR's merge
 #                       for this version; its CHANGELOG.md section becomes the
-#                       notes; `production` requires reviewers.
+#                       notes; `production` requires reviewers; exactly one
+#                       successful dev-images.yml run on main for the commit
+#                       recorded the candidate digests; both packages answer
+#                       them without credentials.
 #   verify              the release dry run (release-dry-run.yml) in promote
 #                       mode copies the candidate images by digest, after
 #                       checking main-<sha>, the digests, the revision label
@@ -69,10 +72,12 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      # Reading the protection rules of the production environment.
+      # Reading the protection rules of the production environment, and the
+      # dev-images.yml run of the commit with its digest artifact.
       actions: read
     outputs:
       notes-artifact: release-notes-${{ inputs.version }}-${{ inputs.sha }}-attempt-${{ github.run_attempt }}
+      dev-images-run: ${{ steps.dev-images-run.outputs.run-id }}
     steps:
       # Before anything is fetched; the inputs are not echoed.
       - name: Check the format of the commit and the version
@@ -205,6 +210,32 @@ jobs:
             exit 1
           fi
 
+      # The main-<sha> tag alone does not show who pushed it: any workflow
+      # with packages: write can push an image labelled with the commit. The
+      # candidate digests must be the ones that exactly one successful
+      # dev-images.yml run on main for this commit recorded in its artifact
+      # (hack/release-dev-images-run.sh, the workflow's own copy).
+      - name: Require the candidate digests to come from the dev-images.yml run on main
+        id: dev-images-run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ inputs.sha }}
+          MANAGER_DIGEST: ${{ inputs.manager-digest }}
+          INSTANCE_MANAGER_DIGEST: ${{ inputs.instance-manager-digest }}
+        run: hack/release-dev-images-run.sh
+
+      # The verify copy and the read-back after the push read GHCR without
+      # credentials, so a private package would stop the read-back only after
+      # the push. Checked here and again right before the push.
+      - name: Require the candidate packages to be public
+        env:
+          REGISTRY_HOST: ghcr.io
+          SHA: ${{ inputs.sha }}
+          MANAGER_DIGEST: ${{ inputs.manager-digest }}
+          INSTANCE_MANAGER_DIGEST: ${{ inputs.instance-manager-digest }}
+        run: REPOSITORY="${GITHUB_REPOSITORY,,}" hack/release-candidate-images.sh public
+
       - name: Upload the release notes
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -217,6 +248,8 @@ jobs:
     needs: release-commit
     permissions:
       contents: read
+      # Only the dry run's job that finds the dev-images.yml run uses it.
+      actions: read
     uses: ./.github/workflows/release-dry-run.yml
     with:
       sha: ${{ inputs.sha }}
@@ -353,6 +386,8 @@ jobs:
           CHECKER_SHA256: ${{ needs.verify.outputs.checker-sha256 }}
           VERIFY_MODE: ${{ needs.verify.outputs.mode }}
           VERIFY_RELEASE_COMMIT: ${{ needs.verify.outputs.release-commit-checked }}
+          VERIFY_DEV_IMAGES_RUN: ${{ needs.verify.outputs.dev-images-run }}
+          RELEASE_DEV_IMAGES_RUN: ${{ needs.release-commit.outputs.dev-images-run }}
           CANDIDATE_MANAGER_DIGEST: ${{ inputs.manager-digest }}
           CANDIDATE_IM_DIGEST: ${{ inputs.instance-manager-digest }}
           REGISTRY: ghcr.io/cubrid-lab/cubrid-kubernetes-operator
@@ -366,6 +401,10 @@ jobs:
             [ "$MANAGER_DIGEST" != "$CANDIDATE_MANAGER_DIGEST" ] ||
             [ "$IM_DIGEST" != "$CANDIDATE_IM_DIGEST" ]; then
             echo "::error::The verified images are not the candidate digests copied in promote mode; a rebuild is a new candidate"
+            exit 1
+          fi
+          if [[ ! "$RELEASE_DEV_IMAGES_RUN" =~ ^[1-9][0-9]*$ ]] || [ "$VERIFY_DEV_IMAGES_RUN" != "$RELEASE_DEV_IMAGES_RUN" ]; then
+            echo "::error::release-commit and verify did not both tie the candidate digests to the same dev-images.yml run"
             exit 1
           fi
           for v in "$MANAGER_ARCHIVE" "$IM_ARCHIVE" "$CHECKER_SHA256"; do
@@ -434,6 +473,15 @@ jobs:
           EXPECTED_SHA: ${{ inputs.sha }}
           GITHUB_TOKEN: ${{ steps.app.outputs.token }}
         run: .release-tools/hack/release-version-check.sh
+
+      # Right before the push, as in release-commit: a package made private
+      # since then would otherwise stop only the read-back after the push.
+      - name: Require the candidate packages to still be public
+        env:
+          REGISTRY_HOST: ghcr.io
+          MANAGER_DIGEST: ${{ inputs.manager-digest }}
+          INSTANCE_MANAGER_DIGEST: ${{ inputs.instance-manager-digest }}
+        run: REPOSITORY="${REPOSITORY,,}" .release-tools/hack/release-candidate-images.sh public
 
       - name: Push the verified images
         env:

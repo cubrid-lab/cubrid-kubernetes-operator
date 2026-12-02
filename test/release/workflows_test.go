@@ -279,8 +279,11 @@ func TestPublishWorkflowIsGated(t *testing.T) {
 	if verify.Uses != "./.github/workflows/release-dry-run.yml" || verify.With["keep-images"] != true {
 		t.Errorf("verify is %q with %v; want the release dry run with keep-images", verify.Uses, verify.With)
 	}
-	if verify.Permissions["contents"] != permRead || len(verify.Permissions) != 1 {
-		t.Errorf("verify permissions %v; want contents: read", verify.Permissions)
+	// actions: read only for the dry run's job that finds the dev-images.yml
+	// run of the candidate.
+	if verify.Permissions["contents"] != permRead || verify.Permissions["actions"] != permRead ||
+		len(verify.Permissions) != 2 {
+		t.Errorf("verify permissions %v; want contents: read and actions: read", verify.Permissions)
 	}
 	if strings.Contains(text, "continue-on-error") {
 		t.Error("publish.yml continues after an error")

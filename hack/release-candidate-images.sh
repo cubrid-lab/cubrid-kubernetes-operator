@@ -27,9 +27,16 @@
 #            the release tag TAG and the tag main-<SHA> must both answer the
 #            candidate digest; anything else, an absent tag included, is a
 #            refusal.
+#   public   Run by publish.yml's release-commit job and again right before
+#            the push: each image's main-<SHA> tag must answer the candidate
+#            digest to a reader without credentials, which shows both
+#            packages are public. A private package would otherwise stop
+#            only the read-back after the push, leaving pushed tags that no
+#            release names.
 #
 # The registry is read without credentials (the packages are public); no
-# token is sent or needed. A failed request, a server error or an answer it
+# token is sent or needed. A token realm must be https unless INSECURE is
+# true. A failed request, a server error or an answer it
 # does not recognize is retried and then refused, never read as a match.
 #
 # Environment:
@@ -98,6 +105,9 @@ case $mode in
     fi
     tools="jq curl skopeo sha256sum git"
     ;;
+  public)
+    tools="jq curl sha256sum"
+    ;;
   compare)
     TAG=${TAG:-}
     if ! [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -107,7 +117,7 @@ case $mode in
     tools="jq curl sha256sum"
     ;;
   *)
-    echo "::error::Usage: release-candidate-images.sh copy|compare"
+    echo "::error::Usage: release-candidate-images.sh copy|compare|public"
     exit 2
     ;;
 esac
@@ -160,8 +170,8 @@ get() {
     challenge=$(sed -n 's/^www-authenticate:[[:space:]]*Bearer[[:space:]]*\(.*\)$/\1/Ip' "$work/headers" | tr -d '\r' | tail -n 1)
     realm=$(printf '%s' "$challenge" | sed -n 's/.*realm="\([^"]*\)".*/\1/p')
     service=$(printf '%s' "$challenge" | sed -n 's/.*service="\([^"]*\)".*/\1/p')
-    if ! [[ $realm =~ ^https?:// ]]; then
-      echo "registry asked for authentication without a token realm: $(detail)" >&2
+    if ! [[ $realm =~ ^https:// ]] && ! [[ $INSECURE = true && $realm =~ ^http:// ]]; then
+      echo "registry asked for authentication without an https token realm: $(detail)" >&2
       printf '000'
       return
     fi
@@ -252,6 +262,14 @@ require_tag() {
       ;;
   esac
 }
+
+if [ "$mode" = public ]; then
+  for image in $images; do
+    require_tag "$image" "$dev_tag"
+    echo "$image:$dev_tag answers the candidate digest ${candidate[$image]} without credentials"
+  done
+  exit 0
+fi
 
 if [ "$mode" = compare ]; then
   for image in $images; do
