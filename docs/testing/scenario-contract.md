@@ -1868,7 +1868,31 @@ or a new run gets a new index, and the files it refers to are never rewritten.
   observed, copied from `summary.json`. The two are kept apart so that a run of
   another candidate shows as one; `unknown` stays `unknown` and matches nothing.
 - **`source`** is the run's URL or another durable locator of the original
-  bundle. An index never replaces that bundle.
+  bundle. An index never replaces that bundle. The release-candidate
+  verifier (`test/evidence/cmd/candidate-matrix`) accepts exactly two forms
+  and refuses the index otherwise:
+  - a GitHub Actions run or artifact of this repository,
+    `https://github.com/cubrid-lab/cubrid-kubernetes-operator/actions/runs/<run>`
+    with an optional `/artifacts/<artifact>`;
+  - for a VM-lab run only, an asset of this repository's pre-release
+    `evidence-v0.1-<commit12>`, where `<commit12>` is the first 12
+    characters of the candidate's commit:
+    `https://github.com/cubrid-lab/cubrid-kubernetes-operator/releases/download/evidence-v0.1-<commit12>/<asset>`,
+    with `<asset>` one name of letters, digits, `.`, `_` and `-` that does
+    not start with `.` (maintainer decision of 2026-12-02 on #126,
+    [item 3](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7332933723)).
+    The pre-release keeps sanitized VM-lab bundles after Actions artifacts
+    expire. Another commit, repository, tag, host or scheme, a Kind run,
+    and anything after the asset name (a path, query or fragment) are
+    refused.
+
+  The source only says where the bundle is. The verifier reads the bundle
+  given to it and checks each indexed file's SHA-256 digest the same way
+  whichever form the source has; it does not download the asset or check
+  that the release exists, is a pre-release or still holds the asset. That
+  is checked by whoever assembles the bundles. Creating the pre-release and
+  uploading to it are separate publish actions this rule does not
+  authorize.
 - **`schemaVersion`** is the version of that run's `summary.json`. A later reader
   uses it to read the original file through `ReadRun`.
 - **`scenarios`** has one entry per result of the run. `key` is what `ReadRun`
