@@ -172,7 +172,8 @@ The report omits raw log content, archive locations, and local paths. The
 [generated sample](../../test/evidence/cmd/candidate-matrix/testdata/sample.md)
 uses synthetic inputs and a placeholder Actions link. Keep manual judgement
 of SQL, repetitions, soak results, and release approval in the candidate
-review.
+review. The runs and repetitions the campaign makes are fixed in the
+[candidate campaign table](candidate-campaign.md).
 
 ### v0.1 Go/No-Go verifier
 
