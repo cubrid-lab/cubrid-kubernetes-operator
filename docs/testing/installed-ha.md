@@ -785,9 +785,9 @@ the release-candidate campaign asks for (#126). The lane is then
 names are the installed harness's own: the scenario registry
 (`test/evidence/registry.go`) holds neither, so `-check` cannot select the
 soak, and a verifier that reads the registry shows the result as unmapped.
-What a soak must show to accept a release is not decided yet (#126);
-registering the soak for the release-candidate verifier follows that
-decision.
+The release candidate's soak is a manual gate outside that index, judged by
+the criteria of [24-hour soak acceptance](soak-acceptance.md) (#126), with
+a read-only sampler beside the run.
 
 ```sh
 go build -o bin/installed-ha ./test/installed/cmd/ha
