@@ -177,8 +177,9 @@ var manualGates = []string{
 	"S08 coverage: repeated S04 and S07 runs on the candidate; count not yet decided",
 	"the 24-hour soak run",
 	"real-fault review of the VM-lab runs",
-	"index completeness: every failure and rerun of the candidate linked in the index; " +
-		"a run left out of the index cannot be detected here",
+	"index completeness: every attempt on the candidate indexed, failures, reruns and attempts refused " +
+		"before they created anything included; an attempt whose bundle is not under -runs cannot be " +
+		"detected here",
 	"independent reproduction of the procedures (#127)",
 	"release approval",
 }
@@ -249,6 +250,13 @@ func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, 
 	for _, row := range required {
 		overall = worse(overall, row.verdict)
 	}
+	unindexed, err := unindexedAttempts(runRoot, manifest.Runs)
+	if err != nil {
+		return false, err
+	}
+	if len(unindexed) > 0 {
+		overall = verdictNoGo
+	}
 
 	shown := string(overall)
 	if overall == verdictGo {
@@ -278,6 +286,13 @@ func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, 
 			check = "NO-GO: " + vr.problem
 		}
 		fmt.Fprintf(&report, "| %s | %s | %s | %s |\n", vr.source.ID, vr.source.Level, vr.source.Lane, check)
+	}
+	if len(unindexed) > 0 {
+		report.WriteString("\n## Attempts not in the index\n\nEvery attempt on the candidate must be indexed, " +
+			"also one refused before it created anything. Each of these bundles makes the candidate NO-GO.\n\n")
+		for _, id := range unindexed {
+			fmt.Fprintf(&report, "- %s\n", cell(id))
+		}
 	}
 	report.WriteString("\n## Required variants\n\n| Scenario | Variant | Key | v0.1 scope | Records | " +
 		"v0.1 verdict | Reason |\n| --- | --- | --- | --- | --- | --- | --- |\n")
@@ -343,6 +358,11 @@ func verifyRun(c candidate, source run, dir string) verifiedRun {
 	}
 	checked := map[string]string{}
 	vr.problem = runProblem(c, source, actual, checkIndexed(root, files[junitPath]))
+	if vr.problem == "" && len(actual.Results) == 0 {
+		// An attempt is indexed even when it was refused before it created
+		// anything, and then counts against the candidate.
+		vr.problem = "the attempt recorded no result, as one refused before it created anything does"
+	}
 	// Every file the index lists or archives must be the indexed one, whether
 	// a result names it or not. The index gives those a digest and an
 	// unavailable file the unknown one (run.validateFiles).
@@ -377,6 +397,30 @@ func verifyRun(c candidate, source run, dir string) verifiedRun {
 		}
 	}
 	return vr
+}
+
+// unindexedAttempts are the directories under runRoot that no indexed run
+// names. Every attempt on the candidate is indexed, including one refused
+// before it created anything (maintainer decision of 2026-12-02 on #126,
+// item 16), so a bundle given to the verifier but left out of the index
+// is one the candidate may not omit. A regular file is no bundle and is
+// ignored; any other entry, a link included, counts as one.
+func unindexedAttempts(runRoot string, runs []run) ([]string, error) {
+	entries, err := os.ReadDir(runRoot)
+	if err != nil {
+		return nil, fmt.Errorf("read the run directory: %w", err)
+	}
+	indexed := map[string]bool{}
+	for _, r := range runs {
+		indexed[r.ID] = true
+	}
+	var unindexed []string
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() && !indexed[entry.Name()] {
+			unindexed = append(unindexed, entry.Name())
+		}
+	}
+	return unindexed, nil
 }
 
 // unexplainedProblem is the first problem the run recorded, or the evidence

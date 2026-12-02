@@ -15,7 +15,7 @@ The automated checks pass only when every required variant is recorded by finish
 - S08 coverage: repeated S04 and S07 runs on the candidate; count not yet decided
 - the 24-hour soak run
 - real-fault review of the VM-lab runs
-- index completeness: every failure and rerun of the candidate linked in the index; a run left out of the index cannot be detected here
+- index completeness: every attempt on the candidate indexed, failures, reruns and attempts refused before they created anything included; an attempt whose bundle is not under -runs cannot be detected here
 - independent reproduction of the procedures (#127)
 - release approval
 
