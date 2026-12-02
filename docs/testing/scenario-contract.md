@@ -1938,6 +1938,32 @@ An index proves only what it says of each file. `listed` and `unavailable` never
 count as preserved, a pathname or a digest does not show that the file survived,
 and no entry turns a `blocked`, `not_run`, `fail` or missing result into a `pass`.
 
+**Every attempt is indexed.** An index of a candidate lists every attempt of
+a run on that candidate: each failure and rerun, and also an attempt that
+the harness or the lab refused before it created any resource or issued any
+fault, for example the VM power workflow refusing a stop
+([maintainer decision of 2026-12-02 on #126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7332933723),
+item 16). No attempt is left out or replaced by a note elsewhere. Such a
+refusal records its result as `blocked` and so makes its variant No-Go for
+this candidate, as every other `blocked` record does; leaving the attempt
+out of the index is never the remedy.
+The release-candidate verifier (`test/evidence/cmd/candidate-matrix`)
+enforces what the bundles let it see:
+
+- an indexed attempt with a `blocked`, `fail` or `not_run` result of a
+  required variant is No-Go, whatever later attempts of that variant show;
+- an indexed attempt that recorded no result at all is No-Go, also when it
+  claims a pass;
+- every entry of the directory given as `-runs` other than a regular file
+  is an attempt bundle, and one the index does not name makes the
+  candidate No-Go; the report lists it under "Attempts not in the index".
+  The directory therefore holds the bundles of this candidate's attempts
+  only.
+
+An attempt whose bundle is not given to the verifier, or that wrote no
+bundle, cannot be seen by it; listing every attempt stays a manual release
+gate.
+
 ### `history.jsonl`
 
 One JSON object per line, written by the client as it happens and never

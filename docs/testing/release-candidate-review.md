@@ -299,9 +299,14 @@ into the bundles. The rules, failing closed:
   REQUIRED**, because the contract keeps S09's held-member safety behavior.
   A result the registry or the scope cannot map is **REVIEW REQUIRED**.
 
-The verifier judges only the runs the index names: it cannot detect a run
-left out of it. Index completeness, with every failure and rerun of the
-candidate linked as #126 requires, remains a manual review item, as do
+Every attempt on the candidate is indexed, including one refused before it
+created anything; such a refusal makes its variant No-Go
+([release evidence index](scenario-contract.md#release-evidence-index)).
+The verifier refuses an indexed attempt that recorded no result, and a
+bundle under `-runs` that the index does not name, so `-runs` holds this
+candidate's attempts only. It cannot detect an attempt whose bundle it was
+not given. Index completeness, with every attempt of the candidate linked
+as #126 requires, therefore remains a manual review item, as do
 Conditions/Events/metrics as separate requirements, repetitions (including
 the S08 coverage), the
 24-hour soak, the real-fault review of VM runs, independent reproduction
