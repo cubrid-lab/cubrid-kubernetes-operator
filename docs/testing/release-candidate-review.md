@@ -163,7 +163,11 @@ and only then record the separate release-scope verdict in the indexed
 candidate review. Unknown/unmapped variants need a maintainer decision,
 not a default pass. Related evidence stays in its original run directory.
 
-Use GitHub Actions run or artifact URLs in this repository for `source`.
+Use GitHub Actions run or artifact URLs in this repository for `source`,
+or, for a VM-lab run, an asset of this repository's pre-release
+`evidence-v0.1-<commit12>` of the candidate, as the
+[release evidence index](scenario-contract.md#release-evidence-index)
+defines it.
 The report omits raw log content, archive locations, and local paths. The
 [generated sample](../../test/evidence/cmd/candidate-matrix/testdata/sample.md)
 uses synthetic inputs and a placeholder Actions link. Keep manual judgement

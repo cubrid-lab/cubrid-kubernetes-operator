@@ -53,6 +53,13 @@ var (
 	namePattern   = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 	sourcePattern = regexp.MustCompile(
 		`^https://github\.com/cubrid-lab/cubrid-kubernetes-operator/actions/runs/[0-9]+(?:/artifacts/[0-9]+)?$`)
+	// releaseSourcePattern is an asset of this repository's pre-release
+	// evidence-v0.1-<commit12>, which keeps sanitized VM-lab bundles after
+	// Actions artifacts expire (maintainer decision of 2026-12-02 on #126,
+	// item 3). The asset name is one path segment of plain characters, so no
+	// query, fragment, encoding or dot segment can follow the prefix.
+	releaseSourcePattern = regexp.MustCompile(`^https://github\.com/cubrid-lab/cubrid-kubernetes-operator/` +
+		`releases/download/evidence-v0\.1-([a-f0-9]{12})/[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`)
 )
 
 type images struct {
@@ -191,7 +198,7 @@ func readIndex(path string) (index, error) {
 	}
 	seen := map[string]bool{}
 	for i, source := range manifest.Runs {
-		if err := source.validate(); err != nil {
+		if err := source.validate(c.Commit); err != nil {
 			return index{}, fmt.Errorf("run %d: %w", i+1, err)
 		}
 		if seen[source.ID] {
@@ -202,12 +209,13 @@ func readIndex(path string) (index, error) {
 	return manifest, nil
 }
 
-func (r run) validate() error {
+func (r run) validate(commit string) error {
 	if !namePattern.MatchString(r.ID) || !namePattern.MatchString(r.Lane) || !namePattern.MatchString(r.Level) {
 		return errors.New("run ID, lane and level must be simple names")
 	}
-	if !sourcePattern.MatchString(r.Source) {
-		return errors.New("source must be a GitHub Actions run or artifact URL in this repository")
+	if !r.validSource(commit) {
+		return errors.New("source must be a GitHub Actions run or artifact URL in this repository, or for a " +
+			"VM-lab run an asset of its pre-release evidence-v0.1-<the candidate commit's first 12 characters>")
 	}
 	if (r.Version != "1" && r.Version != "2") || r.StartedAt.IsZero() {
 		return errors.New("a supported summary schema version and start time are required")
@@ -219,6 +227,18 @@ func (r run) validate() error {
 		}
 	}
 	return r.validateFiles()
+}
+
+// validSource reports whether the run's source is an Actions run or artifact
+// of this repository, or, for a VM-lab run only, an asset of the evidence
+// pre-release named after the candidate commit. The source only locates the
+// original bundle; the indexed digests are checked as for any other source.
+func (r run) validSource(commit string) bool {
+	if sourcePattern.MatchString(r.Source) {
+		return true
+	}
+	m := releaseSourcePattern.FindStringSubmatch(r.Source)
+	return m != nil && r.Level == evidence.LevelVMLab && len(commit) == 40 && m[1] == commit[:12]
 }
 
 func (r run) validateFiles() error {
