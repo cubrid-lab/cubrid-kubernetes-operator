@@ -271,8 +271,7 @@ func haBootstrapScenario() {
 			Expect(err).NotTo(HaveOccurred())
 
 			By("creating a three-member HA CubridCluster")
-			repository, tag, found := strings.Cut(instanceManagerImage, ":")
-			Expect(found).To(BeTrue(), "instanceManagerImage needs a tag")
+			repository, tag := instanceManagerImageFields()
 			apply(fmt.Sprintf(`apiVersion: database.cubrid.io/v1alpha1
 kind: CubridCluster
 metadata:
@@ -282,7 +281,7 @@ spec:
   version: "11.4"
   image:
     repository: %s
-    tag: %s
+    tag: %q
   databases:
     - name: %s
   topology:
@@ -337,6 +336,7 @@ spec:
 				scenarios.reportNotRun("needs linux/amd64: the official CUBRID image has no other build")
 				return
 			}
+			observeCandidateImages(haNamespace)
 			printDiagnostics()
 			_, _ = kubectl("delete", "cubridcluster", clusterName, "--ignore-not-found", "--timeout=5m")
 			_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", haNamespace, storeNamespace,

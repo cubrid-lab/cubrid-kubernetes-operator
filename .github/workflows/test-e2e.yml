@@ -4,11 +4,28 @@ name: E2E Tests
 # push; a push to a PR branch would otherwise run every job twice. A newer
 # push to the same PR cancels the superseded run. Run a branch without a
 # PR with `gh workflow run test-e2e.yml --ref <branch>`.
+#
+# A manual run can instead test a release candidate's registry images: give
+# both candidate inputs, each this repository's GHCR image pinned by digest.
+# The suite then builds neither image, the Kind nodes pull them by digest and
+# the summary records the image IDs the Pods ran (test/e2e/candidate_images_test.go).
+# Pull requests and main pushes never set them and build locally as before.
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      candidate-manager-image:
+        description: "Candidate manager image, ghcr.io/cubrid-lab/cubrid-kubernetes-operator/manager@sha256:<64 hex>; empty builds locally"
+        required: false
+        default: ""
+        type: string
+      candidate-instance-manager-image:
+        description: "Candidate Instance Manager image, ghcr.io/cubrid-lab/cubrid-kubernetes-operator/instance-manager@sha256:<64 hex>; empty builds locally"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   # Only pull request runs share a group; every main or manual run is kept.
@@ -34,6 +51,40 @@ jobs:
     # Outside the step limit below, so that the evidence upload still runs.
     timeout-minutes: 105
     steps:
+      # Both or neither, each exactly this repository's image pinned by
+      # digest; anything else stops the run before anything is built. The
+      # inputs reach the shell only as quoted environment variables, and only
+      # a checked value is passed on to the suite, which checks it again.
+      - name: Check the candidate image inputs
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          MANAGER_IMAGE: ${{ inputs.candidate-manager-image }}
+          INSTANCE_MANAGER_IMAGE: ${{ inputs.candidate-instance-manager-image }}
+        shell: bash
+        run: |
+          if [ -z "$MANAGER_IMAGE" ] && [ -z "$INSTANCE_MANAGER_IMAGE" ]; then
+            echo "No candidate images given: the suite builds its images locally"
+            exit 0
+          fi
+          # A whole-string match: a value with a line break never passes, so
+          # nothing but the checked value reaches GITHUB_ENV.
+          registry=ghcr.io/cubrid-lab/cubrid-kubernetes-operator
+          manager_pattern='^ghcr\.io/cubrid-lab/cubrid-kubernetes-operator/manager@sha256:[0-9a-f]{64}$'
+          instance_manager_pattern='^ghcr\.io/cubrid-lab/cubrid-kubernetes-operator/instance-manager@sha256:[0-9a-f]{64}$'
+          if ! [[ $MANAGER_IMAGE =~ $manager_pattern ]]; then
+            echo "::error::candidate-manager-image must be $registry/manager@sha256:<64 lowercase hex>"
+            exit 1
+          fi
+          if ! [[ $INSTANCE_MANAGER_IMAGE =~ $instance_manager_pattern ]]; then
+            echo "::error::candidate-instance-manager-image must be $registry/instance-manager@sha256:<64 lowercase hex>"
+            exit 1
+          fi
+          {
+            echo "E2E_CANDIDATE_MANAGER_IMAGE=$MANAGER_IMAGE"
+            echo "E2E_CANDIDATE_INSTANCE_MANAGER_IMAGE=$INSTANCE_MANAGER_IMAGE"
+          } >> "$GITHUB_ENV"
+          echo "Candidate mode: $MANAGER_IMAGE and $INSTANCE_MANAGER_IMAGE"
+
       - name: Clone the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

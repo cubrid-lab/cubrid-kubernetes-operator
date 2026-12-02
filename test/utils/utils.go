@@ -325,6 +325,35 @@ func loadImageOnce(name string) (string, error) {
 	return Run(exec.Command(kindBinary, "load", "image-archive", archive, "--name", cluster))
 }
 
+// PullImageOnKindNodes pulls a registry image on every node of the kind
+// cluster with the node's own container runtime (crictl pull), so the node
+// stores the registry's manifest under its own digest. `kind load` would
+// import a copy whose digest differs. A failed pull is retried like a load,
+// and when every attempt fails the error is an *ImageLoadError: a registry
+// the nodes cannot reach is a problem of the test environment.
+func PullImageOnKindNodes(ref string) error {
+	kindBinary := defaultKindBinary
+	if v, ok := os.LookupEnv("KIND"); ok {
+		kindBinary = v
+	}
+	return loadImageWithRetry(ref, func() (string, error) {
+		out, err := Run(exec.Command(kindBinary, "get", "nodes", "--name", kindCluster()))
+		if err != nil {
+			return out, err
+		}
+		nodes := GetNonEmptyLines(out)
+		if len(nodes) == 0 {
+			return out, fmt.Errorf("kind cluster %q has no nodes", kindCluster())
+		}
+		for _, node := range nodes {
+			if out, err := Run(exec.Command(ContainerTool(), "exec", node, "crictl", "pull", ref)); err != nil {
+				return out, err
+			}
+		}
+		return "", nil
+	}, imageLoadAttempts, imageLoadBackoff, time.Sleep, GinkgoWriter)
+}
+
 // ContainerTool returns the tool that built the images under test: the
 // CONTAINER_TOOL the Makefile chose, or docker.
 func ContainerTool() string {

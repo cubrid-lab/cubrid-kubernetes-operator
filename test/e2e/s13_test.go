@@ -309,8 +309,7 @@ func s13Expectation(variant string) string {
 // s13Manifest is the standalone CubridCluster of a variant. The retain
 // variant leaves retentionPolicy out, to use the default.
 func s13Manifest(namespace, variant string) string {
-	repository, tag, found := strings.Cut(instanceManagerImage, ":")
-	ExpectWithOffset(1, found).To(BeTrue(), "instanceManagerImage needs a tag")
+	repository, tag := instanceManagerImageFields()
 	retention := ""
 	if variant == s13Delete {
 		retention = "\n    retentionPolicy: Delete"
@@ -324,7 +323,7 @@ spec:
   version: "11.4"
   image:
     repository: %s
-    tag: %s
+    tag: %q
   databases:
     - name: %s
   topology:
@@ -396,6 +395,7 @@ func s13Run(ctx context.Context, variant string) {
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(out).To(Equal("True"))
 		}, 5*time.Minute, 2*time.Second).Should(Succeed())
+		observeCandidateImages(ns)
 		return time.Since(start)
 	}
 	readRow := func(ctx context.Context) error {

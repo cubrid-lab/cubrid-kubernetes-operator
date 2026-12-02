@@ -199,8 +199,7 @@ func dbaPasswordScenario() {
 			// Brokers' clients and, when recoveryURI is set, a recovery from
 			// that backup.
 			clusterManifest := func(name, secret, recoveryURI string) string {
-				repository, tag, found := strings.Cut(instanceManagerImage, ":")
-				ExpectWithOffset(1, found).To(BeTrue(), "instanceManagerImage needs a tag")
+				repository, tag := instanceManagerImageFields()
 				recovery := ""
 				if recoveryURI != "" {
 					recovery = fmt.Sprintf(`  bootstrap:
@@ -217,7 +216,7 @@ spec:
   version: "11.4"
   image:
     repository: %s
-    tag: %s
+    tag: %q
   databases:
     - name: %s
   topology:
@@ -277,6 +276,7 @@ spec:
 			})
 
 			AfterAll(func() {
+				observeCandidateImages(dbaNamespace)
 				if CurrentSpecReport().Failed() {
 					for _, args := range [][]string{
 						{"get", "cubridcluster", "-o", "yaml"},
@@ -761,8 +761,7 @@ func dbaPasswordHAScenario() {
 			// namespace as the Brokers' clients and, when recoveryURI is set, a
 			// recovery from that backup.
 			clusterManifest := func(name, secret, recoveryURI string) string {
-				repository, tag, found := strings.Cut(instanceManagerImage, ":")
-				ExpectWithOffset(1, found).To(BeTrue(), "instanceManagerImage needs a tag")
+				repository, tag := instanceManagerImageFields()
 				recovery := ""
 				if recoveryURI != "" {
 					recovery = fmt.Sprintf(`  bootstrap:
@@ -779,7 +778,7 @@ spec:
   version: "11.4"
   image:
     repository: %s
-    tag: %s
+    tag: %q
   databases:
     - name: %s
   topology:
@@ -897,6 +896,7 @@ spec:
 			})
 
 			AfterAll(func() {
+				observeCandidateImages(haNamespace)
 				if CurrentSpecReport().Failed() {
 					dumps := [][]string{
 						{"get", "cubridcluster", "-o", "yaml"},

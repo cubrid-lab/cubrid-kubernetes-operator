@@ -168,8 +168,7 @@ func s00Scenario() {
 			Expect(err).NotTo(HaveOccurred())
 
 			By("creating a standalone CubridCluster")
-			repository, tag, found := strings.Cut(instanceManagerImage, ":")
-			Expect(found).To(BeTrue(), "instanceManagerImage needs a tag")
+			repository, tag := instanceManagerImageFields()
 			manifest := fmt.Sprintf(`apiVersion: database.cubrid.io/v1alpha1
 kind: CubridCluster
 metadata:
@@ -179,7 +178,7 @@ spec:
   version: "11.4"
   image:
     repository: %s
-    tag: %s
+    tag: %q
   databases:
     - name: %s
   topology:
@@ -307,6 +306,7 @@ spec:
 				s.Environment.EngineVersion = record.EngineVersion
 			})
 
+			observeCandidateImages(s00Namespace)
 			_, _ = kubectl("delete", "cubridcluster", clusterName, "--ignore-not-found", "--timeout=5m")
 			_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", s00Namespace, "--ignore-not-found", "--timeout=5m"))
 			_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", clientNamespace, "--ignore-not-found", "--timeout=5m"))
@@ -473,10 +473,24 @@ spec:
 var (
 	instanceManagerImageOnce sync.Once
 	instanceManagerImageErr  error
+	// instanceManagerImageReady is set once the image is on the nodes; in
+	// candidate mode a Pod must then be seen running it.
+	instanceManagerImageReady bool
 )
 
+// ensureInstanceManagerImage puts the Instance Manager image on the Kind
+// nodes: in candidate mode by pulling it by digest, else by building it and
+// loading it with `kind load`. A candidate run never builds it.
 func ensureInstanceManagerImage() {
 	instanceManagerImageOnce.Do(func() {
+		if candidate != nil {
+			if err := pullCandidateImage(instanceManagerImage); err != nil {
+				instanceManagerImageErr = fmt.Errorf("could not load the Instance Manager image on Kind: %w", err)
+				return
+			}
+			instanceManagerImageReady = true
+			return
+		}
 		By("building the Instance Manager image on the official CUBRID image")
 		if _, err := utils.Run(exec.Command("make", "docker-build-instance-manager",
 			fmt.Sprintf("IM_IMG=%s", instanceManagerImage))); err != nil {
@@ -487,7 +501,9 @@ func ensureInstanceManagerImage() {
 		By("loading the Instance Manager image on Kind")
 		if err := utils.LoadImageToKindClusterWithName(instanceManagerImage); err != nil {
 			instanceManagerImageErr = fmt.Errorf("could not load the Instance Manager image on Kind: %w", err)
+			return
 		}
+		instanceManagerImageReady = true
 	})
 	ExpectWithOffset(1, instanceManagerImageErr).NotTo(HaveOccurred())
 }

@@ -439,9 +439,22 @@ func concludeRun() error {
 			kubeVersion = v.ServerVersion.GitVersion
 		}
 	}
-	if out, err := utils.Run(exec.Command(utils.ContainerTool(), "image", "inspect",
-		"--format", "{{.Id}}", managerImage)); err == nil {
-		imageID = strings.TrimSpace(out)
+	// In candidate mode the images are the ones the Pods ran, as the kubelet
+	// reported them, never the requested reference; a digest other than the
+	// requested one fails the run.
+	var imageProblems []string
+	cubridImageID := ""
+	if candidate == nil {
+		if out, err := utils.Run(exec.Command(utils.ContainerTool(), "image", "inspect",
+			"--format", "{{.Id}}", managerImage)); err == nil {
+			imageID = strings.TrimSpace(out)
+		}
+	} else {
+		observeCandidateImages(namespace)
+		runningMu.Lock()
+		imageID, cubridImageID = recordedImage(running.manager), recordedImage(running.instanceManager)
+		imageProblems = running.problems(candidate, instanceManagerImageReady)
+		runningMu.Unlock()
 	}
 
 	summaryMu.Lock()
@@ -449,6 +462,9 @@ func concludeRun() error {
 	runSummary.FinishedAt = time.Now().UTC()
 	env := &runSummary.Environment
 	env.OperatorCommit, env.KubernetesVersion, env.OperatorImageDigest = commit, kubeVersion, imageID
+	if candidate != nil {
+		env.CubridImageDigest = cubridImageID
+	}
 	// A required scenario no step carries the label of can never record a
 	// result. When no step was reported at all, the suite's setup failed and
 	// the placeholders say so.
@@ -462,6 +478,7 @@ func concludeRun() error {
 		problems = append(problems, fmt.Sprintf(
 			"the suite's deadline passed during %s: the steps after it did not run", timedOutStep))
 	}
+	problems = append(problems, imageProblems...)
 	problems = append(problems, credentialLeaks(evidenceDir())...)
 	if note := csqlLedger.note(); note != "" {
 		runSummary.Notes = append(runSummary.Notes, note)
