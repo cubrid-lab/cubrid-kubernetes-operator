@@ -5,7 +5,13 @@ name: Publish Release
 # A maintainer starts it from main for the merge commit of the release PR that
 # release-please keeps up to date (release-please.yml):
 #
-#   gh workflow run publish.yml --ref main -f sha=<merge commit of the release PR> -f version=vX.Y.Z
+#   gh workflow run publish.yml --ref main -f sha=<merge commit of the release PR> -f version=vX.Y.Z \
+#     -f manager-digest=sha256:... -f instance-manager-digest=sha256:...
+#
+# The images are not rebuilt (#126): the release publishes the candidate, the
+# manager and Instance Manager images dev-images.yml pushed as main-<sha>,
+# copied by the digests the candidate record names. A rebuild is a new
+# candidate.
 #
 # An ordinary merge never publishes: this workflow has no push, pull_request
 # or schedule trigger, refuses a commit that did not set the version in
@@ -14,13 +20,17 @@ name: Publish Release
 #   release-commit      the commit is on main and is the release PR's merge
 #                       for this version; its CHANGELOG.md section becomes the
 #                       notes; `production` requires reviewers.
-#   verify              the release dry run (release-dry-run.yml) builds and
-#                       checks the images and install.yaml with a read-only
-#                       token and keeps the image archives.
+#   verify              the release dry run (release-dry-run.yml) in promote
+#                       mode copies the candidate images by digest, after
+#                       checking main-<sha>, the digests, the revision label
+#                       and the release commit, builds and checks install.yaml
+#                       with a read-only token and keeps the image archives.
 #   publish-production  after approval: refuses a version that has a tag or a
-#                       published release, pushes the verified archives, drafts
-#                       the release with the verified files, checks the draft
-#                       and only then publishes it, which creates the tag.
+#                       published release, pushes the verified archives,
+#                       requires each release tag and main-<sha> to hold the
+#                       candidate digest, drafts the release with the verified
+#                       files, checks the draft and only then publishes it,
+#                       which creates the tag.
 # A failure stops every later step. A rerun of the failed job (not of the
 # whole run) reuses the same verified artifacts: images already pushed with
 # the verified digest are not pushed again, and the draft is resumed, not
@@ -34,6 +44,12 @@ on:
         required: true
       version:
         description: "Release version, vMAJOR.MINOR.PATCH, as in .release-please-manifest.json at that commit"
+        required: true
+      manager-digest:
+        description: "Candidate manager digest (sha256:...) of main-<sha>, as the candidate record names it"
+        required: true
+      instance-manager-digest:
+        description: "Candidate Instance Manager digest (sha256:...) of main-<sha>, as the candidate record names it"
         required: true
 
 permissions: {}
@@ -72,6 +88,19 @@ jobs:
             echo "::error::version must be vMAJOR.MINOR.PATCH, for example v0.1.0"
             exit 1
           fi
+
+      # The candidate digests, also before anything is fetched and not echoed.
+      - name: Check the format of the candidate image digests
+        env:
+          INPUT_MANAGER_DIGEST: ${{ inputs.manager-digest }}
+          INPUT_IM_DIGEST: ${{ inputs.instance-manager-digest }}
+        run: |
+          for d in "$INPUT_MANAGER_DIGEST" "$INPUT_IM_DIGEST"; do
+            if [[ ! "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Both candidate digests must be sha256:<64 lowercase hex digits>"
+              exit 1
+            fi
+          done
 
       # This job runs in no environment, so it sees only repository and
       # organization secrets. Either App key visible here is stored outside
@@ -192,6 +221,8 @@ jobs:
     with:
       sha: ${{ inputs.sha }}
       version: ${{ inputs.version }}
+      manager-digest: ${{ inputs.manager-digest }}
+      instance-manager-digest: ${{ inputs.instance-manager-digest }}
       keep-images: true
 
   publish-production:
@@ -229,6 +260,7 @@ jobs:
             hack/release-version-check.sh
             hack/release-push-images.sh
             hack/release-publish.sh
+            hack/release-candidate-images.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -307,7 +339,10 @@ jobs:
       #     inside it the output digest;
       #   - the installer image check to be the binary build-images made;
       #   - install.yaml to name both images by tag and those digests
-      #     (-require-digest).
+      #     (-require-digest);
+      #   - verify to have run in promote mode with the release commit
+      #     checked, and its digests to be the candidate digests this run
+      #     was started with.
       # The push and the notes use a record written here from the outputs.
       - name: Check the verified files against the build outputs
         env:
@@ -316,6 +351,10 @@ jobs:
           IM_DIGEST: ${{ needs.verify.outputs.instance-manager-digest }}
           IM_ARCHIVE: ${{ needs.verify.outputs.instance-manager-archive-sha256 }}
           CHECKER_SHA256: ${{ needs.verify.outputs.checker-sha256 }}
+          VERIFY_MODE: ${{ needs.verify.outputs.mode }}
+          VERIFY_RELEASE_COMMIT: ${{ needs.verify.outputs.release-commit-checked }}
+          CANDIDATE_MANAGER_DIGEST: ${{ inputs.manager-digest }}
+          CANDIDATE_IM_DIGEST: ${{ inputs.instance-manager-digest }}
           REGISTRY: ghcr.io/cubrid-lab/cubrid-kubernetes-operator
         run: |
           command -v skopeo > /dev/null || { echo "::error::skopeo is not installed on the runner"; exit 1; }
@@ -323,6 +362,12 @@ jobs:
           for v in "$MANAGER_DIGEST" "$IM_DIGEST"; do
             [[ "$v" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::The build outputs hold no image digest"; exit 1; }
           done
+          if [ "$VERIFY_MODE" != promote ] || [ "$VERIFY_RELEASE_COMMIT" != true ] ||
+            [ "$MANAGER_DIGEST" != "$CANDIDATE_MANAGER_DIGEST" ] ||
+            [ "$IM_DIGEST" != "$CANDIDATE_IM_DIGEST" ]; then
+            echo "::error::The verified images are not the candidate digests copied in promote mode; a rebuild is a new candidate"
+            exit 1
+          fi
           for v in "$MANAGER_ARCHIVE" "$IM_ARCHIVE" "$CHECKER_SHA256"; do
             [[ "$v" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::The build outputs hold no checksum"; exit 1; }
           done
@@ -375,6 +420,8 @@ jobs:
             echo "| Image | Digest |"
             echo "|---|---|"
             jq -r '.images[] | "| `\(.reference)` | `\(.digest)` |"' "$RUNNER_TEMP/trusted/images.json"
+            echo
+            echo "Both images are the development images \`main-$SHA\` of this commit, copied unchanged."
           } > "$RUNNER_TEMP/release-notes.md"
 
       # Before anything is written, with the App token, which can write and so sees
@@ -398,6 +445,18 @@ jobs:
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_TOKEN: ${{ github.token }}
         run: REPOSITORY="${REPOSITORY,,}" .release-tools/hack/release-push-images.sh
+
+      # After the push and before the draft: read back from the registry,
+      # without credentials, that each release tag and main-<sha> answer the
+      # candidate digest. A difference stops the run before the release is
+      # drafted; nothing pushed is overwritten or deleted.
+      - name: Check that the release tags hold the candidate digests
+        env:
+          REGISTRY_HOST: ghcr.io
+          TAG: ${{ inputs.version }}
+          MANAGER_DIGEST: ${{ inputs.manager-digest }}
+          INSTANCE_MANAGER_DIGEST: ${{ inputs.instance-manager-digest }}
+        run: REPOSITORY="${REPOSITORY,,}" .release-tools/hack/release-candidate-images.sh compare
 
       - name: Draft the release with the verified files
         env:
