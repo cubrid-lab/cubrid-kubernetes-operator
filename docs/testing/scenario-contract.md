@@ -1090,6 +1090,14 @@ reader can tell what to expect.
 
 A scenario with variants keeps these files below `<scenario-id>/<variant>/`.
 
+One directory is not named after its scenario. The Kind suite's member
+rebuild step keeps the files of its S10 result below `member-rebuild/`
+(`test/e2e/member_rebuild_test.go`); the VM-lab S10 result keeps them below
+`S10/` (`test/installed/s10.go`). Both names stay as they are, and a reader
+finds the directory in the result's `evidence`, not from the scenario ID
+([maintainer decision of 2026-12-02 on #126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7332933723),
+item 10).
+
 The tree names the files and where they go. It does not make every file
 required for every scenario. For these three, the results below have none, and
 the common list does not require it of them:
@@ -1146,7 +1154,8 @@ leave none; the logs never decide a result), `manager-memory.txt` (judges
 nothing), and the files this contract calls optional or keeps only on a
 failure (`S03/<variant>/recovery-observations.json`,
 `S02/marker-write-failure.json`, `S14/<variant>/overlap-state.txt`,
-`clients/<client>.jsonl`, `unsettled-rows.json`, `engine-logs/`). A
+`clients/<client>.jsonl`, `unsettled-rows.json`, `engine-logs/`), and the
+connection diagnostics `open-connection.jsonl` of S07 and S15 (below). A
 required result's other files are not required either.
 
 | Result key | Files the result must list |
@@ -1205,10 +1214,29 @@ Each installed client's operations are in `LAB01/history.jsonl`, which only
 LAB01's result lists; every lab lane requires LAB01, so a run without that
 file's result cannot be Go.
 
+**Files decided by the maintainer** ([decision of 2026-12-02 on #126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7332933723),
+item 10, for the differences reported on #1180):
+
+- The member rebuild directories keep their names: `member-rebuild/` for
+  the Kind result and `S10/` for the VM-lab result, as the table above
+  lists them ([Evidence](#evidence)).
+- `open-connection.jsonl` of S07 and S15 is optional diagnostics, not an
+  input to any verdict. It holds what the open-connection client recorded
+  about opening and losing its application connection
+  (`APP_CONNECTION_DIAGNOSTICS`); the runner keeps it only when it could
+  read and write it, and no check reads it. It is not in the table above,
+  and a result is judged the same with or without it. The SQL history of
+  that client is a different input: the runner adds its operations to the
+  run's client history, which stays under the data rules. Whether S15
+  refuses a pass when that history could not be read completely is a
+  separate finding on #1180, which this decision does not change.
+- After each abrupt S03 variant, `S03/<variant>/replication-state.txt`
+  stays required, as the table above lists it. It records the state for
+  #357 and judges nothing, but a candidate result without it is No-Go.
+
 **Where this contract and the runners differ.** The verifier does not
 enforce these items:
 
-- The Kind S10 step writes its files under `member-rebuild/`, not `S10/`.
 - S03 keeps the accepted metrics samples as `S03/<variant>/metrics.txt`
   ([Conditions during the fault](#conditions-during-the-fault)); the Kind
   runner lists the file in the result's `evidence` when it wrote it. It is
@@ -1217,9 +1245,6 @@ enforce these items:
   `replication-stall/metrics-stalled.txt` and
   `replication-stall/metrics-repaired.txt` but records no result in the
   summary, so no result's `evidence` lists them.
-- S07 and S15 name `open-connection.jsonl` among their evidence
-  ([installed HA](installed-ha.md#evidence)); the runner lists it only when
-  its diagnostic read and write succeeded.
 
 The S10 listing `new-volume-before-rebuild.txt` is in the table at both
 levels. Both runners block a pass whose listing could not be written, with
