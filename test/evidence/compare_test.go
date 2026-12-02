@@ -611,6 +611,25 @@ func TestCompareRunsShowsTheTimeLimitOnlyAndNoPromotionMarkers(t *testing.T) {
 	}
 }
 
+// The kept-master marker alone is shown too, beside the others read as
+// false.
+func TestCompareRunsShowsTheKeptMasterMarker(t *testing.T) {
+	const notMarked, marked = "false", "true"
+	keptMaster := inAbrupt(func(scenario map[string]any) { scenario["noTriggerMasterKept"] = true })
+	got := frozen.compareRuns(readChanged(t, frozen, version2, kindRun),
+		readChanged(t, frozen, version2, kindRun, keptMaster))
+	values := resultWithKey(t, got, abruptKey).Values
+	for name, want := range map[string]ComparedValue{
+		"noTriggerMasterKept": {Old: notMarked, New: marked, State: ValueChanged},
+		fieldNoPromotion:      {Old: notMarked, New: notMarked, State: ValueSame},
+	} {
+		value := comparedValue(t, values, name)
+		if value.Old != want.Old || value.New != want.New || value.State != want.State {
+			t.Errorf("%s = %+v, want %+v", name, value, want)
+		}
+	}
+}
+
 // A comparison depends on the runs and not on the order of a map: results come
 // sorted by key, with those without one last, and two comparisons are equal.
 func TestCompareRunsIsDeterministic(t *testing.T) {

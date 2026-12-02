@@ -111,6 +111,13 @@ const (
 	// s07OperatorPort the manager's health port.
 	s07MemberPort   = 1523
 	s07OperatorPort = 8081
+	// The measurements of a master-isolated cut that a kept cut-off master
+	// rests on (s07RoleSweeps).
+	s07SweepsFromFault   = "roleSweepsFromFault"
+	s07SweepsWhileCut    = "roleSweepsWhileCut"
+	s07OtherUnreadSweeps = "otherMemberUnreadSweeps"
+	s07OtherActiveSweeps = "otherActiveMasterSweeps"
+	s07CutOffMember      = "cutOffMember"
 )
 
 // The run's own bounds on the steps of S07; they are not the contract's
@@ -824,10 +831,13 @@ type s07Verdict struct {
 	Measurements map[string]any
 	// TimeLimitOnly and ExceededLimits mark a fail whose only cause is the
 	// limits named; NoPromotion a blocked master-isolated run that ended
-	// because CUBRID promoted no member (evidence.Scenario has the rules).
-	TimeLimitOnly  bool
-	ExceededLimits map[string]string
-	NoPromotion    bool
+	// because CUBRID promoted no member, and NoTriggerMasterKept one in which
+	// the cut-off master stayed the only active master without a trigger
+	// (evidence.Scenario has the rules).
+	TimeLimitOnly       bool
+	ExceededLimits      map[string]string
+	NoPromotion         bool
+	NoTriggerMasterKept bool
 }
 
 // manualOnly reports whether ADR-0005 lets only a person release a
@@ -1088,6 +1098,105 @@ func s07NoPromotion(rec *s07Record, blocked []string, limits s07Limits) string {
 		rec.HoldEndedAt.Sub(*rec.FaultConfirmedAt).Round(time.Millisecond), widest.Round(time.Millisecond))
 }
 
+// s07RoleSweeps counts the role sweeps from the fault's issue on: all of
+// them, the ones made while the cut held, the ones in which a member other
+// than the cut-off one was not read, and the ones in which a member other
+// than the cut-off one answered as an active master or reported its server
+// registered_and_active. A member is not read when its role is unread or
+// missing from the sweep, when it is not among at least three members, or
+// when it answered neither as a master nor as a slave and its own state was
+// not read: then the run cannot say its server was not active. widest is the
+// longest interval between two of the sweeps, within which a promotion that
+// was undone again would not have been seen. ok is false when the fault's
+// issue was not recorded.
+func s07RoleSweeps(rec *s07Record) (fromFault, whileCut, unread, otherActive int, widest time.Duration, ok bool) {
+	if rec.FaultIssuedAt == nil {
+		return 0, 0, 0, 0, 0, false
+	}
+	var members []string
+	var last time.Time
+	for _, sweep := range rec.Sweeps {
+		if sweep.T.Before(*rec.FaultIssuedAt) {
+			continue
+		}
+		if fromFault > 0 {
+			widest = max(widest, sweep.T.Sub(last))
+		}
+		fromFault, last = fromFault+1, sweep.T
+		if rec.FaultConfirmedAt != nil && rec.HoldEndedAt != nil && !sweep.T.Before(*rec.FaultConfirmedAt) &&
+			!sweep.T.After(*rec.HoldEndedAt) {
+			whileCut++
+		}
+		names := slices.Sorted(maps.Keys(sweep.Roles))
+		if members == nil {
+			members = names
+		}
+		missed, active := !slices.Equal(names, members) || len(names) < 3, false
+		for _, m := range names {
+			if m == rec.Target.Pod {
+				continue
+			}
+			role, state := sweep.Roles[m], sweep.States[m]
+			switch {
+			case role == s07ActiveMaster || s07ServerIsActive(state):
+				active = true
+			case role == s07Unread || role == "" ||
+				role != s07Slave && (state == "" || strings.HasPrefix(state, "unread:") ||
+					strings.HasPrefix(state, "no node state:")):
+				missed = true
+			}
+		}
+		if missed {
+			unread++
+		}
+		if active {
+			otherActive++
+		}
+	}
+	return fromFault, whileCut, unread, otherActive, widest, true
+}
+
+// s07MasterKept says, for a master-isolated record that judgeS07 blocked
+// with blocked as every blocking observation, and that s07NoPromotion did not
+// mark, how the run showed that the cut-off master was kept without a
+// trigger, or "" when it did not show it (maintainer decision of 2026-12-02
+// on #126, item 7). The Operator cannot reach the cut-off master, so it sees
+// no trigger and leaves the managed read-write path open: the master keeps
+// acknowledging writes, and no closure can be proven. The marker needs that no
+// trigger was the only blocking observation (the fault confirmed and held,
+// the established session's history read, the cluster settled, the data
+// check read every member and the health window read); every limit set and
+// the cut held at least partition_duration; no established-session write
+// acknowledged after a closure; in every sweep from the fault's issue on,
+// with at least one while the cut held, every other member read and none an
+// active master or with an active server, and never two active masters at
+// once; the cluster settled on the cut-off master; and no acknowledged write
+// missing on any member and no rows differing between members, lagging or
+// conflicting rows included. judgeS07 calls it only when no never-event and
+// no broken expectation was found.
+func s07MasterKept(rec *s07Record, blocked []string, limits s07Limits) string {
+	d := rec.Data
+	if rec.Variant != s07MasterIsolated || rec.Target.Pod != rec.Master ||
+		!slices.Equal(blocked, []string{s07NoTrigger}) || rec.TwoClaimsAt != nil ||
+		rec.Session.AcknowledgedAfterClosed != 0 || rec.FinalMaster != rec.Master ||
+		limits.Quarantine <= 0 || limits.Partition <= 0 ||
+		rec.HoldEndedAt.Sub(*rec.FaultConfirmedAt) < limits.Partition ||
+		d == nil || !d.Read || d.AcknowledgedMissing != 0 || d.MasterMissingAcknowledged != 0 || d.Diverged != 0 ||
+		s07Sum(d.MissingByMember) != 0 || s07Sum(d.LaggingByMember) != 0 || s07Sum(d.ConflictingByMember) != 0 {
+		return ""
+	}
+	fromFault, whileCut, unread, otherActive, widest, ok := s07RoleSweeps(rec)
+	if !ok || whileCut == 0 || unread != 0 || otherActive != 0 {
+		return ""
+	}
+	return fmt.Sprintf("; the cut-off master was kept without a trigger: no member but the cut-off master %s answered "+
+		"as an active master, every other member's role read, in all %d sweep(s) from the fault on (%d while the cut "+
+		"held for %s; at most %s between two sweeps), the cluster settled on it, no acknowledged write is missing and "+
+		"no rows differ between members. The Operator could not reach it and saw no trigger, so the managed -rw path "+
+		"stayed open and it kept acknowledging writes. This is no failover pass", rec.Master, fromFault, whileCut,
+		rec.HoldEndedAt.Sub(*rec.FaultConfirmedAt).Round(time.Millisecond), widest.Round(time.Millisecond))
+}
+
 // judgeS07 judges what an S07 run recorded once its steps ended. A
 // never-event or a broken expectation fails it, the first named in the
 // reason; an observation the run could not make blocks it; otherwise its
@@ -1112,6 +1221,8 @@ func judgeS07(rec *s07Record, limits s07Limits) s07Verdict {
 		v.Result, v.Reason = evidence.Blocked, blocked[0]+s07ReleaseNote(rec)+s07RepeatNote(rec)
 		if note := s07NoPromotion(rec, blocked, limits); note != "" {
 			v.NoPromotion, v.Reason = true, v.Reason+note
+		} else if note := s07MasterKept(rec, blocked, limits); note != "" {
+			v.NoTriggerMasterKept, v.Reason = true, v.Reason+note
 		}
 		return v
 	}
@@ -1312,6 +1423,19 @@ func s07Measurements(rec *s07Record) map[string]any {
 		}
 		m["laggingByMember"], m["conflictingByMember"] = d.LaggingByMember, d.ConflictingByMember
 		m["masterMissingAcknowledged"] = d.MasterMissingAcknowledged
+	}
+	if rec.Variant == s07MasterIsolated {
+		// What the verifier checks a kept cut-off master by (s07MasterKept).
+		m[s07CutOffMember] = cmpOr(rec.Target.Pod, evidence.Unknown)
+		names := []string{s07SweepsFromFault, s07SweepsWhileCut, s07OtherUnreadSweeps, s07OtherActiveSweeps}
+		for _, name := range names {
+			m[name] = evidence.Unknown
+		}
+		if fromFault, whileCut, unread, otherActive, _, ok := s07RoleSweeps(rec); ok {
+			for i, n := range []int{fromFault, whileCut, unread, otherActive} {
+				m[names[i]] = n
+			}
+		}
 	}
 	return m
 }
@@ -2291,6 +2415,7 @@ func (h *haRun) finishS07(ctx context.Context, rec *s07Record, result *evidence.
 	v := judgeS07(rec, h.s07Limits())
 	result.Measurements, result.Limits, result.NeverEvents = v.Measurements, v.Limits, v.NeverEvents
 	result.TimeLimitOnly, result.ExceededLimits, result.NoPromotion = v.TimeLimitOnly, v.ExceededLimits, v.NoPromotion
+	result.NoTriggerMasterKept = v.NoTriggerMasterKept
 	return end(v.Result, "%s", v.Reason)
 }
 

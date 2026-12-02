@@ -2363,6 +2363,27 @@ reason then adds that CUBRID promoted no member and that this is no
 failover pass. A run that misses any of these stays an ordinary
 `blocked` result.
 
+`noTriggerMasterKept: true` is set on a `blocked` S07 `master-isolated`
+result that `noPromotion` did not mark, only when all of these hold
+(maintainer decision of 2026-12-02 UTC on #126, item 7): the limits are
+set and the cut was held at least `partition_duration`; the only blocking
+observation is that no sweep pair showed a quarantine trigger; no
+established-session write was acknowledged after a closure; in every sweep
+from the cut's issue on, with at least one while the cut held, every
+member but the cut-off master was read (a role, or for a member that
+answered neither as master nor as slave its own state) and none answered
+as an active master or listed its server `registered_and_active`, and two
+members never answered as active masters at once; the cluster settled on
+the cut-off master; and the data check found no acknowledged write missing
+on any member and no rows diverged, lacking on a slave or held differently
+from the final master. The run does not require the managed `-rw` path to
+be closed: without a trigger the Operator leaves it open, and the cut-off
+master keeps acknowledging writes. A master-isolated result records, for the
+verifier, `roleSweepsFromFault`, `roleSweepsWhileCut`,
+`otherMemberUnreadSweeps`, `otherActiveMasterSweeps` and `cutOffMember`. The
+reason gives the sweeps and the longest interval between two of them, says
+that the path stayed open, and says that this is no failover pass.
+
 ### First lab runs
 
 Both variants ran on the VM lab at `76ae5e2` on 2026-11-17 between 06:23

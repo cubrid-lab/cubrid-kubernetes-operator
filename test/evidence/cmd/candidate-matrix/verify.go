@@ -82,6 +82,20 @@ const (
 	limitPartition  = "partition_duration"
 	limitQuarantine = "quarantine_limit"
 	limitVMReturn   = "vm_return_limit"
+	// The S07 master-isolated measurements a kept cut-off master rests on:
+	// the role sweeps from the fault on and while the cut held, the sweeps in
+	// which another member's role was not read or in which another member
+	// answered as an active master, the member cut off, the acknowledged
+	// writes the final master lacks, and the rows each slave lacks or holds
+	// differently from the final master.
+	roleSweepsFromFault       = "roleSweepsFromFault"
+	roleSweepsWhileCut        = "roleSweepsWhileCut"
+	otherMemberUnreadSweeps   = "otherMemberUnreadSweeps"
+	otherActiveMasterSweeps   = "otherActiveMasterSweeps"
+	cutOffMember              = "cutOffMember"
+	masterMissingAcknowledged = "masterMissingAcknowledged"
+	laggingByMember           = "laggingByMember"
+	conflictingByMember       = "conflictingByMember"
 )
 
 // measuredRule is what a must-measure result records besides its verdict:
@@ -121,6 +135,12 @@ var measurementKinds = map[string]measureKind{
 	"establishedAcknowledgedAfterFault": countValue,
 	finalMaster:                         nameValue,
 	"newConnectionWrites":               classesValue,
+	roleSweepsFromFault:                 countValue,
+	roleSweepsWhileCut:                  countValue,
+	otherMemberUnreadSweeps:             countValue,
+	otherActiveMasterSweeps:             countValue,
+	cutOffMember:                        nameValue,
+	masterMissingAcknowledged:           countValue,
 }
 
 var (
@@ -135,6 +155,18 @@ var (
 	// No write may be acknowledged on an established session after the
 	// managed -rw path was proven closed.
 	s07Safety = []string{afterPathClosed}
+	// masterKeptMeasured replaces the master-isolated rule for a run that kept
+	// the cut-off master without a trigger: no trigger closed the managed -rw
+	// path, so its closure is not measured, while the role sweeps, the member
+	// cut off and the writes the final master lacks are. No other member may
+	// be unread or an active master in any sweep, and no established-session
+	// write may be acknowledged after a closure.
+	masterKeptMeasured = measuredRule{
+		measured: slices.Concat(s07Common, []string{roleSweepsFromFault, roleSweepsWhileCut,
+			otherMemberUnreadSweeps, otherActiveMasterSweeps, cutOffMember, masterMissingAcknowledged}),
+		zero: slices.Concat(s07Safety, []string{otherMemberUnreadSweeps, otherActiveMasterSweeps,
+			masterMissingAcknowledged}),
+	}
 )
 
 // v01Measured holds the rule of each registered must-measure result. A
@@ -194,15 +226,21 @@ const (
 	// measurement and safety rule recorded (maintainer decision 2 on #126).
 	// verdictNoPromotion is the S07 master-isolated result whose raw blocked
 	// verdict the runner recorded as the end of a run in which CUBRID
-	// promoted no member, with the same proof (decision 3). Both count as Go
-	// for the candidate; neither is a pass, and the raw verdict is kept.
+	// promoted no member, with the same proof (decision 3).
+	// verdictMasterKept is the S07 master-isolated result whose raw blocked
+	// verdict the runner recorded as the end of a run in which no quarantine
+	// trigger fired and the cut-off master stayed the only active master,
+	// with the managed -rw path left open (decision of 2026-12-02, item 7).
+	// Each counts as Go for the candidate; none is a pass, and the raw verdict
+	// is kept.
 	verdictDisclosed   releaseVerdict = "MEASURED, DISCLOSED"
 	verdictNoPromotion releaseVerdict = "MEASURED, DISCLOSED — no promotion"
+	verdictMasterKept  releaseVerdict = "MEASURED, DISCLOSED — cut-off master kept, no trigger"
 )
 
 // countsAsGo reports whether a result's verdict lets the candidate be Go.
 func countsAsGo(v releaseVerdict) bool {
-	return v == verdictGo || v == verdictDisclosed || v == verdictNoPromotion
+	return v == verdictGo || v == verdictDisclosed || v == verdictNoPromotion || v == verdictMasterKept
 }
 
 // verifiedResult is one recorded result with its separate v0.1 verdict.
@@ -271,7 +309,8 @@ func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, 
 		"supports, and every must-measure record is measured without a safety violation. Raw and judged " +
 		"verdicts are shown unchanged. A raw fail of a must-measure variant counts as MEASURED, DISCLOSED only " +
 		"when its runner recorded that time limits alone caused it, and a blocked S07 master-isolated run only " +
-		"when its runner recorded that CUBRID promoted no member; each with a confirmed fault, a succeeded " +
+		"when its runner recorded that CUBRID promoted no member, or that no quarantine trigger fired and the " +
+		"cut-off master stayed the only active master; each with a confirmed fault, a succeeded " +
 		"cleanup, no never-event and every required measurement and safety rule. Any other raw fail or blocked " +
 		"result is No-Go. This is not release approval.\n\n")
 	report.WriteString("## Manual gates not checked\n\n")
@@ -573,27 +612,18 @@ func judgeV01(result evidence.RecordedResult, problem string) (v01Scope, release
 		return scope, verdictNotCounted, "not claimed for v0.1: not required and not counted"
 	case scope == scopeUnmapped || result.Key == "":
 		return scopeUnmapped, verdictReview, "the registry or the v0.1 scope does not map this result"
+	case sc.NoTriggerMasterKept && result.Key != masterIsolatedKey:
+		return scope, verdictNoGo, "marked as keeping the cut-off master without a trigger, which only the " +
+			"master-isolated partition records"
 	case problem != "":
 		return scope, verdictNoGo, problem
 	case sc.ID == partitionFamily && directionProblem(sc) != "":
 		return scope, verdictNoGo, directionProblem(sc)
 	case cleanupFailed:
 		return scope, verdictNoGo, "the cleanup did not succeed"
-	case scope == scopeMustMeasure && (sc.TimeLimitOnly || sc.NoPromotion):
-		if reason := disclosedProblem(result); reason != "" {
-			return scope, verdictNoGo, reason
-		}
-		if sc.NoPromotion {
-			return scope, verdictNoPromotion, "raw blocked kept: CUBRID promoted no member, so no member was " +
-				"promoted; the fault was confirmed, the managed write path was proven closed with no write " +
-				"acknowledged after it, measured and no safety rule broken; not a failover pass (" + sc.Reason + ")"
-		}
-		var exceeded []string
-		for _, name := range slices.Sorted(maps.Keys(sc.ExceededLimits)) {
-			exceeded = append(exceeded, name+" "+sc.ExceededLimits[name])
-		}
-		return scope, verdictDisclosed, "raw fail kept: only time limits failed (" + strings.Join(exceeded, ", ") +
-			"); measured and no safety rule broken"
+	case scope == scopeMustMeasure && (sc.TimeLimitOnly || sc.NoPromotion || sc.NoTriggerMasterKept):
+		verdict, reason := disclosedVerdict(result)
+		return scope, verdict, reason
 	case scope == scopeMustMeasure && result.Judged == evidence.Fail:
 		return scope, verdictNoGo, "raw fail, disclosed and not qualified: no recorded field shows that only a " +
 			"time limit failed (" + result.Reason + ")"
@@ -606,6 +636,34 @@ func judgeV01(result evidence.RecordedResult, problem string) (v01Scope, release
 		return scope, verdictGo, "executed, measured and no safety rule broken"
 	}
 	return scope, verdictGo, "pass supported by its evidence"
+}
+
+// disclosedVerdict is the v0.1 verdict of a must-measure result its runner
+// marked as a disclosed measurement: No-Go with the reason when the marker
+// lacks its proof (disclosedProblem), the marker's disclosed verdict
+// otherwise. The raw verdict is kept.
+func disclosedVerdict(result evidence.RecordedResult) (releaseVerdict, string) {
+	sc := result.Scenario
+	if reason := disclosedProblem(result); reason != "" {
+		return verdictNoGo, reason
+	}
+	if sc.NoTriggerMasterKept {
+		return verdictMasterKept, "raw blocked kept: no quarantine trigger fired, so the managed -rw path stayed " +
+			"open and the cut-off master kept acknowledging writes; it stayed the only active master in every role " +
+			"sweep, the fault was confirmed and held, no acknowledged write is missing and no rows differ; not a " +
+			"failover pass (" + sc.Reason + ")"
+	}
+	if sc.NoPromotion {
+		return verdictNoPromotion, "raw blocked kept: CUBRID promoted no member, so no member was " +
+			"promoted; the fault was confirmed, the managed write path was proven closed with no write " +
+			"acknowledged after it, measured and no safety rule broken; not a failover pass (" + sc.Reason + ")"
+	}
+	var exceeded []string
+	for _, name := range slices.Sorted(maps.Keys(sc.ExceededLimits)) {
+		exceeded = append(exceeded, name+" "+sc.ExceededLimits[name])
+	}
+	return verdictDisclosed, "raw fail kept: only time limits failed (" + strings.Join(exceeded, ", ") +
+		"); measured and no safety rule broken"
 }
 
 // directionProblem is why an S07 result is not a both-ways network cut, the
@@ -642,7 +700,33 @@ func directionProblem(sc evidence.Scenario) string {
 // recorded and every safety count zero.
 func disclosedProblem(result evidence.RecordedResult) string {
 	sc := result.Scenario
+	if reason := markerProblem(result); reason != "" {
+		return reason
+	}
 	switch {
+	case len(sc.NeverEvents) > 0:
+		return "an outcome that must never happen was recorded: " + strings.Join(sc.NeverEvents, "; ")
+	case sc.CleanupSucceeded == nil || !*sc.CleanupSucceeded:
+		return "the cleanup is not recorded as succeeded"
+	case sc.TimeLimitOnly && len(sc.ExceededLimits) == 0:
+		return "marked as caused by a time limit, but names no exceeded limit"
+	}
+	return limitsAndDataProblem(result)
+}
+
+// markerProblem is why the disclosure markers of a result do not sit on the
+// raw and judged verdict and the result they belong to, or "": at most one
+// marker, time-limit-only on a fail, no promotion or a kept master on a
+// blocked result, and no promotion only on the master-isolated result
+// (judgeV01 refuses a kept master on any other result).
+func markerProblem(result evidence.RecordedResult) string {
+	sc := result.Scenario
+	switch {
+	case sc.NoTriggerMasterKept && (sc.TimeLimitOnly || sc.NoPromotion):
+		return "marked with more than one disclosure marker, keeping the cut-off master without a trigger among them"
+	case sc.NoTriggerMasterKept && (sc.Result != evidence.Blocked || result.Judged != evidence.Blocked):
+		return fmt.Sprintf("marked as keeping the cut-off master without a trigger, but recorded %s and judged %s",
+			sc.Result, result.Judged)
 	case sc.TimeLimitOnly && sc.NoPromotion:
 		return "marked both as caused by a time limit and as ending without a promotion"
 	case sc.TimeLimitOnly && (sc.Result != evidence.Fail || result.Judged != evidence.Fail):
@@ -653,13 +737,16 @@ func disclosedProblem(result evidence.RecordedResult) string {
 			result.Judged)
 	case sc.NoPromotion && result.Key != masterIsolatedKey:
 		return "marked as ending without a promotion, which only the master-isolated partition records"
-	case len(sc.NeverEvents) > 0:
-		return "an outcome that must never happen was recorded: " + strings.Join(sc.NeverEvents, "; ")
-	case sc.CleanupSucceeded == nil || !*sc.CleanupSucceeded:
-		return "the cleanup is not recorded as succeeded"
-	case sc.TimeLimitOnly && len(sc.ExceededLimits) == 0:
-		return "marked as caused by a time limit, but names no exceeded limit"
 	}
+	return ""
+}
+
+// limitsAndDataProblem is the rest of disclosedProblem: every limit
+// recorded and set, every exceeded limit shown, every limit a measurement
+// must reach reached, the measurements and data rules of the result, and the
+// proof of a kept master.
+func limitsAndDataProblem(result evidence.RecordedResult) string {
+	sc := result.Scenario
 	// A baseline (a limit unset or not recorded) proves no bound, so neither
 	// marker counts.
 	for _, name := range markedLimits[result.Key] {
@@ -700,6 +787,49 @@ func disclosedProblem(result evidence.RecordedResult) string {
 	for _, name := range disclosedZero[result.Key] {
 		if value := sc.Measurements[name]; !isZero(value) {
 			return fmt.Sprintf("%s is %v, not 0", name, value)
+		}
+	}
+	if sc.NoTriggerMasterKept {
+		return masterKeptProblem(sc)
+	}
+	return ""
+}
+
+// masterKeptProblem is why a result marked as keeping the cut-off master
+// without a trigger does not show it beyond what disclosedProblem checks,
+// or "": the run must record that no trigger was observed, at least one role
+// sweep while the cut held and no more of them than from the fault on, a
+// final master that is the member cut off, and, for each slave, no rows that
+// it lacks or holds differently from the final master (a JSON null is
+// none).
+func masterKeptProblem(sc evidence.Scenario) string {
+	m := sc.Measurements
+	fromFault, _ := number(m[roleSweepsFromFault])
+	whileCut, _ := number(m[roleSweepsWhileCut])
+	switch trigger, recorded := m["triggerObservedWithin"]; {
+	case !recorded || trigger != evidence.Unknown:
+		return fmt.Sprintf("a quarantine trigger was observed (triggerObservedWithin %v), or the run did not record "+
+			"that none was", trigger)
+	case whileCut < 1:
+		return "no role sweep was made while the cut held"
+	case whileCut > fromFault:
+		return fmt.Sprintf("%v role sweep(s) while the cut held but %v from the fault on", whileCut, fromFault)
+	case m[finalMaster] != m[cutOffMember]:
+		return fmt.Sprintf("the cluster settled on %v, not on the cut-off master %v", m[finalMaster], m[cutOffMember])
+	}
+	for _, name := range []string{laggingByMember, conflictingByMember} {
+		value, recorded := m[name]
+		if value == nil && recorded {
+			continue
+		}
+		rows, ok := value.(map[string]any)
+		if !ok {
+			return name + " is not recorded"
+		}
+		for _, member := range slices.Sorted(maps.Keys(rows)) {
+			if !isZero(rows[member]) {
+				return fmt.Sprintf("%s of %s is %v, not 0", name, member, rows[member])
+			}
 		}
 	}
 	return ""
@@ -811,6 +941,10 @@ func measuredProblem(result evidence.RecordedResult) string {
 		return "the fault is not recorded as confirmed"
 	}
 	rule, ok := v01Measured[result.Key]
+	if sc.NoTriggerMasterKept {
+		// judgeV01 has already refused the marker on any other result.
+		rule = masterKeptMeasured
+	}
 	if !ok {
 		return "evidence not recorded: no measurement rule is defined for this variant"
 	}
