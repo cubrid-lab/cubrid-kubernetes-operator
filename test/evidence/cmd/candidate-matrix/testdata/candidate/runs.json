@@ -200,6 +200,9 @@
           "shortestStableFor": "31.5s",
           "finalMaster": "cluster-cubrid-1",
           "operationsNotAcknowledged": 3
+        },
+        "limits": {
+          "vm_return_limit": "10m0s"
         }
       }
     ]
@@ -230,7 +233,11 @@
         "neverEvents": [],
         "evidence": [],
         "variant": "restart",
-        "faultConfirmed": true
+        "faultConfirmed": true,
+        "limits": {
+          "operator_resync_limit": "2m0s",
+          "stable_period": "30s"
+        }
       },
       {
         "id": "S07",
@@ -320,7 +327,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "complete"
+        "variant": "complete",
+        "limits": {
+          "backup_limit": "15m0s"
+        }
       },
       {
         "id": "S11",
@@ -328,7 +338,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "missing-destination"
+        "variant": "missing-destination",
+        "limits": {
+          "backup_limit": "15m0s"
+        }
       },
       {
         "id": "S11",
@@ -336,7 +349,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "denied-credentials"
+        "variant": "denied-credentials",
+        "limits": {
+          "backup_limit": "15m0s"
+        }
       },
       {
         "id": "S11",
@@ -344,7 +360,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "signature-mismatch"
+        "variant": "signature-mismatch",
+        "limits": {
+          "backup_limit": "15m0s"
+        }
       },
       {
         "id": "S11",
@@ -352,7 +371,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "interrupted-upload"
+        "variant": "interrupted-upload",
+        "limits": {
+          "backup_limit": "15m0s"
+        }
       },
       {
         "id": "S11",
@@ -360,7 +382,11 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "operator-restart"
+        "variant": "operator-restart",
+        "limits": {
+          "backup_limit": "15m0s",
+          "operator_resync_limit": "2m0s"
+        }
       },
       {
         "id": "S11",
@@ -368,7 +394,11 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "instance-manager-restart"
+        "variant": "instance-manager-restart",
+        "limits": {
+          "backup_limit": "15m0s",
+          "readyLimit": "15m0s"
+        }
       },
       {
         "id": "S11",
@@ -376,7 +406,11 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "overlapping"
+        "variant": "overlapping",
+        "limits": {
+          "backup_limit": "15m0s",
+          "readyLimit": "15m0s"
+        }
       },
       {
         "id": "S11",
@@ -384,7 +418,12 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "operation-store-loss"
+        "variant": "operation-store-loss",
+        "limits": {
+          "backup_limit": "40m0s",
+          "readyLimit": "15m0s",
+          "missingWait": "30m0s"
+        }
       },
       {
         "id": "S11",
@@ -392,7 +431,11 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "graceful-stop"
+        "variant": "graceful-stop",
+        "limits": {
+          "backup_limit": "15m0s",
+          "readyLimit": "15m0s"
+        }
       },
       {
         "id": "S12",
@@ -400,7 +443,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "exact"
+        "variant": "exact",
+        "limits": {
+          "restore_limit": "20m0s"
+        }
       },
       {
         "id": "S12",
@@ -408,7 +454,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "tampered"
+        "variant": "tampered",
+        "limits": {
+          "restore_limit": "20m0s"
+        }
       },
       {
         "id": "S12",
@@ -416,7 +465,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "wrong-target"
+        "variant": "wrong-target",
+        "limits": {
+          "restore_limit": "20m0s"
+        }
       },
       {
         "id": "S12",
@@ -424,7 +476,11 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "operator-restart"
+        "variant": "operator-restart",
+        "limits": {
+          "restore_limit": "20m0s",
+          "operator_resync_limit": "2m0s"
+        }
       },
       {
         "id": "S12",
@@ -432,7 +488,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "instance-manager-restart"
+        "variant": "instance-manager-restart",
+        "limits": {
+          "restore_limit": "20m0s"
+        }
       },
       {
         "id": "S12",
@@ -440,7 +499,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "instance-manager-restart-preparing"
+        "variant": "instance-manager-restart-preparing",
+        "limits": {
+          "restore_limit": "20m0s"
+        }
       },
       {
         "id": "S12",
@@ -448,7 +510,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "instance-manager-restart-seeding"
+        "variant": "instance-manager-restart-seeding",
+        "limits": {
+          "restore_limit": "20m0s"
+        }
       },
       {
         "id": "S12",
@@ -456,7 +521,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "instance-manager-restart-starting"
+        "variant": "instance-manager-restart-starting",
+        "limits": {
+          "restore_limit": "20m0s"
+        }
       },
       {
         "id": "S12",
@@ -464,7 +532,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "instance-manager-restart-seed-backup"
+        "variant": "instance-manager-restart-seed-backup",
+        "limits": {
+          "restore_limit": "20m0s"
+        }
       },
       {
         "id": "S12",
@@ -472,7 +543,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "graceful-stop"
+        "variant": "graceful-stop",
+        "limits": {
+          "restore_limit": "20m0s"
+        }
       },
       {
         "id": "S12",
@@ -480,7 +554,10 @@
         "reason": "",
         "neverEvents": [],
         "evidence": [],
-        "variant": "graceful-stop-seeding"
+        "variant": "graceful-stop-seeding",
+        "limits": {
+          "restore_limit": "20m0s"
+        }
       },
       {
         "id": "S15",
