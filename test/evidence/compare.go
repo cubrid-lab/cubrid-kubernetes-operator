@@ -366,16 +366,20 @@ func compareRecords(older, newer []RecordedResult) ([]ComparedValue, []string) {
 	return values, problems
 }
 
-// compareMarkers shows the time-limit-only and no-promotion markers and the
-// limits a fail exceeded, side by side, when either record sets a marker. A
-// record without them was not shown to be either, so its side reads false.
+// compareMarkers shows the time-limit-only, no-promotion and kept-master
+// markers and the limits a fail exceeded, side by side, when either record
+// sets a marker. A record without them was not shown to be any, so its side
+// reads false.
 func compareMarkers(before, after Scenario) []ComparedValue {
-	if !before.TimeLimitOnly && !after.TimeLimitOnly && !before.NoPromotion && !after.NoPromotion {
+	if !before.TimeLimitOnly && !after.TimeLimitOnly && !before.NoPromotion && !after.NoPromotion &&
+		!before.NoTriggerMasterKept && !after.NoTriggerMasterKept {
 		return nil
 	}
 	return slices.Concat([]ComparedValue{
 		compareValue("timeLimitOnly", fmt.Sprint(before.TimeLimitOnly), fmt.Sprint(after.TimeLimitOnly)),
 		compareValue("noPromotion", fmt.Sprint(before.NoPromotion), fmt.Sprint(after.NoPromotion)),
+		compareValue("noTriggerMasterKept", fmt.Sprint(before.NoTriggerMasterKept),
+			fmt.Sprint(after.NoTriggerMasterKept)),
 	}, compareMaps("exceededLimits.", before.ExceededLimits, after.ExceededLimits))
 }
 

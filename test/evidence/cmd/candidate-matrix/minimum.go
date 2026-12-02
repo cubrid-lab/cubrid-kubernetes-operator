@@ -164,7 +164,8 @@ func goEligible(result evidence.RecordedResult) bool {
 	if result.Judged == evidence.Pass {
 		return true
 	}
-	return (sc.TimeLimitOnly || sc.NoPromotion) && scopeOf(scenario{ID: sc.ID, Variant: sc.Variant}) == scopeMustMeasure
+	return (sc.TimeLimitOnly || sc.NoPromotion || sc.NoTriggerMasterKept) &&
+		scopeOf(scenario{ID: sc.ID, Variant: sc.Variant}) == scopeMustMeasure
 }
 
 // minimumProblem is why a result's evidence lacks a file the table requires,

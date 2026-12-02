@@ -219,7 +219,8 @@ into the bundles. The rules, failing closed:
   its cleanup did not fail. `fail`, `blocked`, `not_run`,
   `not_applicable` or a pass without its evidence is No-Go.
 - A record that could count as Go (a `pass`, or a must-measure record
-  marked `timeLimitOnly` or `noPromotion`) must list every file the
+  marked `timeLimitOnly`, `noPromotion` or `noTriggerMasterKept`) must
+  list every file the
   [minimum evidence table](scenario-contract.md#minimum-evidence-of-each-required-result)
   names for its result, and each must be well formed: one JSON object in a
   `.json` file, a JSON object on every line of a `.jsonl` file, and every
@@ -279,8 +280,21 @@ into the bundles. The rules, failing closed:
   acknowledged write missing, no rows differing between members, and
   every other measurement of the item above. The report says it is not a
   failover pass. The marker on another variant or result, both markers on
-  one record, or any missing proof is No-Go. When the runners set the two
-  markers is described in
+  one record, or any missing proof is No-Go.
+- A blocked S07 `master-isolated` record that the runner recorded as the
+  end of a run in which no quarantine trigger fired and the cut-off master
+  stayed the only active master (`noTriggerMasterKept: true`) is
+  **MEASURED, DISCLOSED — cut-off master kept, no trigger** and counts as
+  Go for the candidate (decision of 2026-12-02 UTC on #126, item 7). This
+  accepts a run that was No-Go before; the managed `-rw` path stayed open,
+  so no closure is proven. It qualifies only with the proof the
+  [scenario contract](scenario-contract.md#v01-candidate-acceptance--2026-11-21-decision)
+  lists: a raw and judged `blocked`, no other marker, a confirmed fault
+  held for `partition_duration`, no trigger observed, no other member
+  unread or an active master in any role sweep, the cluster settled on the
+  cut-off master, no acknowledged write missing and no rows differing. The
+  marker on any other result, or any missing proof, is No-Go. When the
+  runners set the three markers is described in
   [installed HA](installed-ha.md#time-limit-only-failures-and-runs-without-a-promotion)
   and in the [scenario contract](scenario-contract.md#v01-candidate-acceptance--2026-11-21-decision).
 - S08 is counted through repeated S04 and S07 runs on the candidate

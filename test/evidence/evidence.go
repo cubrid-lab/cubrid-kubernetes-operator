@@ -106,6 +106,18 @@ type Scenario struct {
 	// as an active master in any sweep from the fault on. It is not a pass of
 	// failover and does not change the raw verdict.
 	NoPromotion bool `json:"noPromotion,omitempty"`
+	// NoTriggerMasterKept is set only on a blocked S07 master-isolated result
+	// whose run ended because no quarantine trigger was seen while the cut
+	// held, and only when the run showed that: the fault was confirmed and
+	// held for partition_duration, no member but the cut-off master answered
+	// as an active master in any sweep from the fault on, every other
+	// member's role was read in each of them, the cluster settled on that
+	// master, no acknowledged write is missing and no rows differ between
+	// members. The managed read-write path stayed open, so the cut-off master
+	// kept acknowledging writes; this is a looser rule than NoPromotion
+	// (maintainer decision of 2026-12-02 on #126, item 7). It is not a pass
+	// of failover and does not change the raw verdict.
+	NoTriggerMasterKept bool `json:"noTriggerMasterKept,omitempty"`
 	// Evidence lists files relative to the run directory.
 	Evidence []string `json:"evidence"`
 }

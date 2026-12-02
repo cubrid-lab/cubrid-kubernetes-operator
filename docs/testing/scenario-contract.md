@@ -317,6 +317,57 @@ meaning; only the candidate verifier's v0.1 disposition changes:
   acknowledged write missing and no rows differing between members. The
   record says that no promotion happened. It is not a pass of failover.
   Any missing proof keeps it No-Go.
+- **Looser than before (maintainer decision of 2026-12-02 UTC on #126,
+  item 7):** an S07 `master-isolated` run that ends `blocked` because no
+  quarantine trigger was seen, in which the cut-off master stayed the only
+  active master, is **measured and disclosed — cut-off master kept, no
+  trigger**, Go for the candidate, only when its runner recorded
+  `noTriggerMasterKept`. Until this decision such a run was No-Go, because
+  the `noPromotion` outcome above needs the managed `-rw` path proven
+  closed. Here the Operator cannot reach the cut-off master, sees no
+  trigger and, as ADR-0005 section 8 intends, starts no quarantine: the
+  path stays open and the cut-off master keeps acknowledging writes, so no
+  closure can be proven. The VM-lab run of 2026-11-23 UTC on #115 is this
+  case. The runner records the marker only when all of these hold:
+  - `quarantine_limit` and `partition_duration` were set and the fault was
+    confirmed and held for at least `partition_duration`;
+  - the only blocking observation is the missing trigger, so the cleanup
+    succeeded, no never-event and no broken expectation was found, the
+    established session's history was read with no write acknowledged
+    after a closure, the cluster settled, the data check read every member
+    and the health window was read;
+  - in every role sweep from the fault on, with at least one while the cut
+    held, every other member's role was read and no member but the cut-off
+    master answered as an active master or reported its server
+    `registered_and_active` (a member reported as a master whose server is
+    only `registered_and_to_be_active` is not an active master), and two
+    members never answered as active masters at once;
+  - the cluster settled on the cut-off master;
+  - no acknowledged write is missing on any member, the final master
+    included, and no rows differ between members: none diverged, none
+    lacking on a slave and none held differently from the final master.
+
+  The sweeps are samples: the reason gives their number, how many were
+  made while the cut held and the longest interval between two of them. A
+  run that also shows the path closed with every other member a slave is
+  the stricter `noPromotion` outcome and never carries both markers. The
+  verifier does not rely on the marker alone: it requires a raw and judged
+  `blocked`, the marker on the `master-isolated` result only, no other
+  disclosure marker, a confirmed fault, a succeeded cleanup, no
+  never-event, every limit recorded with a set duration, `partitionHeldFor`
+  at least `partition_duration`, `triggerObservedWithin` recorded as
+  `unknown`, `roleSweepsWhileCut` at least 1 and at most
+  `roleSweepsFromFault`, `otherMemberUnreadSweeps` and
+  `otherActiveMasterSweeps` 0, `finalMaster` equal to `cutOffMember`,
+  `acknowledgedMissing`, `masterMissingAcknowledged`, `membersDiverged`
+  and `establishedAcknowledgedAfterPathClosed` 0, `laggingByMember` and
+  `conflictingByMember` recorded with no row, and the minimum evidence of
+  the result. It does not require the closure measurements. Every data
+  rule is unchanged. This is **not a pass of failover** and proves no
+  write-path closure; the writes the cut-off master acknowledged while it
+  was cut off are disclosed, not judged as a quarantine. A run that misses
+  any proof, including one in which another member became an active
+  master, stays No-Go.
 
 **Existing tools need alignment before candidate acceptance:** the Kind
 and installed-HA runners currently encode the previous limits. The Kind
@@ -1132,7 +1183,8 @@ below. Change the table and `minimumEvidence` together; a test compares them.
 
 The verifier applies the table only to a result that could count as Go: a
 `pass`, or a `fail` or `blocked` must-measure result its runner marked as a
-disclosed measurement (`timeLimitOnly`, `noPromotion`). Any other result,
+disclosed measurement (`timeLimitOnly`, `noPromotion`,
+`noTriggerMasterKept`). Any other result,
 including a must-pass `fail` with such a marker, is already No-Go for its
 raw verdict, which stays its reason. Every listed file must
 already be the indexed one, present and not empty
@@ -1503,8 +1555,14 @@ each should mirror. The samples it accepted are kept as `S03/<variant>/metrics.t
   `master-isolated` result whose run ended because CUBRID promoted no
   member, with the proof listed under
   [v0.1 candidate acceptance](#v01-candidate-acceptance--2026-11-21-decision).
-  Neither field changes the raw result; a summary without them reads as
-  both false, so the cause of an older `fail` stays unshown.
+  `noTriggerMasterKept`, left out when false, is `true` only on a `blocked`
+  S07 `master-isolated` result whose run saw no quarantine trigger while
+  the cut-off master stayed the only active master, with the proof listed
+  at the same place; that result also records `roleSweepsFromFault`,
+  `roleSweepsWhileCut`, `otherMemberUnreadSweeps`,
+  `otherActiveMasterSweeps` and `cutOffMember` in `measurements`. No
+  field changes the raw result; a summary without them reads as all
+  false, so the cause of an older `fail` stays unshown.
 - In a scenario whose Conditions are compared with SQL and the fault (see
   [Conditions during the fault](#conditions-during-the-fault)),
   `measurements.conditionAgreement` counts the status reads, the reads that
@@ -3034,7 +3092,12 @@ flowchart TD
   produced no second active master, so the quarantine triggers needed another
   fault shape. `higher-rank-isolated` was added for that, from POC-50 and
   POC-51; its lab runs are the baseline of `quarantine_limit`
-  ([baselines](#baselines)).
+  ([baselines](#baselines)). A `master-isolated` run in which no trigger
+  is seen stays `blocked`; when it shows that the cut-off master stayed
+  the only active master and the data rules held, it is recorded as the
+  disclosed outcome `noTriggerMasterKept`
+  ([v0.1 candidate acceptance](#v01-candidate-acceptance--2026-11-21-decision)),
+  never as a pass.
 
 ### S08: replication lag followed by repeated failures
 

@@ -662,8 +662,8 @@ func s04TimeLimitOnly(c s04ClientsJudged, never []string, failoverLimit, stableP
 // judged with, as judged, a confirmed fault and a cleanup that succeeded: a
 // step after the judgement that changed any of these, such as an end of the
 // fence that failed, is a cause the markers do not cover. A time-limit-only
-// marker stays only on a fail, a no-promotion marker only on a blocked
-// result.
+// marker stays only on a fail, a no-promotion or kept-master marker only on a
+// blocked result.
 func keepMarkers(result *evidence.Scenario, judged evidence.Scenario) {
 	held := func(b *bool) bool { return b != nil && *b }
 	same := result.Result == judged.Result && result.Reason == judged.Reason &&
@@ -673,7 +673,7 @@ func keepMarkers(result *evidence.Scenario, judged evidence.Scenario) {
 		result.TimeLimitOnly, result.ExceededLimits = false, nil
 	}
 	if !same || result.Result != evidence.Blocked {
-		result.NoPromotion = false
+		result.NoPromotion, result.NoTriggerMasterKept = false, false
 	}
 }
 
