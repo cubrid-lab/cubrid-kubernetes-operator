@@ -68,6 +68,9 @@ type devRegistry struct {
 	// plain404 answers every manifest request 404 without a registry error
 	// code, as a proxy or a wrong path would.
 	plain404 bool
+	// realm, when set, is the token realm the registry names; otherwise
+	// http://<the request's host>/token.
+	realm    string
 	requests int
 	tokens   int
 	problems []string
@@ -90,7 +93,11 @@ func (r *devRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.problems = append(r.problems, "a request carried credentials: "+auth)
 	}
 	if r.needAuth && auth != "Bearer anonymous-pull" {
-		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="http://%s/token",service="test"`, req.Host))
+		realm := r.realm
+		if realm == "" {
+			realm = "http://" + req.Host + "/token"
+		}
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s",service="test"`, realm))
 		reply(w, 401, `{"errors":[{"code":"UNAUTHORIZED"}]}`)
 		return
 	}
@@ -483,10 +490,11 @@ func TestPromoteRefusesMalformedInput(t *testing.T) {
 	}
 }
 
-// The stand-in registry names an http token realm. Over https
-// (INSECURE=false) that realm is refused before any token is requested;
-// only a plain-HTTP test registry (INSECURE=true, as in every other test
-// here) may name one.
+// Over https (INSECURE=false) the registry may name only an https token
+// realm. An http realm, here the plain-HTTP stand-in that would answer it,
+// is refused before any token is requested from it; an https realm is
+// used. Only a plain-HTTP test registry (INSECURE=true, as in every other
+// test here) may name an http realm.
 func TestPromoteRefusesATokenRealmThatIsNotHTTPS(t *testing.T) {
 	e := newPromoteEnv(t)
 	tls := httptest.NewTLSServer(e.reg)
@@ -498,20 +506,30 @@ func TestPromoteRefusesATokenRealmThatIsNotHTTPS(t *testing.T) {
 	}
 	e.reg.needAuth = true
 	host := "REGISTRY_HOST=" + strings.TrimPrefix(tls.URL, "https://")
+	tokens := func() int {
+		e.reg.mu.Lock()
+		defer e.reg.mu.Unlock()
+		return e.reg.tokens
+	}
+
+	e.reg.realm = e.srv.URL + "/token"
 	for _, mode := range []string{modeCopy, modePublic} {
 		code, out, written := e.run(t, mode, host, "INSECURE=false", "CURL_CA_BUNDLE="+ca)
 		if code != 1 || !strings.Contains(out, "without an https token realm") || written != "" {
-			t.Errorf("%s: exit %d, output %q\n%s", mode, code, written, out)
+			t.Errorf("an http realm, %s: exit %d, output %q\n%s", mode, code, written, out)
 		}
 	}
-	e.reg.mu.Lock()
-	tokens, requests := e.reg.tokens, e.reg.requests
-	e.reg.mu.Unlock()
-	if tokens != 0 || requests == 0 {
-		t.Errorf("%d token requests to a non-https realm, %d registry requests over https", tokens, requests)
+	if n := tokens(); n != 0 {
+		t.Errorf("%d token requests to an http realm over https", n)
 	}
 	if e.copies() != "" {
 		t.Errorf("something was copied: %q", e.copies())
+	}
+
+	e.reg.realm = tls.URL + "/token"
+	code, out, _ := e.run(t, modePublic, host, "INSECURE=false", "CURL_CA_BUNDLE="+ca)
+	if code != 0 || tokens() == 0 {
+		t.Errorf("an https realm: exit %d, %d token requests\n%s", code, tokens(), out)
 	}
 }
 

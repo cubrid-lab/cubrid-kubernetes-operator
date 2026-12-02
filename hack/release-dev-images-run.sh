@@ -8,7 +8,12 @@
 #   - exactly one completed, successful run of .github/workflows/dev-images.yml
 #     in REPOSITORY, on the branch main, for head commit SHA, started by a push
 #     or a manual dispatch (a run dispatched from another branch runs that
-#     branch's copy of the workflow and does not count);
+#     branch's copy of the workflow and does not count), that holds an
+#     unexpired artifact named dev-image-digests-<SHA>. Only such runs count:
+#     a dispatch from main with -f sha=<another commit> while SHA is main's
+#     head also has head commit SHA, but records the other commit, so it holds
+#     no artifact of that name and does not count. A run whose artifacts
+#     cannot be listed stops the check;
 #   - that run's artifact dev-image-digests-<SHA> holds exactly one file,
 #     digests.json, whose commit is SHA and whose manager and
 #     instance-manager digests are MANAGER_DIGEST and INSTANCE_MANAGER_DIGEST
@@ -65,8 +70,11 @@ if ! gh api "repos/$REPOSITORY/actions/workflows/dev-images.yml/runs?head_sha=$S
   exit 1
 fi
 # The query filters are only a first cut: every field is checked again here.
-if ! runs=$(jq -c --arg sha "$SHA" --arg repo "$REPOSITORY" --arg path "$workflow_path" '
-  [.workflow_runs[]?
+# All runs must be on this one page; total_count says how many there are.
+if ! runs=$(jq -ec --arg sha "$SHA" --arg repo "$REPOSITORY" --arg path "$workflow_path" '
+  if (.total_count | type) != "number" or (.workflow_runs | type) != "array"
+     or .total_count != (.workflow_runs | length) then error("not one complete page") else . end
+  | [.workflow_runs[]
    | select(.head_sha == $sha and .head_branch == "main" and .path == $path
        and .status == "completed" and .conclusion == "success"
        and (.event == "push" or .event == "workflow_dispatch")
@@ -75,18 +83,38 @@ if ! runs=$(jq -c --arg sha "$SHA" --arg repo "$REPOSITORY" --arg path "$workflo
   echo "::error::The list of dev-images.yml runs of $SHA could not be read"
   exit 1
 fi
-count=$(jq length <<< "$runs")
-if [ "$count" != 1 ]; then
-  echo "::error::Found $count successful dev-images.yml runs on main for $SHA, not exactly one; the candidate digests must come from that run"
-  exit 1
-fi
-run_id=$(jq -r '.[0]' <<< "$runs")
-if ! [[ $run_id =~ ^[1-9][0-9]{0,19}$ ]]; then
-  echo "::error::The dev-images.yml run of $SHA has no usable run ID"
-  exit 1
-fi
-
 name="dev-image-digests-$SHA"
+qualifying=()
+while read -r id; do
+  if ! [[ $id =~ ^[1-9][0-9]{0,19}$ ]]; then
+    echo "::error::A dev-images.yml run of $SHA has no usable run ID"
+    exit 1
+  fi
+  if ! gh api "repos/$REPOSITORY/actions/runs/$id/artifacts?name=$name&per_page=100" \
+    > "$work/artifacts.json" 2> "$work/err"; then
+    echo "::error::Could not list the artifacts of dev-images.yml run $id: $(head -c 300 "$work/err" | tr -d '\r\n')"
+    exit 1
+  fi
+  if ! n=$(jq -e --arg name "$name" '
+    if (.total_count | type) != "number" or (.artifacts | type) != "array"
+       or .total_count != (.artifacts | length) then error("not one complete page") else . end
+    | [.artifacts[] | select(.name == $name and .expired == false)] | length' "$work/artifacts.json" 2> /dev/null); then
+    echo "::error::The artifacts of dev-images.yml run $id could not be read"
+    exit 1
+  fi
+  if [ "$n" = 1 ]; then
+    qualifying+=("$id")
+  elif [ "$n" != 0 ]; then
+    echo "::error::dev-images.yml run $id holds $n artifacts named $name, not one"
+    exit 1
+  fi
+done < <(jq -r '.[] | tostring' <<< "$runs")
+if [ "${#qualifying[@]}" != 1 ]; then
+  echo "::error::Found ${#qualifying[@]} successful dev-images.yml runs on main that recorded $SHA, not exactly one; the candidate digests must come from that run"
+  exit 1
+fi
+run_id=${qualifying[0]}
+
 mkdir "$work/artifact"
 if ! gh run download "$run_id" --repo "$REPOSITORY" --name "$name" --dir "$work/artifact" > /dev/null 2> "$work/err"; then
   echo "::error::Could not download the artifact $name of dev-images.yml run $run_id: $(head -c 300 "$work/err" | tr -d '\r\n')"

@@ -211,11 +211,19 @@ workflow with `packages: write` can push an image labelled with the commit.
 So in promote mode a first job, `dev-images-run`, runs the workflow's own
 `hack/release-dev-images-run.sh` before anything is copied. It requires
 exactly one completed, successful `dev-images.yml` run in this repository
-on the branch `main` for the commit (a push or a manual dispatch from
-`main`; a run dispatched from another branch runs that branch's copy of the
-workflow and does not count), downloads that run's artifact
-`dev-image-digests-<sha>` and requires its `digests.json` to name the
-commit and exactly the two candidate digests. `dev-images.yml` uploads
+on the branch `main` for the commit that holds an unexpired artifact
+`dev-image-digests-<sha>` (a run dispatched from another branch runs that
+branch's copy of the workflow and does not count; a failure to list a
+run's artifacts stops the check), downloads that artifact and requires its
+`digests.json` to name the commit and exactly the two candidate digests.
+Only the push run of the commit, or a manual dispatch from `main` while
+the commit is `main`'s head, can qualify: a dispatch builds the commit it
+is given but GitHub files it under `main`'s head, so a later
+`-f sha=<commit>` dispatch never qualifies, and a dispatch for another
+commit while this one is `main`'s head records the other commit and does
+not count. Never re-run a successful `dev-images.yml` run: the rerun
+fails on the existing tags, its conclusion becomes failure, and the commit
+has no candidate any more. `dev-images.yml` uploads
 that artifact only after all three pushes succeeded. This is the only job
 with `actions: read`, which it needs to list the runs and download the
 artifact; it runs no candidate code, and in build mode it checks nothing.

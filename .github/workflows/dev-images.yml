@@ -10,7 +10,11 @@ name: Development Images
 # Instance Manager images of the release PR merge commit are the release
 # candidate: publish.yml copies them by digest, unchanged, only if this
 # workflow's successful run on main recorded those digests in its
-# dev-image-digests-<sha> artifact (#126). No mutable tag is
+# dev-image-digests-<sha> artifact (#126). Only the push run of the commit,
+# or a dispatch from main while the commit is main's head, can record it; a
+# later `-f sha=<commit>` dispatch cannot. Never re-run a successful run: the
+# rerun fails on the existing tags, which turns the run's conclusion to
+# failure and leaves the commit without a candidate. No mutable tag is
 # pushed. linux/amd64 only: the official CUBRID image has no other
 # architecture, and the lab and Kind run amd64.
 #
@@ -83,8 +87,10 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      # The workflow file itself must come from main too: a run dispatched
-      # from another branch runs that branch's copy of this file. The full
+      # A self-check, not a security boundary: a run dispatched from another
+      # branch runs that branch's copy of this file, which could drop it. The
+      # release relies instead on hack/release-dev-images-run.sh, which counts
+      # only successful runs on main for the commit. The full
       # refs/remotes/origin/main name keeps a tag called origin/main from
       # standing in for the branch, as in the release dry run.
       - name: Resolve the commit and check that it is on main

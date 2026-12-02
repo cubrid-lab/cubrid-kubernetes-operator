@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,25 +44,36 @@ const (
 	recordCommit       = "commit"
 	imManager          = "manager"
 	imInstanceManager  = "instance-manager"
+	// unreadable is the refusal of a list the script cannot read whole.
+	unreadable = "could not be read"
 )
 
 type devRunEnv struct {
-	bin, runs, artifact, log string
+	bin, runs, artifact, listings, log string
 }
 
-// newDevRunEnv writes a stand-in gh: `gh api ...` prints the run list,
-// `gh run download ... --dir D` copies the artifact directory into D.
+// newDevRunEnv writes a stand-in gh: `gh api .../runs/<id>/artifacts...`
+// prints listings/<id>.json (no artifacts if there is none), any other
+// `gh api ...` prints the run list, and `gh run download ... --dir D` copies
+// the artifact directory into D. By default devRunID holds the artifact.
 func newDevRunEnv(t *testing.T) *devRunEnv {
 	t.Helper()
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq is not installed")
 	}
 	e := &devRunEnv{bin: t.TempDir(), runs: filepath.Join(t.TempDir(), "runs.json"),
-		artifact: t.TempDir(), log: filepath.Join(t.TempDir(), "gh.log")}
+		artifact: t.TempDir(), listings: t.TempDir(), log: filepath.Join(t.TempDir(), "gh.log")}
 	gh := `#!/bin/bash
 printf '%s\n' "$*" >> '` + e.log + `'
 case $1 in
   api)
+    if [[ $2 =~ /actions/runs/([^/]+)/artifacts ]]; then
+      if [ -n "${FAKE_ARTIFACTS_FAIL:-}" ]; then echo 'HTTP 500' >&2; exit 1; fi
+      f='` + e.listings + `'/${BASH_REMATCH[1]}.json
+      if [ -e "$f" ]; then exec cat "$f"; fi
+      echo '{"total_count":0,"artifacts":[]}'
+      exit 0
+    fi
     if [ -n "${FAKE_API_FAIL:-}" ]; then echo 'HTTP 502' >&2; exit 1; fi
     exec cat '` + e.runs + `'
     ;;
@@ -77,7 +89,46 @@ exit 1
 	}
 	e.setRuns(t, devRun(nil))
 	e.setDigests(t, recordedDigests())
+	e.setArtifacts(t, devRunID, digestArtifact(sha, false))
 	return e
+}
+
+// digestArtifact is an entry of a run's artifact listing: the digest
+// artifact a dev-images.yml run of commit uploads.
+func digestArtifact(commit string, expired bool) map[string]any {
+	return map[string]any{"name": "dev-image-digests-" + commit, "expired": expired}
+}
+
+// page is one page of a GitHub API list of total items under key.
+func page(key string, total int, items any) map[string]any {
+	return map[string]any{"total_count": total, key: items}
+}
+
+// setArtifacts sets the artifact listing of run id.
+func (e *devRunEnv) setArtifacts(t *testing.T, id any, artifacts ...map[string]any) {
+	t.Helper()
+	if artifacts == nil {
+		artifacts = []map[string]any{}
+	}
+	e.setListing(t, id, page("artifacts", len(artifacts), artifacts))
+}
+
+func (e *devRunEnv) setListing(t *testing.T, id, listing any) {
+	t.Helper()
+	data, err := json.Marshal(listing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.listings, fmt.Sprint(id)+".json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *devRunEnv) writeRuns(t *testing.T, data string) {
+	t.Helper()
+	if err := os.WriteFile(e.runs, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // recordedDigests is the digests.json a dev-images.yml run of sha uploads.
@@ -109,7 +160,7 @@ func (e *devRunEnv) setRuns(t *testing.T, runs ...map[string]any) {
 	if runs == nil {
 		runs = []map[string]any{}
 	}
-	data, err := json.Marshal(map[string]any{"total_count": len(runs), "workflow_runs": runs})
+	data, err := json.Marshal(page("workflow_runs", len(runs), runs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,8 +224,34 @@ func TestDevImagesRunAcceptsTheRecordedDigests(t *testing.T) {
 			wantAPI := "api repos/" + repository + "/actions/workflows/dev-images.yml/runs?head_sha=" + sha +
 				"&branch=main&status=success&per_page=100\n"
 			wantDownload := "run download 46821764494 --repo " + repository + " --name dev-image-digests-" + sha + " --dir "
-			if !strings.Contains(calls, wantAPI) || !strings.Contains(calls, wantDownload) {
+			wantList := "api repos/" + repository + "/actions/runs/46821764494/artifacts?name=dev-image-digests-" + sha +
+				"&per_page=100\n"
+			if !strings.Contains(calls, wantAPI) || !strings.Contains(calls, wantList) ||
+				!strings.Contains(calls, wantDownload) {
 				t.Errorf("gh was called with\n%s", calls)
+			}
+		})
+	}
+}
+
+// A dispatch from main with -f sha=<another commit> while sha is main's
+// head is a second successful run with head commit sha, but it records the
+// other commit and holds no artifact for sha, so it does not count. Neither
+// does a run whose artifact has expired or is named for another commit.
+func TestDevImagesRunCountsOnlyRunsThatRecordedTheCommit(t *testing.T) {
+	const other = devRunID + 1
+	for name, artifacts := range map[string][]map[string]any{
+		"no artifact":                   nil,
+		"an artifact of another commit": {digestArtifact(otherSHA, false)},
+		"an expired artifact for sha":   {digestArtifact(sha, true)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newDevRunEnv(t)
+			e.setRuns(t, devRun(func(r map[string]any) { r["id"] = other; r["event"] = "workflow_dispatch" }), devRun(nil))
+			e.setArtifacts(t, other, artifacts...)
+			code, out, written, _ := e.run(t)
+			if code != 0 || written != "run-id=46821764494\n" {
+				t.Errorf("exit %d, output %q; want the run that recorded sha\n%s", code, written, out)
 			}
 		})
 	}
@@ -206,10 +283,6 @@ func TestDevImagesRunRefusesAnUnprovenCandidate(t *testing.T) {
 		wantOut string
 	}{
 		{"no run", func(e *devRunEnv, t *testing.T) []string { e.setRuns(t); return nil }, "Found 0 "},
-		{"two successful runs", func(e *devRunEnv, t *testing.T) []string {
-			e.setRuns(t, devRun(nil), devRun(func(r map[string]any) { r["id"] = devRunID + 1 }))
-			return nil
-		}, "Found 2 "},
 		{"a run dispatched from another branch", otherRun("head_branch", "feature"), notOne},
 		{"a run of another commit", otherRun("head_sha", otherSHA), notOne},
 		{"a run of another workflow file", otherRun("path", ".github/workflows/other.yml"), notOne},
@@ -217,11 +290,45 @@ func TestDevImagesRunRefusesAnUnprovenCandidate(t *testing.T) {
 		{"a run still in progress", otherRun("status", "in_progress"), notOne},
 		{"a pull request run", otherRun("event", "pull_request"), notOne},
 		{"a run of a fork", otherRun("head_repository", ownedBy("someone/fork")), notOne},
+		{"a run of another repository", otherRun("repository", ownedBy("someone/other")), notOne},
+		{"two runs that both recorded the commit", func(e *devRunEnv, t *testing.T) []string {
+			e.setRuns(t, devRun(nil), devRun(func(r map[string]any) { r["id"] = devRunID + 1 }))
+			e.setArtifacts(t, devRunID+1, digestArtifact(sha, false))
+			return nil
+		}, "Found 2 "},
+		{"a run with two artifacts of the name", func(e *devRunEnv, t *testing.T) []string {
+			a := digestArtifact(sha, false)
+			e.setArtifacts(t, devRunID, a, a)
+			return nil
+		}, "holds 2 artifacts"},
+		{"an artifact listing that cannot be read", func(e *devRunEnv, t *testing.T) []string {
+			return []string{"FAKE_ARTIFACTS_FAIL=1"}
+		}, "Could not list the artifacts of dev-images.yml run 46821764494"},
+		{"an artifact listing that is not JSON", func(e *devRunEnv, t *testing.T) []string {
+			e.setListing(t, devRunID, "<html>")
+			return nil
+		}, unreadable},
+		{"an artifact listing that is not one complete page", func(e *devRunEnv, t *testing.T) []string {
+			e.setListing(t, devRunID, page("artifacts", 101, []map[string]any{digestArtifact(sha, false)}))
+			return nil
+		}, unreadable},
+		{"a run list that is not JSON", func(e *devRunEnv, t *testing.T) []string {
+			e.writeRuns(t, "<html>not json</html>")
+			return nil
+		}, unreadable},
+		{"a run list that is not one complete page", func(e *devRunEnv, t *testing.T) []string {
+			e.writeRuns(t, `{"total_count":101,"workflow_runs":[]}`)
+			return nil
+		}, unreadable},
 		{"a run without a usable ID", otherRun("id", "x"), "no usable run ID"},
 		{"a run list that cannot be read", func(e *devRunEnv, t *testing.T) []string {
 			return []string{"FAKE_API_FAIL=1"}
 		}, "Could not list"},
-		{"no artifact", func(e *devRunEnv, t *testing.T) []string {
+		{"the only run without the artifact", func(e *devRunEnv, t *testing.T) []string {
+			e.setArtifacts(t, devRunID)
+			return nil
+		}, "Found 0 "},
+		{"an artifact that cannot be downloaded", func(e *devRunEnv, t *testing.T) []string {
 			return []string{"FAKE_DOWNLOAD_FAIL=1"}
 		}, "Could not download the artifact dev-image-digests-" + sha},
 		{"another manager digest", digests(func(d map[string]string) { d[imManager] = digestOf('d') }), notCandidate},
@@ -445,5 +552,38 @@ func TestPublishRequiresTheDevImagesRun(t *testing.T) {
 		check.Env["RELEASE_DEV_IMAGES_RUN"] != "${{ needs.release-commit.outputs.dev-images-run }}" ||
 		!strings.Contains(check.Run, `[ "$VERIFY_DEV_IMAGES_RUN" != "$RELEASE_DEV_IMAGES_RUN" ]`) {
 		t.Error("publish-production does not require verify and release-commit to name the same dev-images.yml run")
+	}
+
+	// The step as the runner runs it, up to the run comparison: the
+	// digests and mode pass, so only the run IDs decide. With equal IDs it
+	// goes on to the archive check, which fails here for want of archives.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "skopeo"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const sameRun = "did not both tie the candidate digests to the same dev-images.yml run"
+	for _, c := range []struct {
+		verify, release string
+		refused         bool
+	}{
+		{"46821764494", "46821764494", false},
+		{"46821764494", "46821764495", true},
+		{"", "", true},
+		{"46821764494", "", true},
+		{"", "46821764494", true},
+		{"0", "0", true},
+		{"x", "x", true},
+	} {
+		code, out := runStepWithPath(t, bin, check.Run, "RUNNER_TEMP="+t.TempDir(),
+			"MANAGER_DIGEST="+digestOf('a'), "IM_DIGEST="+digestOf('b'),
+			"CANDIDATE_MANAGER_DIGEST="+digestOf('a'), "CANDIDATE_IM_DIGEST="+digestOf('b'),
+			"VERIFY_MODE=promote", "VERIFY_RELEASE_COMMIT=true",
+			"VERIFY_DEV_IMAGES_RUN="+c.verify, "RELEASE_DEV_IMAGES_RUN="+c.release,
+			"MANAGER_ARCHIVE="+strings.Repeat("1", 64), "IM_ARCHIVE="+strings.Repeat("2", 64),
+			"CHECKER_SHA256="+strings.Repeat("3", 64))
+		if code == 0 || strings.Contains(out, sameRun) != c.refused {
+			t.Errorf("verify run %q, release-commit run %q: exit %d, refused %t; want refused %t\n%s",
+				c.verify, c.release, code, strings.Contains(out, sameRun), c.refused, out)
+		}
 	}
 }

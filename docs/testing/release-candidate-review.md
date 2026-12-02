@@ -42,7 +42,8 @@ merge commit of the release PR (maintainer decision of 2026-12-02 UTC on
 `dev-images.yml` run on `main` for that commit, and that run's URL; never
 read them from the registry, where another workflow could have pushed the
 tag first. If that run failed, or found the tag already present, there is
-no candidate. Publication copies exactly those digests and builds nothing
+no candidate. Never re-run that run once it succeeded: the rerun fails on
+the existing tags and the commit loses its candidate. Publication copies exactly those digests and builds nothing
 (promote mode, described in
 [release-version-check.md](release-version-check.md#promote-mode-the-candidate-images-copied-by-digest)),
 and refuses digests that the run's `dev-image-digests-<sha>` artifact does
