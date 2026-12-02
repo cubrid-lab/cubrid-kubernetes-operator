@@ -2683,7 +2683,9 @@ is refused before anything is done.
   (endpoint and the copied `object-storage` Secret) in the members'
   environment; the `CubridBackup` names only the bucket and the prefix.
 - `-backup-limit` (default 15 minutes) is the value of `backup_limit` for
-  this run. The scenario contract leaves `backup_limit` unset.
+  this run. The scenario contract's VM-lab value is 15 minutes, and 40
+  minutes in the operation-store-loss lane ([VM-lab limits chosen without a baseline](scenario-contract.md#vm-lab-limits-chosen-without-a-baseline)); a
+  v0.1 candidate counts a run only with that value.
 - `-object-store-service` is the object store's Service. It must be the
   Service the cluster's `spec.objectStorage` endpoint (`-seed-endpoint`)
   names: `<service>.<namespace>`, with `.svc` or `.svc.cluster.local` or
@@ -3055,8 +3057,9 @@ is done: a run takes one lane.
 - `-backup-limit` bounds this variant too: from the return of the request
   until the reading that saw `Failed`.
 - `-backup-denied-ready-limit` bounds the variant's own cluster from its
-  creation until it is `Ready`. It is the run's bound, not the contract's,
-  and is refused without `-backup-denied-credentials`.
+  creation until it is `Ready`. The contract's VM-lab value is 15 minutes
+  ([VM-lab limits chosen without a baseline](scenario-contract.md#vm-lab-limits-chosen-without-a-baseline)). It is
+  refused without `-backup-denied-credentials`.
 - The fault check reaches the store through `-object-store-service`, while
   the member uploads to the cluster's `spec.objectStorage` endpoint. As in
   S11 `complete`, the run assumes they are the same store and refuses a
@@ -3321,8 +3324,9 @@ lane.
   until the reading that saw `Failed`. The upload is slowed on purpose (see
   below), so the backup takes minutes, not seconds.
 - `-backup-interrupted-ready-limit` bounds the variant's own cluster from its
-  creation until it is `Ready`. It is the run's bound, not the contract's,
-  and is refused without `-backup-interrupted-upload`.
+  creation until it is `Ready`. The contract's VM-lab value is 15 minutes
+  ([VM-lab limits chosen without a baseline](scenario-contract.md#vm-lab-limits-chosen-without-a-baseline)). It is
+  refused without `-backup-interrupted-upload`.
 - `-timeout` must also cover a new standalone cluster, a `backupdb` on its
   member, the slowed upload up to the cut, `-backup-interrupted-ready-limit`
   and `-backup-limit`.
@@ -3790,8 +3794,9 @@ lab-only.
 - `-backup-instance-manager-restart-ready-limit` bounds the variant's own
   cluster twice: from its creation until it is `Ready`, and from the kill
   until the member's container runs again and the cluster is `Ready` again.
-  It is the run's bound, not the contract's, and is refused without
-  `-backup-instance-manager-restart`.
+  The contract's VM-lab value is 15 minutes
+  ([VM-lab limits chosen without a baseline](scenario-contract.md#vm-lab-limits-chosen-without-a-baseline)). It is
+  refused without `-backup-instance-manager-restart`.
 - `-timeout` must also cover a new standalone cluster, a `backupdb` on its
   member, the slowed upload up to the kill, the member's restart and
   `-backup-limit`.
@@ -4268,9 +4273,10 @@ lab-only.
   that bound without saying so. The run records the limit it took.
 - `-backup-operation-store-loss-ready-limit` bounds the variant's own
   cluster from its creation until it is `Ready`, and from the kill until the
-  member's container runs again and the cluster is `Ready` again. It is the
-  run's bound, not the contract's, and is refused without
-  `-backup-operation-store-loss`.
+  member's container runs again and the cluster is `Ready` again. The
+  contract's VM-lab value is 15 minutes
+  ([VM-lab limits chosen without a baseline](scenario-contract.md#vm-lab-limits-chosen-without-a-baseline)). It is
+  refused without `-backup-operation-store-loss`.
 - `-timeout` must cover LAB01, S11 `complete`, a new standalone cluster,
   the slowed upload up to the fault, the member's restart and the 30-minute
   bound. `-timeout 100m` leaves room for all of them with `-backup-limit
@@ -4702,8 +4708,9 @@ requires LAB01, S11/complete and S12/exact. `-restore` without
 
 - `-restore-limit` (default 20 minutes) is the value of `restore_limit` for
   this run: from the return of the request that created the restored cluster
-  until the reading that saw it Ready. The scenario contract leaves
-  `restore_limit` unset.
+  until the reading that saw it Ready. The scenario contract's VM-lab value
+  is 20 minutes ([VM-lab limits chosen without a baseline](scenario-contract.md#vm-lab-limits-chosen-without-a-baseline)); a v0.1 candidate
+  counts a run only with that value.
 - `-timeout` must cover LAB01, `-backup-limit`, `-restore-limit` and the data
   checks; the default of 30 minutes may not.
 

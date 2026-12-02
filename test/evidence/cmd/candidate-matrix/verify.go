@@ -364,6 +364,9 @@ func verifyRun(c candidate, source run, dir string) verifiedRun {
 		if problem == "" && goEligible(result) {
 			problem = minimumProblem(root, actual, result)
 		}
+		if problem == "" && goEligible(result) {
+			problem = limitProblem(source.Level, source.Lane, result)
+		}
 		scope, verdict, reason := judgeV01(result, problem)
 		vr.results = append(vr.results, verifiedResult{run: source.ID, result: result, scope: scope,
 			verdict: verdict, reason: reason})

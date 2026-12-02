@@ -2669,7 +2669,9 @@ flowchart TD
 - **Limits:** `stable_period` and the applicable return/fencing
   barriers remain judged. Record the former 30 s `failover_limit`
   and `vm_return_limit` as measured fields where available; a numeric
-  S04 recovery-time bound is not in the v0.1 release claim.
+  S04 recovery-time bound is not in the v0.1 release claim. The recorded
+  `vm_return_limit` must still be the VM-lab value of
+  [Time limits](#time-limits-1), 10 minutes, for the candidate to count it.
 - **Implementation:** the Operator reads the taint for the release and runs
   the return-to-service barrier (#113; unit/envtest only, S04 not run). The
   installed harness (`test/installed/`) adds the taint once the fault is
@@ -3863,9 +3865,11 @@ Neither is mandatory. Until its contract is written here, a run reports it as
 
 ## Time limits
 
-A value is unset until its baseline measurement. This table is the only place
-the values are recorded. A value holds for the environment named with it; the
-VM lab gets its own values from its own baseline.
+A value is unset until its baseline measurement or a recorded choice. This
+table is the only place the values are recorded. A value holds for the
+environment named with it; the VM lab gets its own values from its own
+baseline, or from a choice recorded below ([VM-lab limits chosen without a
+baseline](#vm-lab-limits-chosen-without-a-baseline)).
 
 The values below are the defaults of the **current** Kind suite. The
 Nov 21 candidate scope decision above changes which observations are
@@ -3916,14 +3920,15 @@ measured; **unset** limits have neither a value nor a baseline.
 | `quarantined_failover_limit` | The same, for a master Pod whose termination the Operator cannot see confirmed: S03 `abrupt` and `abrupt-first-member` (deleted with `--force`) and S06 `absent-during-failover` (deleted while the Operator is absent). It is the write quarantine's availability cost (ADR-0005, section 8) | Kind on a GitHub-hosted runner: 6 minutes. VM lab: unset | Kind: measured, one run |
 | `stable_period` | How long SQL must keep succeeding before recovery is counted | 30 seconds | choice |
 | `rejoin_limit` | Member available again until it holds all rows as a slave; judges S09 `clean`, which the Kind suite records from each S03 variant, not S03 | Kind on a GitHub-hosted runner: 5 minutes, measured from the start of the fault. VM lab: unset | Kind: measured |
-| `vm_return_limit` | VM powered on until its member has rejoined | unset | unset |
+| `vm_return_limit` | VM powered on until its member has rejoined | VM lab: 10 minutes. Kind: unset | VM lab: choice ([maintainer decision of 2026-12-02](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7332933723)) |
 | `broker_recovery_limit` | Broker Pods killed until a new connection succeeds | Kind on a GitHub-hosted runner: 1 minute. VM lab: unset | Kind: measured |
-| `operator_resync_limit` | Operator started until status matches fresh observations | Kind on a GitHub-hosted runner: 2 minutes. VM lab: unset | Kind: measured |
+| `operator_resync_limit` | Operator started until status matches fresh observations | Kind on a GitHub-hosted runner: 2 minutes. VM lab: 2 minutes | Kind: measured. VM lab: choice ([maintainer decision of 2026-12-02](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7332933723)) |
 | `quarantine_limit` | Triggering observation until the managed `-rw` path actually closes; v0.1 requires measurement and no post-closure acknowledged write, not a numeric 30 s pass bound | VM lab: historical 30-second comparison. Kind: unset | VM lab: measured historical baseline; not a v0.1 numeric release gate |
 | `partition_duration` | How long the partition is held, at least | VM lab: 2 minutes. Kind: unset | VM lab: choice, checked against the measured holds |
 | `rebuild_limit` | Rebuild requested until the member holds all rows | Kind and VM lab: 5 minutes | choice ([maintainer decision of 2026-11-23](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7096254639), from one Kind run of 40.2 s to `Completed` and 48.9 s until every row was checked) |
-| `backup_limit` | Backup requested until `Completed` or `Failed` | unset | unset |
-| `restore_limit` | Recovery cluster created until `Ready` | unset | unset |
+| `backup_limit` | Backup requested until `Completed` or `Failed` | VM lab: 15 minutes; 40 minutes for the operation-store-loss lane (`lab-installed-ha-s11-operation-store-loss`, both of its S11 results). Kind: unset | VM lab: choice ([maintainer decision of 2026-12-02](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7332933723)) |
+| `readyLimit` | An S11 variant's own standalone cluster created until `Ready`, and, where the variant restarts or replaces its member, the fault until the cluster is `Ready` again | VM lab: 15 minutes. Kind: unset | VM lab: choice ([maintainer decision of 2026-12-02](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7332933723)) |
+| `restore_limit` | Recovery cluster created until `Ready` | VM lab: 20 minutes. Kind: unset | VM lab: choice ([maintainer decision of 2026-12-02](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7332933723)) |
 | `delete_limit` | Cluster deleted until its resources are gone | Kind on a GitHub-hosted runner: 1 minute. VM lab: unset | Kind: measured |
 | `drain_limit` | Drain issued until it finishes or is refused | VM lab: 1 minute. Kind: unset (no multi-node Kind cluster) | VM lab: measured |
 
@@ -3934,6 +3939,43 @@ unless a set limit was exceeded, in which case the scenario fails. A missing
 measurement against a set limit produces `measurement_missing` when
 no limit is unset. S00 records both limits and the resulting
 `timeLimitVerdict` in `summary.json` (#292).
+
+### VM-lab limits chosen without a baseline
+
+Five VM-lab limits are choices, not measurements
+([maintainer decision of 2026-12-02](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7332933723) on #126,
+item 8). Each is the value the installed-Operator HA command
+(`test/installed/cmd/ha/main.go`) has used as its default since the step
+was added. [Baselines](#baselines) holds no VM-lab measurement of these
+times:
+
+| Limit | VM-lab value | Flag of the command | In use since |
+|---|---|---|---|
+| `backup_limit` | 15 minutes | `-backup-limit`, default 15 minutes | S11 `complete`, #566 (2026-10-25) |
+| `backup_limit` in the operation-store-loss lane | 40 minutes | `-backup-limit`; the variant refuses less than 35 minutes and has no default of its own | S11 `operation-store-loss`, #640 (2026-10-30), whose documented run uses `-backup-limit 40m`: the Operator's 30-minute wait for a lost operation record, 5 minutes for the upload, the restart and the Operator's polls, and room for a slow restart |
+| `readyLimit` | 15 minutes | `-backup-<variant>-ready-limit`, default 15 minutes each | S11 `denied-credentials`, #631 (2026-10-29), then each later S11 variant on its own cluster |
+| `restore_limit` | 20 minutes | `-restore-limit`, default 20 minutes | S12 `exact`, #568 (2026-10-25) |
+| `vm_return_limit` | 10 minutes | `-vm-return-limit`, default 10 minutes | S04 `power-off`, #655 (2026-11-03); one recorded run measured `vmReturnWithin` 40.8 s (#546, 2026-11-24) |
+| `operator_resync_limit` | 2 minutes | `-resync-limit`, default 2 minutes | S06 `restart`, #562 (2026-10-24); the same value as the Kind baseline below, which measured at most 20.3 s; also S11 and S12 `operator-restart` |
+
+The operation-store-loss lane runs S11 `complete` and S11
+`operation-store-loss` under one `-backup-limit`, so both of its results
+record 40 minutes; S11 `complete` in any other lane records 15 minutes.
+
+For a v0.1 candidate, the release-candidate verifier
+(`test/evidence/cmd/candidate-matrix`, `limitProblem`) requires of every
+VM-lab result that could count as Go that each of these limits its runner
+records is in its `limits` and equals the value above. A limit that is
+missing, `0`, `unset`, not a duration, or any other value, higher or lower,
+makes that result No-Go: a run judged by another bound shows nothing about
+this one. The verifier does not judge the measurement against the limit;
+a measurement over it, or one not taken, is the runner's raw `fail` or
+`blocked`, which is No-Go already. The S11 variants `denied-credentials`,
+`signature-mismatch` and `interrupted-upload` keep their ready limit only
+in their `record.json`, not in `summary.json`, so the verifier cannot check
+it there; their `backup_limit` is checked. Change these values, the
+verifier's `vmLabLimits` and the table above together; a test compares
+them.
 
 ### Baselines
 
