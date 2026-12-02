@@ -174,3 +174,76 @@ Not covered:
   unavailable.
 - Network partitions (S07), and replication lag followed by repeated failures
   (S08).
+
+## Monitoring rule for v0.1
+
+The maintainer approved this rule on 2026-12-02 UTC (#126, item 14 of the
+decision record, for #546 and #92). It governs how a fault run's monitoring
+signals are judged for v0.1. It changes no Condition, metric, observer rule
+or verdict.
+
+**Each Condition is judged by its documented meaning.** The meaning is the
+one in [observability](../observability.md#conditions), not a rule that
+every Condition must leave `True` while something is wrong. Two Conditions
+can therefore stay `True` during an outage and still be correct:
+- `Ready` stays with the members for up to 60 seconds while the primary is
+  not resolved (`PrimaryUnresolved`, #716). A write quarantine ends it at
+  once.
+- `ReplicationHealthy` judges only the slaves whose applier was read. It
+  does not depend on the primary.
+
+A Condition whose value departs from its documented meaning is a finding of
+the run, with the time and the reading that show it.
+
+**The aggregate must never be healthy in an unsafe state.** No tick may be
+`healthy` while either of these holds:
+- the primary is unresolved, or more than one master is observed;
+- replication is stalled.
+
+The tick rule above gives this: a `healthy` tick needs all five Conditions
+`True` with fresh gauges. `PrimaryResolved` is `True` only with exactly one
+master, and `ReplicationHealthy` is `False` while an applier is stalled.
+`TestJudgeIsNotHealthyWhileReadyAndReplicationStayTrue` and
+`TestJudgeHealthyOnlyWithFreshStatusAndMeasuredMetrics` in
+`test/observer/observer_test.go` pin it. A `healthy` tick inside an interval
+in which the fault timeline or the role readings show no primary, two
+masters or a stalled applier fails the review below, whatever
+`observer.json` says.
+
+**Manual review on three candidate runs.** For v0.1 the observer runs beside
+three runs of the release candidate, from a host outside the faulted VM:
+- the master's VM power-off ([S04 power-off](installed-ha.md#s04-power-off));
+- the Operator restart ([S06 restart](installed-ha.md#s06-restart));
+- one network partition run ([S07](installed-ha.md#s07-network-partition)).
+
+For each of the three runs, a written review compares the observer's
+`samples.jsonl` with the run's SQL history (`LAB01/history.jsonl`) and its
+fault timeline (`timeline.jsonl` and the role readings of the lane). The
+review states:
+1. The run, the candidate commit, the observer's `observer.json` verdict and
+   its number of contradictions. It also states the clock the two records
+   use: the same host, or the offset between the hosts.
+2. Each interval in which the timeline shows the primary unresolved, two
+   masters or a stalled applier, and that no tick in it was `healthy`.
+3. Each transition of the five Conditions, with its time, read against its
+   documented meaning, and every departure from that meaning.
+4. When writes through `-rw` were acknowledged again, and when the first
+   `healthy` tick after the fault came. A recovery is visible only if
+   healthy ticks return after the writes resume.
+
+The review is posted on #546 and links the raw evidence. A run without the
+observer, without its timeline or SQL history, or whose ticks cannot be
+placed on the timeline, leaves that run's review blocked, not passed.
+
+**The historical result stays failed.** The external-observer run of
+2026-11-22 UTC on #546 checked one blanket assertion: no healthy `Ready`,
+`HAReady`, `PrimaryResolved`, `RoutingReady` or `ReplicationHealthy` while
+the primary is down or unresolved. That assertion failed as worded, because
+`Ready` stayed `True` for 16 s and `ReplicationHealthy` throughout. It stays
+recorded as failed. This rule does not judge that run again.
+
+**This rule accepts more than a reading of each Condition on its own.**
+Under such a reading, each of the five Conditions would have to leave `True`
+during the fault. Under this rule, `Ready` or `ReplicationHealthy` may stay
+`True` there as their documented meaning allows. Only the aggregate tick and
+the documented meanings are judged.
