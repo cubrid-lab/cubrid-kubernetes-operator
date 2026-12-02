@@ -295,6 +295,11 @@ func TestVerifierDoesNotRequireWhatTheContractLetsBeMissing(t *testing.T) {
 	for _, run := range manifest.Runs {
 		for _, sc := range run.Scenarios {
 			for _, file := range sc.Evidence {
+				// No result needs cluster snapshots, but a Kind run needs the
+				// Pod snapshots its image check reads (podImageProblem).
+				if run.Level == evidence.LevelKind && file == snapshotIndex {
+					continue
+				}
 				for _, optional := range []string{"logs/index.json", "cluster/index.json", "manager-memory.txt",
 					"recovery-observations.json"} {
 					if strings.HasSuffix(file, optional) {

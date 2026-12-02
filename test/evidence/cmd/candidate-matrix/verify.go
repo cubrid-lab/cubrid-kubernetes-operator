@@ -322,7 +322,7 @@ func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, 
 	for _, vr := range runs {
 		check := "MATCHING CANDIDATE"
 		if vr.problem != "" {
-			check = "NO-GO: " + vr.problem
+			check = "NO-GO: " + cell(vr.problem)
 		}
 		fmt.Fprintf(&report, "| %s | %s | %s | %s |\n", vr.source.ID, vr.source.Level, vr.source.Lane, check)
 	}
@@ -414,6 +414,9 @@ func verifyRun(c candidate, source run, dir string) verifiedRun {
 				vr.problem = "indexed file " + file.Path + ": " + status
 			}
 		}
+	}
+	if vr.problem == "" && source.Level == evidence.LevelKind {
+		vr.problem = podImageProblem(root, c, source.Files)
 	}
 	for _, result := range actual.Results {
 		problem := vr.problem
@@ -542,7 +545,7 @@ func runProblem(c candidate, source run, actual evidence.RecordedRun, junitStatu
 	case !imagePattern.MatchString(env.Operator) || !imagePattern.MatchString(env.CUBRID):
 		return "the image digests are not recorded"
 	case !sameImages(env.images, c.images):
-		return "the image digests are not the candidate's"
+		return "the image digests are not the candidate's: " + imageDifference(env.images, c.images)
 	}
 	return ""
 }

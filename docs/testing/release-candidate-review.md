@@ -197,13 +197,17 @@ into the bundles. The rules, failing closed:
   every file the index lists or archives must be present, non-empty and
   match its SHA-256 digest. The run must have finished, belong to a
   registered lane (not `kind-filtered`), and record the candidate's full
-  commit and both image digests. A run records each image either as a bare
-  `sha256:<64 lowercase hex>` (Kind) or as the Pod image ID
-  `<registry/repository>@sha256:<64 lowercase hex>` (installed VM-lab runs);
-  a tag, a missing or short digest, uppercase, text after the hex or a
-  second `@` records no digest. The candidate's digests stay bare, and the
-  verifier compares only the digest part with them: the repository is not
-  compared, because the digest alone identifies the image content. The
+  commit and both image digests. A run records each image either as the Pod
+  image ID `<registry/repository>@sha256:<64 lowercase hex>` (installed
+  VM-lab runs, and Kind runs on the candidate images of section 1) or as a
+  bare `sha256:<64 lowercase hex>` (a Kind run on locally built images,
+  which records the local image ID and so never matches a registry
+  digest); a tag, a missing or short digest, uppercase, text after the hex
+  or a second `@` records no digest. The candidate's digests stay bare, and
+  the verifier compares only the digest part with them: the repository is
+  not compared, because the digest alone identifies the image content. A
+  refusal names the image that differs, manager or Instance Manager, with
+  the expected and the recorded digest. The
   index `environment` still repeats `summary.json` verbatim. It must have
   passed its lane, or every
   problem it or the evidence reader records must belong to a result the
@@ -211,6 +215,20 @@ into the bundles. The rules, failing closed:
   the evidence, a step without its label or a suite deadline, blocks the
   run. A run that fails any of these makes the candidate No-Go and
   qualifies none of its results.
+- A Kind run's image digests are also checked against what ran, because
+  `summary.json` and the index could be rewritten together. Every Pod
+  snapshot an indexed `<scenario>/cluster/index.json` names
+  (`operator-pods.json`, `pods.json`) must be in the bundle. In it, the
+  `manager` container of each Operator Pod must report the candidate's
+  manager digest, and every container of each database Pod the candidate's
+  Instance Manager digest, as the digest part of its `imageID`. A container
+  that had not started when the snapshot was taken reports no image ID and
+  is skipped; one that had started and reports none, or reports another
+  form, is No-Go. The run must show at least one started container of each
+  image. These snapshots are not themselves indexed by digest, so a bundle
+  rewritten together with them is still detected only by comparing the
+  bundle with its Actions artifact digest. VM-lab runs are not checked
+  this way.
 - A required variant is every registered result, at the Kind and VM-lab
   levels, of S00–S07 and S10–S15 whose v0.1 scope is must-pass or
   must-measure. It is Go only when it has at least one record and every
@@ -227,7 +245,8 @@ into the bundles. The rules, failing closed:
   `timeline.jsonl` line (and on Kind every `history.jsonl` line) timed
   within the run. A missing, malformed, truncated or stale file is No-Go,
   named in the reason. Logs, cluster snapshots, the manager's memory and
-  the optional files are not required. Any other record keeps its raw
+  the optional files are not required of a result, though a Kind run needs
+  its Pod snapshots for the image check above. Any other record keeps its raw
   verdict as its reason.
 - A must-measure record (S03 `graceful`, S04 `power-off`, the S07
   variants) must also record a confirmed fault and every measurement its

@@ -878,6 +878,9 @@ func buildCandidate(t *testing.T, mutate func([]evidence.Summary)) (string, inde
 		for j := range runs[i].Scenarios {
 			sc := &runs[i].Scenarios[j]
 			sc.Evidence = append([]string{sc.Name() + "/evidence.txt"}, minimumOf(t, runs[i], *sc)...)
+			if env.Level == evidence.LevelKind && sc.Name() == snapshotScenario {
+				sc.Evidence = append(sc.Evidence, snapshotIndex)
+			}
 		}
 	}
 	if mutate != nil {
@@ -890,6 +893,10 @@ func buildCandidate(t *testing.T, mutate func([]evidence.Summary)) (string, inde
 		dir := filepath.Join(root, rec.RunID)
 		for _, sc := range rec.Scenarios {
 			for _, path := range sc.Evidence {
+				if path == snapshotIndex {
+					writePodSnapshots(t, dir)
+					continue
+				}
 				writeFile(t, dir, path, syntheticEvidence(rec, sc, path))
 			}
 		}
