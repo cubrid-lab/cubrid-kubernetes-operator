@@ -106,8 +106,8 @@ func TestCandidateMatrixRejectsOtherReleaseSources(t *testing.T) {
 			changed := source
 			changed.Files = append([]indexedFile(nil), source.Files...)
 			change(&changed)
-			manifest := index{Version: "1", CreatedAt: source.StartedAt,
-				Candidate: candidate(source.Environment), Runs: []run{changed}}
+			manifest := index{Version: indexVersion, CreatedAt: source.StartedAt,
+				Candidate: candidateOf(source.Environment), Runs: []run{changed}}
 			path := filepath.Join(t.TempDir(), "index.json")
 			writeJSON(t, path, manifest)
 			var buf bytes.Buffer
@@ -117,7 +117,7 @@ func TestCandidateMatrixRejectsOtherReleaseSources(t *testing.T) {
 		})
 	}
 	// The same bundle with the exact prefix is read.
-	manifest := index{Version: "1", CreatedAt: source.StartedAt, Candidate: candidate(source.Environment),
+	manifest := index{Version: indexVersion, CreatedAt: source.StartedAt, Candidate: candidateOf(source.Environment),
 		Runs: []run{source}}
 	manifest.Runs[0].Source = good
 	path := filepath.Join(t.TempDir(), "index.json")

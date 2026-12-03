@@ -36,6 +36,7 @@ const (
 	candidateCommit    = "cccccccccccccccccccccccccccccccccccccccc"
 	candidateOperator  = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
 	candidateCUBRID    = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+	candidateWorkload  = "sha256:6666666666666666666666666666666666666666666666666666666666666666"
 	kindRunID          = "candidate-kind-run"
 	powerOffRunID      = "candidate-vm-power-off-run"
 	vmRunID            = "candidate-vm-run"
@@ -887,8 +888,9 @@ func buildCandidate(t *testing.T, mutate func([]evidence.Summary)) (string, inde
 		mutate(runs)
 	}
 	root := t.TempDir()
-	manifest := index{Version: "1", CreatedAt: runs[0].StartedAt,
-		Candidate: candidate{Commit: candidateCommit, images: images{candidateOperator, candidateCUBRID}}}
+	manifest := index{Version: indexVersion, CreatedAt: runs[0].StartedAt,
+		Candidate: candidate{Commit: candidateCommit, images: images{candidateOperator, candidateCUBRID},
+			Workload: candidateWorkload}}
 	for _, rec := range runs {
 		dir := filepath.Join(root, rec.RunID)
 		for _, sc := range rec.Scenarios {
@@ -923,6 +925,8 @@ func minimumOf(t *testing.T, rec evidence.Summary, sc evidence.Scenario) []strin
 // graceful-stop variant's followed log is a raw log cut inside its last line.
 func syntheticEvidence(rec evidence.Summary, sc evidence.Scenario, path string) []byte {
 	switch {
+	case rec.Environment.Level == evidence.LevelVMLab && (path == haRecordPath || path == smokeRecordPath):
+		return labRecordJSON(rec.Lane, rec.Environment.OperatorImageDigest, rec.Environment.CubridImageDigest, nil)
 	case filepath.Base(path) == memberLog:
 		return []byte("2026-12-10 01:10:00 backupdb: started\nOperation fai")
 	case filepath.Ext(path) == ".json":

@@ -34,8 +34,8 @@ const sourceURL = "https://github.com/cubrid-lab/cubrid-kubernetes-operator/acti
 func TestCandidateMatrix(t *testing.T) {
 	root := t.TempDir()
 	source, rec := fixture(t, root)
-	proposed := candidate(source.Environment)
-	manifest := index{Version: "1", CreatedAt: source.StartedAt, Candidate: proposed, Runs: []run{source}}
+	proposed := candidateOf(source.Environment)
+	manifest := index{Version: indexVersion, CreatedAt: source.StartedAt, Candidate: proposed, Runs: []run{source}}
 	path := filepath.Join(root, "index.json")
 	writeJSON(t, path, manifest)
 	var buf bytes.Buffer
@@ -96,8 +96,8 @@ func TestCandidateMatrixSeparatesRunStatusFromVerdicts(t *testing.T) {
 func TestCandidateMatrixRejectsUnsafeSources(t *testing.T) {
 	root := t.TempDir()
 	source, _ := fixture(t, root)
-	manifest := index{Version: "1", CreatedAt: source.StartedAt,
-		Candidate: candidate(source.Environment), Runs: []run{source}}
+	manifest := index{Version: indexVersion, CreatedAt: source.StartedAt,
+		Candidate: candidateOf(source.Environment), Runs: []run{source}}
 	path := filepath.Join(root, "index.json")
 	for _, url := range []string{sourceURL + "?token=secret", "https://private.example/runs/1",
 		"https://user:secret@github.com/runs/1", sourceURL + "#private"} {
@@ -174,4 +174,10 @@ func writeJSON(t *testing.T, path string, value any) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Dir(path), filepath.Base(path), data)
+}
+
+// candidateOf is the candidate a run's environment names, with the workload
+// client digest the index of version 2 carries.
+func candidateOf(env runEnvironment) candidate {
+	return candidate{Commit: env.Commit, images: env.images, Workload: "sha256:" + strings.Repeat("6", 64)}
 }

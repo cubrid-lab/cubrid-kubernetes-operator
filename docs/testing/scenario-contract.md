@@ -1906,12 +1906,13 @@ or a new run gets a new index, and the files it refers to are never rewritten.
 
 ```json
 {
-  "indexVersion": "1",
+  "indexVersion": "2",
   "createdAt": "2026-11-30T09:00:00Z",
   "candidate": {
     "commit": "<the 40-character commit of the candidate>",
     "operatorImageDigest": "sha256:<digest>",
-    "cubridImageDigest": "sha256:<digest>"
+    "cubridImageDigest": "sha256:<digest>",
+    "workloadImageDigest": "sha256:<digest>"
   },
   "runs": [
     {
@@ -1947,6 +1948,16 @@ or a new run gets a new index, and the files it refers to are never rewritten.
 }
 ```
 
+- **`indexVersion`** is `2`. Version 2 added `candidate.workloadImageDigest`,
+  the digest of the test-only SQL workload client image that the VM-lab runs
+  are given (`-workload-image`), which the verifier compares with the one each
+  VM-lab run's record holds. The verifier reads only version 2 and refuses
+  version 1 by name: an index is never edited, and reading a version 1 index
+  as version 2 would skip that comparison. A candidate whose index is of
+  version 1 gets a new index of version 2, with the same runs. No per-bundle
+  digest field was added. The matrix generator reads the same index, so it
+  also requires `workloadImageDigest`, even for an index that holds only Kind
+  runs.
 - **`candidate`** is what is being decided on. **`environment`** is what the run
   observed, copied from `summary.json`. The two are kept apart so that a run of
   another candidate shows as one; `unknown` stays `unknown` and matches nothing.

@@ -24,7 +24,8 @@ import (
 )
 
 // harnessBuild is what the running command's build information says of the
-// source it was built from. It is recorded only: no verdict reads it. A value
+// source it was built from. No verdict of the run reads it; the release
+// candidate verifier compares it with the candidate's commit. A value
 // the build information does not hold is unknown, as under go test, go run or
 // -buildvcs=false; the -commit flag declares the installed Operator's commit
 // and does not stand in for it.

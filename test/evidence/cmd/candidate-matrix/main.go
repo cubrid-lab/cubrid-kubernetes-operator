@@ -36,19 +36,27 @@ import (
 )
 
 const (
-	summaryPath = "summary.json"
-	junitPath   = "junit.xml"
-	missing     = "MISSING EVIDENCE"
+	// indexVersion is the version of the release evidence index this command
+	// reads. Version 2 added candidate.workloadImageDigest.
+	indexVersion = "2"
+	summaryPath  = "summary.json"
+	junitPath    = "junit.xml"
+	missing      = "MISSING EVIDENCE"
 )
+
+const repoComponent = `[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*`
 
 var (
 	commitPattern = regexp.MustCompile("^[a-f0-9]{40}$")
 	digestPattern = regexp.MustCompile("^sha256:[a-f0-9]{64}$")
 	// A recorded image is the bare digest or the Pod imageID form
-	// "<registry/repository>@sha256:<hex>"; the repository needs a path and
-	// is never compared, only the digest after the @ is.
-	imagePattern = regexp.MustCompile("^(?:[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?::[0-9]+)?" +
-		"(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+@)?(sha256:[a-f0-9]{64})$")
+	// "<repository>@sha256:<hex>"; the repository is never compared, only the
+	// digest after the @ is. The repository grammar is the one the harness
+	// accepts for a digest pin (evidence.ValidDigestImage): an optional
+	// registry with a port, then one or more path components, so a pin
+	// without a path is read as well. A tag is no digest.
+	imagePattern = regexp.MustCompile("^(?:(?:[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]+)?/)?" + repoComponent +
+		"(?:/" + repoComponent + ")*@)?(sha256:[a-f0-9]{64})$")
 	hashPattern   = regexp.MustCompile("^[a-f0-9]{64}$")
 	namePattern   = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 	sourcePattern = regexp.MustCompile(
@@ -67,9 +75,15 @@ type images struct {
 	CUBRID   string `json:"cubridImageDigest"`
 }
 
+// candidate is what the index asks the verifier to judge: the commit and the
+// digests of the manager and Instance Manager images, and the SQL workload
+// client image the VM-lab runs used (index version 2).
 type candidate struct {
 	Commit string `json:"commit"`
 	images
+	// Workload is the digest of the SQL workload client image, which every
+	// VM-lab run of the installed HA command is given by digest.
+	Workload string `json:"workloadImageDigest"`
 }
 
 type runEnvironment struct {
@@ -146,8 +160,10 @@ func generate(out io.Writer, indexPath, runRoot string) error {
 	}
 	var matrix strings.Builder
 	fmt.Fprintf(&matrix, "# Candidate evidence matrix\n\n"+
-		"- Candidate commit: `%s`\n- Operator image: `%s`\n- CUBRID image: `%s`\n\n",
-		manifest.Candidate.Commit, manifest.Candidate.Operator, manifest.Candidate.CUBRID)
+		"- Candidate commit: `%s`\n- Operator image: `%s`\n- CUBRID image: `%s`\n"+
+		"- Workload client image: `%s`\n\n",
+		manifest.Candidate.Commit, manifest.Candidate.Operator, manifest.Candidate.CUBRID,
+		manifest.Candidate.Workload)
 	matrix.WriteString("Run identities come from the index. Raw and judged verdicts stay unchanged. " +
 		"The v0.1 scope column classifies requirements; it is not a release acceptance verdict. " +
 		"Measured results always need independent SQL/safety review. A missing or failed " +
@@ -188,13 +204,21 @@ func readIndex(path string) (index, error) {
 	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
 		return index{}, errors.New("release evidence index must contain one JSON object")
 	}
-	if manifest.Version != "1" || manifest.CreatedAt.IsZero() || len(manifest.Runs) == 0 {
-		return index{}, errors.New("index version 1, creation time and at least one run are required")
+	if manifest.Version == "1" {
+		// An index is never edited. Version 1 has no workload client digest, so
+		// reading it as version 2 would skip the check that digest drives.
+		return index{}, errors.New("index version 1 carries no workload client image digest: " +
+			"write a new index of version 2 for the candidate")
+	}
+	if manifest.Version != indexVersion || manifest.CreatedAt.IsZero() || len(manifest.Runs) == 0 {
+		return index{}, errors.New("index version " + indexVersion + ", creation time and at least one run " +
+			"are required")
 	}
 	c := manifest.Candidate
 	if !commitPattern.MatchString(c.Commit) || !digestPattern.MatchString(c.Operator) ||
-		!digestPattern.MatchString(c.CUBRID) {
-		return index{}, errors.New("the candidate must specify a full commit and both image digests")
+		!digestPattern.MatchString(c.CUBRID) || !digestPattern.MatchString(c.Workload) {
+		return index{}, errors.New("the candidate must specify a full commit and the manager, " +
+			"Instance Manager and workload client image digests")
 	}
 	seen := map[string]bool{}
 	for i, source := range manifest.Runs {
