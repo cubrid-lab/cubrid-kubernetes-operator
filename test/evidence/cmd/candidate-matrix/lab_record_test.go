@@ -28,6 +28,7 @@ import (
 const (
 	workloadRepository = "ghcr.io/cubrid-lab/cubrid-kubernetes-operator/workload-client@"
 	otherWorkload      = "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+	notSamePods        = "not the same Pods"
 	labRunCheck        = "| " + powerOffRunID + " | vm-lab | lab-installed-ha-s04 | NO-GO: "
 )
 
@@ -167,13 +168,13 @@ func TestVerifierRefusesALabRecordThatDiffersFromTheCandidate(t *testing.T) {
 		}, "twice, or in two cases"},
 		"members after that are other Pods": {func(r map[string]any) {
 			r["membersAfter"].([]any)[2].(map[string]any)["pod"] = "hab-9"
-		}, "not the same Pods"},
+		}, notSamePods},
 		"members after that miss a Pod": {func(r map[string]any) {
 			r["membersAfter"] = r["membersAfter"].([]any)[:2]
-		}, "not the same Pods"},
+		}, notSamePods},
 		"a member replaced under the same name": {func(r map[string]any) {
 			r["membersAfter"].([]any)[0].(map[string]any)["uid"] = "u-replaced"
-		}, "not the same Pods"},
+		}, notSamePods},
 		"a member without an image ID": {func(r map[string]any) {
 			r["members"].([]any)[1].(map[string]any)["imageID"] = ""
 		}, "Pod hab-1 with no image ID"},
@@ -320,7 +321,7 @@ func TestVerifierJudgesARunWithoutAGoResultByItsResults(t *testing.T) {
 	root, manifest := buildCandidate(t, nil)
 	manifest.Runs = append(manifest.Runs, addAttempt(t, root, refusedBeforeAnything))
 	out := requireNoGo(t, root, manifest, powerOffKey, refusedRunID+": "+judgedBlocked)
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		if strings.Contains(line, refusedRunID) && strings.Contains(line, haRecordPath) {
 			t.Errorf("the refused attempt is judged by a missing record: %s", line)
 		}
