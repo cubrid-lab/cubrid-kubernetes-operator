@@ -17,6 +17,7 @@ limitations under the License.
 package soak
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -222,5 +223,63 @@ func TestEvaluateMergesNodePressureIntoIntervals(t *testing.T) {
 	}
 	if !slices.Equal(e.Pressure, want) {
 		t.Fatalf("Evaluate() pressure = %+v, want %+v", e.Pressure, want)
+	}
+}
+
+// A line with a start but no finish, or a finish before its start, cannot be a
+// reading that finished, so it must not supply coverage of the window.
+func TestEvaluateDoesNotCountASampleWithoutAConsistentFinish(t *testing.T) {
+	invalid := map[string]func(at time.Time) Sample{
+		"no finishedAt":      func(at time.Time) Sample { return Sample{At: at} },
+		"finish before at":   func(at time.Time) Sample { return Sample{At: at, FinishedAt: at.Add(-time.Second)} },
+		"no at, with finish": func(at time.Time) Sample { return Sample{FinishedAt: at} },
+	}
+	for name, mk := range invalid {
+		t.Run(name, func(t *testing.T) {
+			var samples []Sample
+			for m := 0; m <= 10; m++ {
+				samples = append(samples, mk(minute(m, 0)))
+			}
+			e, err := Evaluate(samples, minute(0, 0), minute(10, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.Verdict != Blocked || e.CompleteSamples != 0 {
+				t.Fatalf("verdict %q with %d complete samples, want blocked with none", e.Verdict, e.CompleteSamples)
+			}
+		})
+	}
+	valid := complete(minute(0, 0))
+	if !valid.Complete() {
+		t.Fatal("a sample with a later finish and no errors must stay complete")
+	}
+	same := Sample{At: minute(0, 0), FinishedAt: minute(0, 0)}
+	if !same.Complete() {
+		t.Fatal("a finish equal to the start is consistent")
+	}
+}
+
+// The evaluation reports the longest spacing it saw, separately from the limit,
+// and always carries the restart and pressure lists, empty when none were found.
+func TestEvaluateReportsTheObservedLongestGapAndAlwaysListsRestartsAndPressure(t *testing.T) {
+	samples := []Sample{complete(minute(0, 0)), complete(minute(1, 0)), complete(minute(4, 30)), complete(minute(5, 0))}
+	e, err := Evaluate(samples, minute(0, 0), minute(5, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.MaxGapSeconds != MaxGap.Seconds() {
+		t.Fatalf("limit %v, want %v", e.MaxGapSeconds, MaxGap.Seconds())
+	}
+	if e.LongestGapSeconds != 210 {
+		t.Fatalf("longest gap %v, want 210", e.LongestGapSeconds)
+	}
+	raw, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"longestGapSeconds":210`, `"restarts":[]`, `"pressure":[]`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("output %s lacks %s", raw, want)
+		}
 	}
 }
