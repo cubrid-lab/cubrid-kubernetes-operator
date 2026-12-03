@@ -44,14 +44,19 @@ const (
 	missing      = "MISSING EVIDENCE"
 )
 
+const repoComponent = `[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*`
+
 var (
 	commitPattern = regexp.MustCompile("^[a-f0-9]{40}$")
 	digestPattern = regexp.MustCompile("^sha256:[a-f0-9]{64}$")
 	// A recorded image is the bare digest or the Pod imageID form
-	// "<registry/repository>@sha256:<hex>"; the repository needs a path and
-	// is never compared, only the digest after the @ is.
-	imagePattern = regexp.MustCompile("^(?:[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?::[0-9]+)?" +
-		"(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+@)?(sha256:[a-f0-9]{64})$")
+	// "<repository>@sha256:<hex>"; the repository is never compared, only the
+	// digest after the @ is. The repository grammar is the one the harness
+	// accepts for a digest pin (evidence.ValidDigestImage): an optional
+	// registry with a port, then one or more path components, so a pin
+	// without a path is read as well. A tag is no digest.
+	imagePattern = regexp.MustCompile("^(?:(?:[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]+)?/)?" + repoComponent +
+		"(?:/" + repoComponent + ")*@)?(sha256:[a-f0-9]{64})$")
 	hashPattern   = regexp.MustCompile("^[a-f0-9]{64}$")
 	namePattern   = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 	sourcePattern = regexp.MustCompile(

@@ -159,6 +159,21 @@ func TestVerifierRefusesALabRecordThatDiffersFromTheCandidate(t *testing.T) {
 		"another Instance Manager image on one member": {func(r map[string]any) {
 			r["membersAfter"].([]any)[2].(map[string]any)["imageID"] = instanceRepository + otherDigest
 		}, "Instance Manager image " + otherDigest + ", expected " + candidateCUBRID},
+		"a modified flag that is a JSON boolean": {func(r map[string]any) {
+			r["harnessBuild"].(map[string]any)["modified"] = false
+		}, "could not be read"},
+		"a key twice in different cases": {func(r map[string]any) {
+			r["harnessBuild"].(map[string]any)["Revision"] = candidateCommit
+		}, "twice, or in two cases"},
+		"members after that are other Pods": {func(r map[string]any) {
+			r["membersAfter"].([]any)[2].(map[string]any)["pod"] = "hab-9"
+		}, "not the same Pods"},
+		"members after that miss a Pod": {func(r map[string]any) {
+			r["membersAfter"] = r["membersAfter"].([]any)[:2]
+		}, "not the same Pods"},
+		"a member replaced under the same name": {func(r map[string]any) {
+			r["membersAfter"].([]any)[0].(map[string]any)["uid"] = "u-replaced"
+		}, "not the same Pods"},
 		"a member without an image ID": {func(r map[string]any) {
 			r["members"].([]any)[1].(map[string]any)["imageID"] = ""
 		}, "Pod hab-1 with no image ID"},
@@ -226,8 +241,11 @@ func TestVerifierChecksTheSmokeLaneRecord(t *testing.T) {
 	t.Run("the candidate's", func(t *testing.T) {
 		root, manifest := smoke(t, nil)
 		out, _ := runVerifier(t, root, manifest, v01Families)
-		if strings.Contains(out, "| "+powerOffRunID+" | vm-lab | lab-installed-smoke | NO-GO") {
+		if !strings.Contains(out, "| "+powerOffRunID+" | vm-lab | lab-installed-smoke | MATCHING CANDIDATE |") {
 			t.Fatalf("a smoke record of the candidate was refused:\n%s", out)
+		}
+		if row := recordedRow(t, out, "installed-standalone-sql-smoke"); !strings.Contains(row, "| GO |") {
+			t.Errorf("the smoke result of the candidate is not Go: %s", row)
 		}
 	})
 	t.Run("another database image", func(t *testing.T) {
@@ -238,6 +256,13 @@ func TestVerifierChecksTheSmokeLaneRecord(t *testing.T) {
 		want := smokeRecordPath + " records in database Pod standalone-0 on the Instance Manager image " + otherDigest
 		if !strings.Contains(out, want) {
 			t.Fatalf("another database image was not named:\n%s", out)
+		}
+	})
+	t.Run("no database observation", func(t *testing.T) {
+		root, manifest := smoke(t, func(r map[string]any) { delete(r, "database") })
+		out, _ := runVerifier(t, root, manifest, v01Families)
+		if !strings.Contains(out, smokeRecordPath+" holds no Instance Manager Pod observation in database") {
+			t.Fatalf("a smoke record without database was not refused:\n%s", out)
 		}
 	})
 	t.Run("a modified harness", func(t *testing.T) {
@@ -272,5 +297,48 @@ func TestIndexRequiresTheWorkloadClientDigest(t *testing.T) {
 	}
 	if _, err := readIndex(write(manifest)); err != nil {
 		t.Errorf("the index of the candidate was refused: %v", err)
+	}
+}
+
+// A key written twice in the record is refused, because the verifier and a
+// reader of the file could take different values.
+func TestVerifierRefusesADuplicateKeyInALabRecord(t *testing.T) {
+	root, manifest := buildCandidate(t, nil)
+	data := labRecordJSON("lab-installed-ha-s04", candidateOperator, candidateCUBRID, nil)
+	text := strings.Replace(string(data), `"modified": "false"`, `"modified": "true", "modified": "false"`, 1)
+	if text == string(data) {
+		t.Fatal("the record has no modified flag to repeat")
+	}
+	*indexEntry(t, &manifest, powerOffRunID, haRecordPath) =
+		writeFile(t, filepath.Join(root, powerOffRunID), haRecordPath, []byte(text))
+	requireRunNoGo(t, root, manifest, "twice, or in two cases")
+}
+
+// A run none of whose results could count as Go holds no record to check and
+// stays No-Go for its own result, with that reason and not a missing record.
+func TestVerifierJudgesARunWithoutAGoResultByItsResults(t *testing.T) {
+	root, manifest := buildCandidate(t, nil)
+	manifest.Runs = append(manifest.Runs, addAttempt(t, root, refusedBeforeAnything))
+	out := requireNoGo(t, root, manifest, powerOffKey, refusedRunID+": "+judgedBlocked)
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, refusedRunID) && strings.Contains(line, haRecordPath) {
+			t.Errorf("the refused attempt is judged by a missing record: %s", line)
+		}
+	}
+}
+
+// The workload client pin may name a repository of one component, as the
+// harness accepts it (evidence.ValidDigestImage); a tag is no pin.
+func TestImagePatternReadsWhatTheHarnessPins(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	for _, repository := range []string{"client", "ghcr.io/org/client", "localhost:5000/client",
+		"registry.example/a/b/c", "client:main", "ghcr.io/Org/client", "user:pw@host/client", "a//b", ""} {
+		image := repository + "@sha256:" + digest
+		if got, want := imagePattern.MatchString(image), evidence.ValidDigestImage(image); got != want {
+			t.Errorf("%q: the verifier reads it as %v, the harness as %v", image, got, want)
+		}
+	}
+	if imageDigest("client:main") != "" {
+		t.Error("a tag was read as a digest")
 	}
 }

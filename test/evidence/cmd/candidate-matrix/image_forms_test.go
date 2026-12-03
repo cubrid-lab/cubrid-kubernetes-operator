@@ -41,7 +41,8 @@ func TestVerifierBlocksMalformedOrOtherQualifiedImageDigests(t *testing.T) {
 		{"uppercase repository", "GHCR.io/Cubrid/manager@" + candidateOperator, unrecorded},
 		{"text after the hex", repo + "@" + candidateOperator + "extra", unrecorded},
 		{"two separators", repo + "@" + repo + "@" + candidateOperator, unrecorded},
-		{"no repository path", "manager@" + candidateOperator, unrecorded},
+		{"a tag and a digest", repo + ":v0.1.0@" + candidateOperator, unrecorded},
+		{"no repository path", "manager@" + candidateOperator + "x", unrecorded},
 		{"other digest", repo + "@sha256:" + strings.Repeat("5", 64), otherImages},
 	}
 	for _, tc := range tests {

@@ -17,9 +17,12 @@ limitations under the License.
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
 )
@@ -41,6 +44,7 @@ var smokeLanes = []string{"lab-installed-smoke", "lab-preallocated-component-smo
 // test/installed).
 type labPod struct {
 	Pod     string `json:"pod"`
+	UID     string `json:"uid"`
 	ImageID string `json:"imageID"`
 }
 
@@ -95,9 +99,13 @@ func labRecordProblem(root *os.Root, c candidate, source run) string {
 			"observed cannot be checked"
 	}
 	var rec labRecord
-	if err := readSnapshot(root, file, &rec); err != nil {
-		return file + " could not be read, so the harness build and the images the VM-lab run observed " +
-			"cannot be checked"
+	err := readSnapshot(root, file, &rec)
+	if err == nil {
+		err = readStrict(root, file)
+	}
+	if err != nil {
+		return fmt.Sprintf("%s could not be read (%v), so the harness build and the images the VM-lab run "+
+			"observed cannot be checked", file, err)
 	}
 	if problem := rec.buildProblem(file, c); problem != "" {
 		return problem
@@ -107,7 +115,88 @@ func labRecordProblem(root *os.Root, c candidate, source run) string {
 			return problem
 		}
 	}
-	return rec.imageProblem(file, c, file == haRecordPath)
+	if problem := rec.imageProblem(file, c, file == haRecordPath); problem != "" {
+		return problem
+	}
+	if file == haRecordPath && !samePods(rec.Members, rec.MembersAfter) {
+		return fmt.Sprintf("%s records members %s before and %s after the run: they are not the same Pods",
+			file, podNames(rec.Members), podNames(rec.MembersAfter))
+	}
+	return ""
+}
+
+// samePods reports whether both observations name the same Pods, by name and
+// UID, in any order.
+func samePods(a, b []labPod) bool {
+	key := func(p labPod) string { return p.Pod + "/" + p.UID }
+	keys := func(pods []labPod) []string {
+		out := make([]string, 0, len(pods))
+		for _, p := range pods {
+			out = append(out, key(p))
+		}
+		slices.Sort(out)
+		return out
+	}
+	return slices.Equal(keys(a), keys(b))
+}
+
+func podNames(pods []labPod) string {
+	names := make([]string, 0, len(pods))
+	for _, p := range pods {
+		names = append(names, p.Pod)
+	}
+	slices.Sort(names)
+	return "[" + strings.Join(names, " ") + "]"
+}
+
+// readStrict refuses a record that holds one key twice in an object, or two
+// keys that differ only in case: encoding/json takes the last of the first
+// and matches the second case-insensitively, so such a record could show one
+// value to the reader of the file and another to this verifier.
+func readStrict(root *os.Root, name string) error {
+	f, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	decoder := json.NewDecoder(io.LimitReader(f, maxSnapshotBytes+1))
+	var walk func() error
+	walk = func() error {
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		switch token {
+		case json.Delim('{'):
+			seen := map[string]bool{}
+			for decoder.More() {
+				key, err := decoder.Token()
+				if err != nil {
+					return err
+				}
+				lower := strings.ToLower(key.(string))
+				if seen[lower] {
+					return fmt.Errorf("%s holds the key %q twice, or in two cases", name, key)
+				}
+				seen[lower] = true
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err = decoder.Token()
+			return err
+		case json.Delim('['):
+			for decoder.More() {
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err = decoder.Token()
+			return err
+		}
+		return nil
+	}
+	return walk()
 }
 
 func (r labRecord) buildProblem(file string, c candidate) string {

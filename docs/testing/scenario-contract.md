@@ -1955,7 +1955,9 @@ or a new run gets a new index, and the files it refers to are never rewritten.
   version 1 by name: an index is never edited, and reading a version 1 index
   as version 2 would skip that comparison. A candidate whose index is of
   version 1 gets a new index of version 2, with the same runs. No per-bundle
-  digest field was added.
+  digest field was added. The matrix generator reads the same index, so it
+  also requires `workloadImageDigest`, even for an index that holds only Kind
+  runs.
 - **`candidate`** is what is being decided on. **`environment`** is what the run
   observed, copied from `summary.json`. The two are kept apart so that a run of
   another candidate shows as one; `unknown` stays `unknown` and matches nothing.

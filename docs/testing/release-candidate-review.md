@@ -275,7 +275,15 @@ into the bundles. The rules, failing closed:
     observation that is missing or empty, a Pod with no image ID, or an image
     ID in no digest form is refused, and so is another digest. Only the digest
     part is compared, so a bare digest and `<repository>@sha256:<hex>` are the
-    same, as for `summary.json`.
+    same, as for `summary.json`; the repository grammar is the one the
+    harness accepts for a digest pin, so a pin without a path is read, and a
+    tag is not. The `members` and `membersAfter` observations must name the
+    same Pods (by name and UID). A record that holds one key twice, or two
+    keys that differ only in case, is refused as unreadable.
+  - **What this covers.** The base cluster and the manager as LAB01 saw them
+    before and after its own steps. It does not cover Pods created later in a
+    run (a rebuilt member, a restored cluster, or the replacement manager
+    after an Operator restart); their images are not read from this record.
 - A required variant is every registered result, at the Kind and VM-lab
   levels, of S00–S07 and S10–S15 whose v0.1 scope is must-pass or
   must-measure. It is Go only when it has at least one record and every
