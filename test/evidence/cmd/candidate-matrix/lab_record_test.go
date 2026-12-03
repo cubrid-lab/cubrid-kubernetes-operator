@@ -235,7 +235,8 @@ func TestVerifierChecksTheSmokeLaneRecord(t *testing.T) {
 			r["database"].(map[string]any)["imageID"] = instanceRepository + otherDigest
 		})
 		out, _ := runVerifier(t, root, manifest, v01Families)
-		if !strings.Contains(out, smokeRecordPath+" records in database Pod standalone-0 on the Instance Manager image "+otherDigest) {
+		want := smokeRecordPath + " records in database Pod standalone-0 on the Instance Manager image " + otherDigest
+		if !strings.Contains(out, want) {
 			t.Fatalf("another database image was not named:\n%s", out)
 		}
 	})
