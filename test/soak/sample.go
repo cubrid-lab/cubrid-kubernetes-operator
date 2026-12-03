@@ -84,8 +84,13 @@ type Sample struct {
 	Errors []string `json:"errors,omitempty"`
 }
 
-// Complete reports whether every read of the sample succeeded.
-func (s Sample) Complete() bool { return len(s.Errors) == 0 }
+// Complete reports whether every read of the sample succeeded and its times
+// are consistent: it has a start and a finish, and the finish is not before
+// the start. A record without a finish, or with a reversed interval, cannot be
+// a reading that returned from Reader.Take, so it never counts as coverage.
+func (s Sample) Complete() bool {
+	return len(s.Errors) == 0 && !s.At.IsZero() && !s.FinishedAt.IsZero() && !s.FinishedAt.Before(s.At)
+}
 
 // Node is a node's conditions, taints and whether it is cordoned.
 type Node struct {

@@ -74,7 +74,11 @@ known about its cause. A cause that is not known is written as not known.
 
 The review also states:
 - the storage the sampler recorded: each node's lowest available bytes and
-  each member volume's highest use, where the kubelet reported one;
+  the highest use of each volume figure the kubelet reported. On the lab's
+  `local-path` volumes that figure is the node file system's, not the member's
+  own data (see Limits), so the review does not call it a member volume's use;
+  a member's own data size, where the review needs one, comes from `du` inside
+  the Pod as in #666;
 - each interval of node pressure, and each interval in which a node was not
   `Ready` (the sampler's `pressure`);
 - the keepalive sysctls of the member Pods.
@@ -159,7 +163,8 @@ taken:
 | `errors` | Each read that failed | |
 
 A figure the kubelet did not report is left out, never written as 0. A
-sample is **complete** when none of its reads failed. kubectl's error output
+sample is **complete** when none of its reads failed and its `finishedAt`
+is present and not before its `at`. kubectl's error output
 goes to the sampler's terminal only, because it can name the API server.
 The evidence names only the command that failed.
 
@@ -181,19 +186,32 @@ stretch from the last complete sample to the end. A stretch of exactly
 A sampler stopped before its `-duration` is blocked there. Only
 `-evaluate` against `SOAK/record.json` decides criterion 9.
 
-The evaluation also lists:
+The evaluation reports `maxGapSeconds`, the allowed limit (300), and
+`longestGapSeconds`, the longest stretch without a complete sample that it
+observed. It also lists, and always prints, empty when there is none:
 - `restarts`: each rise of a container's restart count, and each Pod
   replaced under the same name, between two samples that read it;
 - `pressure`: each interval in which a node reported a pressure condition
   `True`, or `Ready` not `True` or absent.
 
 **Limits.**
-- **Volume use on `local-path`.** The kubelet may report no figures for a
-  `local-path` volume. The lab's member volumes are directories on the node's
-  file system, so the node's file system figures are then the storage
-  reading. A member volume's own size, as `du` measures it in #666, needs a
-  command inside the Pod, which this sampler does not run. Whether the
-  lab's kubelet reports these volumes is not checked yet.
+- **Volume use on `local-path`.** The lab's kubelet reports a figure for
+  these volumes (checked in the 5-hour development rehearsal on #126), but it
+  is not a per-member reading. The member volumes are directories on the
+  node's file system, and the kubelet reports that file system for each of
+  them: members on one node show the same used and capacity figures, and the
+  capacity differs from the node file system's own. The sampler's `storage`
+  volume entries are therefore recorded as the kubelet's figures for the
+  volume's file system, not as the member's data size. A member volume's own
+  size, as `du` measures it in #666, needs a command inside the Pod, which
+  this sampler does not run. The storage criterion is unchanged: a bound on
+  member data growth still has to be read from `du`.
+- **Operation counts in the checks.** Each check's `operations` counts include
+  the clients of the cluster setup, so they include the deliberate write
+  through the read-only Service that is refused with code -581, and `failed`
+  reads 1 from the first check on. `summary.json` counts the soak's clients
+  alone. The written review of failed operations uses `summary.json` and
+  `LAB01/history.jsonl` and explains the difference.
 - **Sysctls as declared.** The sysctls are what each Pod's specification
   asks the kubelet to set. They are not read from inside the Pod's network
   namespace.

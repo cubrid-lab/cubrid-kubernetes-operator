@@ -73,16 +73,22 @@ type Pressure struct {
 
 // Evaluation is the sampler's account of one soak window.
 type Evaluation struct {
-	Verdict         string     `json:"verdict"`
-	Reasons         []string   `json:"reasons,omitempty"`
-	From            time.Time  `json:"from"`
-	To              time.Time  `json:"to"`
-	MaxGapSeconds   float64    `json:"maxGapSeconds"`
-	Samples         int        `json:"samples"`
-	CompleteSamples int        `json:"completeSamples"`
-	Gaps            []Gap      `json:"gaps,omitempty"`
-	Restarts        []Restart  `json:"restarts,omitempty"`
-	Pressure        []Pressure `json:"pressure,omitempty"`
+	Verdict string    `json:"verdict"`
+	Reasons []string  `json:"reasons,omitempty"`
+	From    time.Time `json:"from"`
+	To      time.Time `json:"to"`
+	// MaxGapSeconds is the allowed limit. LongestGapSeconds is the longest
+	// stretch of the window without a complete sample that was observed,
+	// whether or not it is over the limit.
+	MaxGapSeconds     float64 `json:"maxGapSeconds"`
+	LongestGapSeconds float64 `json:"longestGapSeconds"`
+	Samples           int     `json:"samples"`
+	CompleteSamples   int     `json:"completeSamples"`
+	Gaps              []Gap   `json:"gaps,omitempty"`
+	// Restarts and Pressure are always present, empty when none were found, so
+	// "none found" cannot be mistaken for "not computed".
+	Restarts []Restart  `json:"restarts"`
+	Pressure []Pressure `json:"pressure"`
 }
 
 // Evaluate judges the samples taken in [from, to]. The window is blocked when
@@ -116,6 +122,12 @@ func Evaluate(samples []Sample, from, to time.Time) (Evaluation, error) {
 
 	e.Restarts = restarts(in)
 	e.Pressure = pressure(in)
+	if e.Restarts == nil {
+		e.Restarts = []Restart{}
+	}
+	if e.Pressure == nil {
+		e.Pressure = []Pressure{}
+	}
 	e.Verdict = Complete
 	if len(e.Gaps) > 0 {
 		e.Verdict = Blocked
@@ -128,6 +140,9 @@ func Evaluate(samples []Sample, from, to time.Time) (Evaluation, error) {
 }
 
 func (e *Evaluation) addGap(from, to time.Time) {
+	if d := to.Sub(from).Seconds(); d > e.LongestGapSeconds {
+		e.LongestGapSeconds = d
+	}
 	if d := to.Sub(from); d > MaxGap {
 		e.Gaps = append(e.Gaps, Gap{From: from.UTC(), To: to.UTC(), Seconds: d.Seconds()})
 	}
