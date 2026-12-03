@@ -25,10 +25,14 @@ import (
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
 )
 
+var memberSides = []string{memberKey, "membersAfter"}
+
 const (
 	workloadRepository = "ghcr.io/cubrid-lab/cubrid-kubernetes-operator/workload-client@"
 	otherWorkload      = "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+	memberKey          = "members"
 	notSamePods        = "not the same Pods"
+	notThreeMembers    = "which are not 3 distinct members"
 	labRunCheck        = "| " + powerOffRunID + " | vm-lab | lab-installed-ha-s04 | NO-GO: "
 )
 
@@ -66,11 +70,12 @@ func labRecordJSON(lane, operator, cubrid string, change func(map[string]any)) [
 	return append(data, '\n')
 }
 
-// rewriteLabRecord replaces a run's record file with the one change makes of
+// rewriteLabRecord replaces the power-off run's record file with the one change makes of
 // the usual one and indexes the new bytes, so that only the record's content
 // differs from an accepted run.
-func rewriteLabRecord(t *testing.T, root string, manifest *index, runID, file string, change func(map[string]any)) {
+func rewriteLabRecord(t *testing.T, root string, manifest *index, file string, change func(map[string]any)) {
 	t.Helper()
+	const runID = powerOffRunID
 	var source run
 	for _, r := range manifest.Runs {
 		if r.ID == runID {
@@ -105,13 +110,27 @@ func requireRunNoGo(t *testing.T, root string, manifest index, want ...string) {
 // images stays Go, including when the Pod image IDs are bare digests.
 func TestVerifierAcceptsALabRecordOfTheCandidate(t *testing.T) {
 	root, manifest := buildCandidate(t, nil)
-	rewriteLabRecord(t, root, &manifest, powerOffRunID, haRecordPath, func(r map[string]any) {
+	rewriteLabRecord(t, root, &manifest, haRecordPath, func(r map[string]any) {
 		r["operator"].(map[string]any)["pods"].([]any)[0].(map[string]any)["imageID"] = candidateOperator
-		r["members"].([]any)[0].(map[string]any)["imageID"] = candidateCUBRID
+		r[memberKey].([]any)[0].(map[string]any)["imageID"] = candidateCUBRID
 	})
 	out, ok := runVerifier(t, root, manifest, v01Families)
 	if !ok || !strings.Contains(out, overallGo) {
 		t.Fatalf("a record of the candidate is not Go:\n%s", out)
+	}
+}
+
+// The same three members in another order, before and after, are accepted:
+// the check compares the Pods, not their order.
+func TestVerifierAcceptsReorderedLabMembers(t *testing.T) {
+	root, manifest := buildCandidate(t, nil)
+	rewriteLabRecord(t, root, &manifest, haRecordPath, func(r map[string]any) {
+		after := r["membersAfter"].([]any)
+		after[0], after[2] = after[2], after[0]
+	})
+	out, ok := runVerifier(t, root, manifest, v01Families)
+	if !ok || !strings.Contains(out, overallGo) {
+		t.Fatalf("members in another order are not Go:\n%s", out)
 	}
 }
 
@@ -153,7 +172,7 @@ func TestVerifierRefusesALabRecordThatDiffersFromTheCandidate(t *testing.T) {
 		"a manager image ID in no digest form": {func(r map[string]any) {
 			r["operator"].(map[string]any)["pods"].([]any)[0].(map[string]any)["imageID"] = "docker://abc"
 		}, "in no digest form"},
-		"no member observation": {func(r map[string]any) { r["members"] = []any{} },
+		"no member observation": {func(r map[string]any) { r[memberKey] = []any{} },
 			"no Instance Manager Pod observation in members"},
 		"no member observation after": {func(r map[string]any) { delete(r, "membersAfter") },
 			"no Instance Manager Pod observation in membersAfter"},
@@ -171,18 +190,46 @@ func TestVerifierRefusesALabRecordThatDiffersFromTheCandidate(t *testing.T) {
 		}, notSamePods},
 		"members after that miss a Pod": {func(r map[string]any) {
 			r["membersAfter"] = r["membersAfter"].([]any)[:2]
-		}, notSamePods},
+		}, notThreeMembers},
 		"a member replaced under the same name": {func(r map[string]any) {
 			r["membersAfter"].([]any)[0].(map[string]any)["uid"] = "u-replaced"
 		}, notSamePods},
+		"one member on both sides": {func(r map[string]any) {
+			r[memberKey], r["membersAfter"] = r[memberKey].([]any)[:1], r["membersAfter"].([]any)[:1]
+		}, notThreeMembers},
+		"two members on both sides": {func(r map[string]any) {
+			r[memberKey], r["membersAfter"] = r[memberKey].([]any)[:2], r["membersAfter"].([]any)[:2]
+		}, notThreeMembers},
+		"a member repeated on both sides": {func(r map[string]any) {
+			for _, side := range memberSides {
+				pods := r[side].([]any)
+				pods[1], pods[2] = pods[0], pods[0]
+			}
+		}, notThreeMembers},
+		"a UID reused for different names on both sides": {func(r map[string]any) {
+			for _, side := range memberSides {
+				pods := r[side].([]any)
+				pods[1].(map[string]any)["uid"] = pods[0].(map[string]any)["uid"]
+			}
+		}, notThreeMembers},
+		"a member without a UID on both sides": {func(r map[string]any) {
+			for _, side := range memberSides {
+				delete(r[side].([]any)[2].(map[string]any), "uid")
+			}
+		}, notThreeMembers},
+		"a member without a name on both sides": {func(r map[string]any) {
+			for _, side := range memberSides {
+				r[side].([]any)[2].(map[string]any)["pod"] = ""
+			}
+		}, "holds no Instance Manager Pod observation"},
 		"a member without an image ID": {func(r map[string]any) {
-			r["members"].([]any)[1].(map[string]any)["imageID"] = ""
+			r[memberKey].([]any)[1].(map[string]any)["imageID"] = ""
 		}, "Pod hab-1 with no image ID"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			root, manifest := buildCandidate(t, nil)
-			rewriteLabRecord(t, root, &manifest, powerOffRunID, haRecordPath, tc.change)
+			rewriteLabRecord(t, root, &manifest, haRecordPath, tc.change)
 			requireRunNoGo(t, root, manifest, tc.want, haRecordPath)
 		})
 	}
@@ -235,7 +282,7 @@ func TestVerifierChecksTheSmokeLaneRecord(t *testing.T) {
 			}
 		})
 		if change != nil {
-			rewriteLabRecord(t, root, &manifest, powerOffRunID, smokeRecordPath, change)
+			rewriteLabRecord(t, root, &manifest, smokeRecordPath, change)
 		}
 		return root, manifest
 	}

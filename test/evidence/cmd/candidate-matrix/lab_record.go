@@ -118,9 +118,40 @@ func labRecordProblem(root *os.Root, c candidate, source run) string {
 	if problem := rec.imageProblem(file, c, file == haRecordPath); problem != "" {
 		return problem
 	}
+	if file == haRecordPath {
+		for _, side := range []struct {
+			field string
+			pods  []labPod
+		}{{"members", rec.Members}, {"membersAfter", rec.MembersAfter}} {
+			if problem := threeMembers(file, side.field, side.pods); problem != "" {
+				return problem
+			}
+		}
+	}
 	if file == haRecordPath && !samePods(rec.Members, rec.MembersAfter) {
 		return fmt.Sprintf("%s records members %s before and %s after the run: they are not the same Pods",
 			file, podNames(rec.Members), podNames(rec.MembersAfter))
+	}
+	return ""
+}
+
+// haMemberCount is the size of the cluster the installed HA command creates
+// (test/installed haMemberCount).
+const haMemberCount = 3
+
+// threeMembers refuses an observation of the base cluster that is not exactly
+// three members with distinct, non-empty Pod names and UIDs: fewer, a repeated
+// member, a UID shared by two names or an omitted UID is not an observation
+// of every member.
+func threeMembers(file, field string, pods []labPod) string {
+	names, uids := map[string]bool{}, map[string]bool{}
+	for _, p := range pods {
+		names[p.Pod], uids[p.UID] = true, true
+	}
+	if len(pods) != haMemberCount || len(names) != haMemberCount || len(uids) != haMemberCount ||
+		names[""] || uids[""] {
+		return fmt.Sprintf("%s records %d Pods in %s, which are not %d distinct members with a name and a UID each",
+			file, len(pods), field, haMemberCount)
 	}
 	return ""
 }
