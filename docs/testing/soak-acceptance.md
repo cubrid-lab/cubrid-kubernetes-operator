@@ -32,10 +32,11 @@ the evidence named beside it.
 | 7 | **Identities equal to the candidate.** The identities the run recorded before and after are the candidate's: the source commit, and the manager and Instance Manager images by their observed digests. | `LAB01/record.json`: the identities before and after, and `harnessBuild`; the candidate identity of [section 1 of the release-candidate review](release-candidate-review.md#1-freeze-the-identity-being-judged) |
 | 8 | **Every master change, restart and failed or unknown operation is listed, each with a written review.** | the roles of each check in `SOAK/record.json`; the sampler's `restarts`; the clients' operations by outcome in `LAB01/history.jsonl` and `summary.json` |
 | 9 | **No sampler gap over 5 minutes.** The sampler has a complete sample at least every 5 minutes across the soak's window. | `bin/soak-sampler -evaluate` against `SOAK/record.json` |
+| 10 | **Each member's own data size recorded at both ends.** For every member the review records the size of its own database directory, read with `du` inside the member's Pod at the soak's start and again at its end. | the review's table of sizes, next to the sampler's `storage` figures ([Volume use on `local-path`](#the-sampler)) |
 
 ### How the outcome reads
 
-- **Accepted:** all nine criteria hold, and the written review of criterion 8
+- **Accepted:** all ten criteria hold, and the written review of criterion 8
   is posted.
 - **Failed:** the harness's `SOAK` result is a failure, or a check found an
   acknowledged write missing (criteria 3 and 6). A failure is never turned
@@ -44,6 +45,7 @@ the evidence named beside it.
   - an unread check;
   - a soak shorter than 86400 s, or one that stopped before its final check;
   - a sampler gap over 5 minutes, or no sampler record;
+  - a member's data size missing at the start or at the end (criterion 10);
   - a criterion that cannot be read from the evidence;
   - a missing review.
 
@@ -204,8 +206,23 @@ observed. It also lists, and always prints, empty when there is none:
   volume entries are therefore recorded as the kubelet's figures for the
   volume's file system, not as the member's data size. A member volume's own
   size, as `du` measures it in #666, needs a command inside the Pod, which
-  this sampler does not run. The storage criterion is unchanged: a bound on
-  member data growth still has to be read from `du`.
+  this sampler does not run. The soak review therefore records that size
+  itself (criterion 10):
+  - For each member, read `du -sk /var/lib/cubrid/databases` inside the
+    member's `cubrid` container, once at the soak's start and once at its
+    end. The harness reads the same directory the same way in the
+    [graceful-stop variant](installed-ha.md). Use `kubectl exec`, a
+    read-only command, run by the person who reviews the soak. The sampler
+    still never runs it.
+  - Write the sizes in the review as a table of member, start size, end
+    size and the time of each reading, beside the sampler's node figures.
+    Do not use the node figures in place of them.
+  - A member with either reading missing, or a reading that failed, leaves
+    the soak **blocked**, not accepted. Do not estimate a size from the node
+    figures.
+  - This criterion only requires the record. It sets no limit on growth: a
+    bound on member data growth is still judged by the maintainer from these
+    sizes.
 - **Operation counts in the checks.** Each check's `operations` counts include
   the clients of the cluster setup, so they include the deliberate write
   through the read-only Service that is refused with code -581, and `failed`
