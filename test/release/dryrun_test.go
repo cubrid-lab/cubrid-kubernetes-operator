@@ -98,6 +98,10 @@ func readDryRun(t *testing.T) (string, workflow, job) {
 	}
 	merged.Permissions = map[string]string{"contents": permRead}
 	for id, j := range wf.Jobs {
+		// The one job that may also read Actions runs is checked by itself.
+		if id == devImagesRunJob {
+			continue
+		}
 		if len(j.Permissions) != 1 || j.Permissions["contents"] != permRead {
 			merged.Permissions = j.Permissions
 			t.Logf("job %s has permissions %v", id, j.Permissions)
@@ -107,7 +111,11 @@ func readDryRun(t *testing.T) (string, workflow, job) {
 }
 
 // dryRunJobs are the dry run's jobs in the order they run.
-var dryRunJobs = []string{"build-images", "installer", "rehearsal"}
+var dryRunJobs = []string{devImagesRunJob, "build-images", "installer", "rehearsal"}
+
+// devImagesRunJob finds the dev-images.yml run of the candidate in promote
+// mode; it alone also has actions: read.
+const devImagesRunJob = "dev-images-run"
 
 func stepIndex(t *testing.T, j job, name string) int {
 	t.Helper()
@@ -133,6 +141,9 @@ func TestDryRunCannotPublish(t *testing.T) {
 	}
 	if len(j.Permissions) != 1 || j.Permissions["contents"] != permRead {
 		t.Errorf("job permissions %v; want contents: read only", j.Permissions)
+	}
+	if p := wf.Jobs[devImagesRunJob].Permissions; len(p) != 2 || p["contents"] != permRead || p["actions"] != permRead {
+		t.Errorf("job %s permissions %v; want contents: read and actions: read only", devImagesRunJob, p)
 	}
 	forbidden := []string{
 		"continue-on-error", "secrets.", "docker/login-action", "cache-to", "actions/cache@",
@@ -240,11 +251,13 @@ func runStep(t *testing.T, dir, script string, env ...string) (int, string) {
 // that is not exactly a full SHA or vMAJOR.MINOR.PATCH stops the run without
 // being echoed.
 func TestDryRunChecksInputFormats(t *testing.T) {
-	_, _, j := readDryRun(t)
-	i := stepIndex(t, j, formatStepName)
-	if i != 0 {
-		t.Errorf("the format check is step %d; want the first step", i)
+	_, wf, j := readDryRun(t)
+	if s := wf.Jobs["build-images"].Steps; len(s) == 0 || s[0].Name != formatStepName {
+		t.Error("the format check is not the first step of build-images")
 	}
+	// dev-images-run passes its inputs only to its own script, which checks
+	// their format before any request.
+	i := stepIndex(t, j, formatStepName)
 	script := j.Steps[i].Run
 	const injectedCmd = "::warning::injected"
 	cases := []struct {

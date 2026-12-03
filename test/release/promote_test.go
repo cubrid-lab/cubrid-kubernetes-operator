@@ -19,6 +19,8 @@ package release
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -43,6 +45,7 @@ const (
 	candidateScript = "release-candidate-images.sh"
 	modeCopy        = "copy"
 	modeCompare     = "compare"
+	modePublic      = "public"
 	ociManifestType = "application/vnd.oci.image.manifest.v1+json"
 	// noRetryDelay makes a retried registry request wait no time.
 	noRetryDelay = "RETRY_DELAY=0"
@@ -51,7 +54,7 @@ const (
 	inputIMDigest      = "${{ inputs.instance-manager-digest }}"
 )
 
-var promoteImages = []string{"manager", "instance-manager"}
+var promoteImages = []string{imManager, imInstanceManager}
 
 // devRegistry serves tags, manifests by digest and configuration blobs. It
 // asks for an anonymous token when needAuth is set and refuses any request
@@ -62,7 +65,14 @@ type devRegistry struct {
 	blobs    map[string][]byte // digest -> manifest or configuration bytes
 	needAuth bool
 	fail500  bool
+	// plain404 answers every manifest request 404 without a registry error
+	// code, as a proxy or a wrong path would.
+	plain404 bool
+	// realm, when set, is the token realm the registry names; otherwise
+	// http://<the request's host>/token.
+	realm    string
 	requests int
+	tokens   int
 	problems []string
 }
 
@@ -72,6 +82,7 @@ func (r *devRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.requests++
 	auth := req.Header.Get("Authorization")
 	if req.URL.Path == "/token" {
+		r.tokens++
 		if auth != "" {
 			r.problems = append(r.problems, "the token request carried credentials")
 		}
@@ -82,7 +93,11 @@ func (r *devRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.problems = append(r.problems, "a request carried credentials: "+auth)
 	}
 	if r.needAuth && auth != "Bearer anonymous-pull" {
-		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="http://%s/token",service="test"`, req.Host))
+		realm := r.realm
+		if realm == "" {
+			realm = "http://" + req.Host + "/token"
+		}
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s",service="test"`, realm))
 		reply(w, 401, `{"errors":[{"code":"UNAUTHORIZED"}]}`)
 		return
 	}
@@ -96,7 +111,12 @@ func (r *devRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	ref := m[3]
-	if m[2] == "manifests" && !strings.HasPrefix(ref, "sha256:") {
+	isManifest := m[2] == "manifests"
+	if r.plain404 && isManifest {
+		reply(w, 404, "{}")
+		return
+	}
+	if isManifest && !strings.HasPrefix(ref, "sha256:") {
 		d, ok := r.tags[m[1]+":"+ref]
 		if !ok {
 			reply(w, 404, `{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}`)
@@ -109,7 +129,7 @@ func (r *devRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		reply(w, 404, `{"errors":[{"code":"BLOB_UNKNOWN"}]}`)
 		return
 	}
-	if m[2] == "manifests" {
+	if isManifest {
 		w.Header().Set("Docker-Content-Digest", ref)
 		w.Header().Set("Content-Type", ociManifestType)
 	}
@@ -337,6 +357,33 @@ func TestPromoteRefusesAnImageThatIsNotTheCandidate(t *testing.T) {
 			e.reg.fail500 = true
 			return nil
 		}, "Could not read manager:main-"},
+		// A 404 without MANIFEST_UNKNOWN or NAME_UNKNOWN is not proof that
+		// the tag is absent: it is read as unknown, retried and refused.
+		{"a 404 without a registry error code", func(e *promoteEnv) []string {
+			e.reg.plain404 = true
+			return nil
+		}, "Could not read manager:main-"},
+		// The tag answers the candidate digest, but the bytes stored under
+		// that digest hash to something else.
+		{"manifest bytes that do not hash to the candidate digest", func(e *promoteEnv) []string {
+			d := e.digests["manager"]
+			e.reg.blobs[d] = append(append([]byte(nil), e.reg.blobs[d]...), ' ')
+			return nil
+		}, "does not hash to that digest"},
+		// The manifest names a configuration digest whose stored bytes hash
+		// to something else.
+		{"a configuration that does not hash to the digest the manifest names", func(e *promoteEnv) []string {
+			var m struct {
+				Config struct {
+					Digest string `json:"digest"`
+				} `json:"config"`
+			}
+			if err := json.Unmarshal(e.reg.blobs[e.digests["manager"]], &m); err != nil {
+				panic(err)
+			}
+			e.reg.blobs[m.Config.Digest] = []byte(`{"architecture":"amd64","os":"linux"}`)
+			return nil
+		}, "does not hash to sha256:"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -405,7 +452,9 @@ func TestPromoteRequiresTheReleasePRMergeCommit(t *testing.T) {
 	}
 }
 
-// The manifest in the archive is checked after the copy.
+// The manifest in the archive is checked after the copy. The tampered archive
+// stays on disk, but the script fails and writes no output, so the workflow
+// step fails and nothing is uploaded.
 func TestPromoteRefusesACopyWithAnotherDigest(t *testing.T) {
 	e := newPromoteEnv(t)
 	if err := os.WriteFile(filepath.Join(e.archives, "instance-manager.oci.tar.tamper"), nil, 0o644); err != nil {
@@ -435,6 +484,74 @@ func TestPromoteRefusesMalformedInput(t *testing.T) {
 	}
 	if code, out, _ := e.run(t, "build"); code != 2 {
 		t.Errorf("an unknown mode: exit %d\n%s", code, out)
+	}
+	if e.copies() != "" {
+		t.Errorf("something was copied: %q", e.copies())
+	}
+}
+
+// Over https (INSECURE=false) the registry may name only an https token
+// realm. An http realm, here the plain-HTTP stand-in that would answer it,
+// is refused before any token is requested from it; an https realm is
+// used. Only a plain-HTTP test registry (INSECURE=true, as in every other
+// test here) may name an http realm.
+func TestPromoteRefusesATokenRealmThatIsNotHTTPS(t *testing.T) {
+	e := newPromoteEnv(t)
+	tls := httptest.NewTLSServer(e.reg)
+	t.Cleanup(tls.Close)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tls.Certificate().Raw}),
+		0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.reg.needAuth = true
+	host := "REGISTRY_HOST=" + strings.TrimPrefix(tls.URL, "https://")
+	tokens := func() int {
+		e.reg.mu.Lock()
+		defer e.reg.mu.Unlock()
+		return e.reg.tokens
+	}
+
+	e.reg.realm = e.srv.URL + "/token"
+	for _, mode := range []string{modeCopy, modePublic} {
+		code, out, written := e.run(t, mode, host, "INSECURE=false", "CURL_CA_BUNDLE="+ca)
+		if code != 1 || !strings.Contains(out, "without an https token realm") || written != "" {
+			t.Errorf("an http realm, %s: exit %d, output %q\n%s", mode, code, written, out)
+		}
+	}
+	if n := tokens(); n != 0 {
+		t.Errorf("%d token requests to an http realm over https", n)
+	}
+	if e.copies() != "" {
+		t.Errorf("something was copied: %q", e.copies())
+	}
+
+	e.reg.realm = tls.URL + "/token"
+	code, out, _ := e.run(t, modePublic, host, "INSECURE=false", "CURL_CA_BUNDLE="+ca)
+	if code != 0 || tokens() == 0 {
+		t.Errorf("an https realm: exit %d, %d token requests\n%s", code, tokens(), out)
+	}
+}
+
+// Before the push, main-<sha> must answer the candidate digest to a reader
+// without credentials, which a private package would not.
+func TestPromoteRequiresPublicPackages(t *testing.T) {
+	for _, needAuth := range []bool{false, true} {
+		e := newPromoteEnv(t)
+		e.reg.needAuth = needAuth
+		if code, out, _ := e.run(t, modePublic); code != 0 || !strings.Contains(out, "without credentials") {
+			t.Errorf("public packages, anonymous token %t: exit %d\n%s", needAuth, code, out)
+		}
+	}
+	e := newPromoteEnv(t)
+	e.reg.fail500 = true
+	if code, out, _ := e.run(t, modePublic); code != 1 || !strings.Contains(out, "Could not read manager:main-") {
+		t.Errorf("an unreadable package: exit %d\n%s", code, out)
+	}
+	e = newPromoteEnv(t)
+	if code, out, _ := e.run(t, modePublic, "MANAGER_DIGEST="+digestOf('c')); code != 1 ||
+		!strings.Contains(out, "not the candidate digest") {
+		t.Errorf("another digest: exit %d\n%s", code, out)
 	}
 	if e.copies() != "" {
 		t.Errorf("something was copied: %q", e.copies())
@@ -527,29 +644,74 @@ func TestDryRunPromoteMode(t *testing.T) {
 		t.Error("the dry run takes no candidate digest")
 	}
 
+	if build.Steps[index[modeStep]].Env["DEV_IMAGES_RUN"] != "${{ needs.dev-images-run.outputs.run-id }}" {
+		t.Error("the mode step is not given the dev-images.yml run that dev-images-run found")
+	}
 	script := build.Steps[index[modeStep]].Run
 	d := digestOf('a')
+	const runID = "46821764494"
 	cases := []struct {
-		m, im, allow, mode string
+		m, im, allow, run, mode string
 	}{
-		{"", "", strFalse, "build"},
-		{d, d, strFalse, "promote"},
-		{d, d, strTrue, "promote"},
-		{"", "", strTrue, ""},
-		{d, "", strFalse, ""},
-		{"", d, strFalse, ""},
-		{d, "sha256:" + strings.Repeat("A", 64), strFalse, ""},
-		{d, d + "\n::warning::injected", strFalse, ""},
+		{"", "", strFalse, "", "build"},
+		{d, d, strFalse, runID, "promote"},
+		{d, d, strTrue, runID, "promote"},
+		{"", "", strTrue, "", ""},
+		{d, "", strFalse, runID, ""},
+		{"", d, strFalse, runID, ""},
+		{d, "sha256:" + strings.Repeat("A", 64), strFalse, runID, ""},
+		{d, d + "\n::warning::injected", strFalse, runID, ""},
+		// Promote mode without the dev-images.yml run, or with a malformed
+		// one, and build mode with a run, are refused.
+		{d, d, strFalse, "", ""},
+		{d, d, strFalse, "0", ""},
+		{d, d, strFalse, runID + "\n::warning::injected", ""},
+		{"", "", strFalse, runID, ""},
 	}
 	for _, c := range cases {
 		outFile := filepath.Join(t.TempDir(), "out")
 		code, out := runStep(t, t.TempDir(), script, "INPUT_MANAGER_DIGEST="+c.m, "INPUT_IM_DIGEST="+c.im,
-			"ALLOW_NON_RELEASE="+c.allow, "GITHUB_OUTPUT="+outFile)
+			"ALLOW_NON_RELEASE="+c.allow, "DEV_IMAGES_RUN="+c.run, "GITHUB_OUTPUT="+outFile)
 		written, _ := os.ReadFile(outFile)
-		if (code == 0) != (c.mode != "") || (c.mode != "" && string(written) != "mode="+c.mode+"\n") ||
+		want := "mode=" + c.mode + "\ndev-images-run=" + c.run + "\n"
+		if (code == 0) != (c.mode != "") || (c.mode != "" && string(written) != want) ||
 			strings.Contains(out, "::warning::injected") {
-			t.Errorf("%q %q %s: exit %d, output %q\n%s", c.m, c.im, c.allow, code, written, out)
+			t.Errorf("%q %q %s %q: exit %d, output %q\n%s", c.m, c.im, c.allow, c.run, code, written, out)
 		}
+	}
+}
+
+// The job that finds the dev-images.yml run runs only in promote mode, with
+// the workflow's own script, before build-images.
+func TestDryRunFindsTheDevImagesRunFirst(t *testing.T) {
+	_, wf := readWorkflow(t, dryRunFile)
+	build := wf.Jobs["build-images"]
+	runJob := wf.Jobs[devImagesRunJob]
+	if p := runJob.Permissions; len(p) != 2 || p["contents"] != permRead || p["actions"] != permRead {
+		t.Errorf("%s has permissions %v; want contents: read and actions: read", devImagesRunJob, p)
+	}
+	if build.Needs != devImagesRunJob {
+		t.Errorf("build-images needs %v; want %s", build.Needs, devImagesRunJob)
+	}
+	const promoteOnly = "inputs.manager-digest != '' || inputs.instance-manager-digest != ''"
+	var found bool
+	for _, s := range runJob.Steps {
+		if s.If != promoteOnly {
+			t.Errorf("step %q of %s runs if %q; want only in promote mode", s.Name, devImagesRunJob, s.If)
+		}
+		if strings.HasPrefix(s.Uses, "actions/checkout@") && s.With["ref"] != workflowSHA {
+			t.Errorf("%s checks out %v; want the workflow's own commit", devImagesRunJob, s.With["ref"])
+		}
+		if s.Run == ".release-check/hack/"+devImagesRunScript {
+			found = true
+			if s.Env["SHA"] != "${{ inputs.sha }}" || s.Env["MANAGER_DIGEST"] != inputManagerDigest ||
+				s.Env["INSTANCE_MANAGER_DIGEST"] != inputIMDigest || s.Env["GH_TOKEN"] != "${{ github.token }}" {
+				t.Errorf("the run check is given %v", s.Env)
+			}
+		}
+	}
+	if !found {
+		t.Error("the dry run does not run hack/" + devImagesRunScript)
 	}
 }
 

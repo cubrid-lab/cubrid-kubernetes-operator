@@ -38,10 +38,23 @@ an empty string that happens to compare equal.
 The candidate images are the manager and Instance Manager images that
 `dev-images.yml` pushed as `main-<full sha>` for the frozen commit, the
 merge commit of the release PR (maintainer decision of 2026-12-02 UTC on
-#126). Record both registry digests from that run. Publication copies
-exactly those digests and builds nothing (promote mode, described in
-[release-version-check.md](release-version-check.md#promote-mode-the-candidate-images-copied-by-digest));
-a rebuild, or any other digest, is a new candidate.
+#126). Record both digests from the job summary of the successful
+`dev-images.yml` run on `main` for that commit, and that run's URL; never
+read them from the registry, where another workflow could have pushed the
+tag first. If that run failed, or found the tag already present, there is
+no candidate. Never re-run that run once it succeeded: the rerun fails on
+the existing tags and the commit loses its candidate. Publication copies exactly those digests and builds nothing
+(promote mode, described in
+[release-version-check.md](release-version-check.md#promote-mode-the-candidate-images-copied-by-digest)),
+and refuses digests that the run's `dev-image-digests-<sha>` artifact does
+not name; a rebuild, or any other digest, is a new candidate.
+
+Before approving the `production` environment, reviewers also confirm that
+the `manager` and `instance-manager` packages on GHCR are public: the
+release is read back without credentials after the push. The publishing
+workflow checks this before the push as well, but a package made private
+after that check would still stop the read-back only after the images were
+pushed.
 
 The tag requested in a manifest is not proof of the image the Pod ran.
 The derived Instance Manager digest does not identify the CUBRID base

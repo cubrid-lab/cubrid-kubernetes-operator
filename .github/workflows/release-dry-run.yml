@@ -11,7 +11,11 @@ name: Release Dry Run
 # failure, its rerun and a version whose tag is taken) on a registry that runs
 # inside the runner and is discarded with it.
 #
-# Three jobs keep the trusted values away from the candidate's code:
+# Four jobs keep the trusted values away from the candidate's code:
+#   dev-images-run  promote mode only: requires the candidate digests to be
+#                 the ones that exactly one successful dev-images.yml run on
+#                 main for the commit recorded (hack/release-dev-images-run.sh).
+#                 The only job with actions: read; it runs no candidate code.
 #   build-images  builds both images with buildx (the candidate's Dockerfiles
 #                 run inside BuildKit's own container, not on the runner),
 #                 checks each archive's manifest against the build digest and
@@ -27,7 +31,8 @@ name: Release Dry Run
 #
 # Promote mode (#126): given the candidate digests, build-images builds
 # nothing. It copies the images dev-images.yml pushed as main-<sha> by digest
-# into the same archives, after hack/release-candidate-images.sh checked the
+# into the same archives, after dev-images-run tied the digests to that
+# workflow's run on main and hack/release-candidate-images.sh checked the
 # tag, the digests, the revision label and that the commit is the release PR
 # merge commit, so a release publishes exactly the tested bytes.
 #
@@ -111,6 +116,9 @@ on:
       release-commit-checked:
         description: "true when promote mode checked that the commit is the release PR merge commit"
         value: ${{ jobs.build-images.outputs.release-commit-checked }}
+      dev-images-run:
+        description: "Promote mode: ID of the dev-images.yml run on main that recorded the candidate digests"
+        value: ${{ jobs.build-images.outputs.dev-images-run }}
 
 permissions: {}
 
@@ -119,7 +127,46 @@ env:
   REGISTRY: ghcr.io/cubrid-lab/cubrid-kubernetes-operator
 
 jobs:
+  # Promote mode only, before anything is copied: the main-<sha> tag alone
+  # does not show who pushed it, since any workflow with packages: write can
+  # push an image labelled with the commit. The candidate digests must be the
+  # ones exactly one successful dev-images.yml run on main for the commit
+  # recorded in its artifact. In build mode it checks nothing and sets no run.
+  dev-images-run:
+    permissions:
+      contents: read
+      # Listing the dev-images.yml runs and downloading their artifact.
+      actions: read
+    name: Find the development images run of the candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run-id: ${{ steps.run.outputs.run-id }}
+    steps:
+      - name: Clone the run check
+        if: inputs.manager-digest != '' || inputs.instance-manager-digest != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-check
+          sparse-checkout: hack/release-dev-images-run.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # The script refuses malformed input before any request.
+      - name: Require the candidate digests to come from the dev-images.yml run on main
+        if: inputs.manager-digest != '' || inputs.instance-manager-digest != ''
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ inputs.sha }}
+          MANAGER_DIGEST: ${{ inputs.manager-digest }}
+          INSTANCE_MANAGER_DIGEST: ${{ inputs.instance-manager-digest }}
+        run: .release-check/hack/release-dev-images-run.sh
+
   build-images:
+    needs: dev-images-run
     permissions:
       contents: read
     name: Build the images without publishing
@@ -133,6 +180,7 @@ jobs:
       built: ${{ steps.meta.outputs.built }}
       mode: ${{ steps.mode.outputs.mode }}
       release-commit-checked: ${{ steps.candidate.outputs.release-commit-checked || 'false' }}
+      dev-images-run: ${{ steps.mode.outputs.dev-images-run }}
       manager-digest: ${{ steps.archives.outputs.manager-digest }}
       manager-id: ${{ steps.manager.outputs.imageid || steps.candidate.outputs.manager-id }}
       manager-archive-sha256: ${{ steps.archives.outputs.manager-archive-sha256 }}
@@ -163,18 +211,24 @@ jobs:
       # Build mode without candidate digests; promote mode with both. One
       # digest alone, or a digest that is not sha256:<64 hex>, stops the run
       # before anything is fetched. The rehearsal switch, which only a manual
-      # dry run has, is refused outside promote mode.
+      # dry run has, is refused outside promote mode. Promote mode also needs
+      # the dev-images.yml run that dev-images-run found.
       - name: Choose between building and promoting the images
         id: mode
         env:
           INPUT_MANAGER_DIGEST: ${{ inputs.manager-digest }}
           INPUT_IM_DIGEST: ${{ inputs.instance-manager-digest }}
           ALLOW_NON_RELEASE: ${{ inputs.allow-non-release-commit == true }}
+          DEV_IMAGES_RUN: ${{ needs.dev-images-run.outputs.run-id }}
         run: |
           if [ -z "$INPUT_MANAGER_DIGEST" ] && [ -z "$INPUT_IM_DIGEST" ]; then
             mode=build
             if [ "$ALLOW_NON_RELEASE" != false ]; then
               echo "::error::allow-non-release-commit applies only to promote mode"
+              exit 1
+            fi
+            if [ -n "$DEV_IMAGES_RUN" ]; then
+              echo "::error::Build mode found a dev-images.yml run; only promote mode looks for one"
               exit 1
             fi
           else
@@ -184,9 +238,16 @@ jobs:
                 exit 1
               fi
             done
+            if [[ ! "$DEV_IMAGES_RUN" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Promote mode needs the dev-images.yml run on main that recorded the candidate digests"
+              exit 1
+            fi
             mode=promote
           fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          {
+            echo "mode=$mode"
+            echo "dev-images-run=$DEV_IMAGES_RUN"
+          } >> "$GITHUB_OUTPUT"
 
       # Begin from the trusted workflow commit, not untrusted inputs.sha.
       # Fetch full history to validate both workflow and candidate against
@@ -533,6 +594,7 @@ jobs:
           IM_ARCHIVE: ${{ needs.build-images.outputs.instance-manager-archive-sha256 }}
           MODE: ${{ needs.build-images.outputs.mode }}
           RELEASE_COMMIT_CHECKED: ${{ needs.build-images.outputs.release-commit-checked }}
+          DEV_IMAGES_RUN: ${{ needs.build-images.outputs.dev-images-run }}
         run: |
           for d in "$MANAGER_DIGEST" "$IM_DIGEST"; do
             if [[ ! "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -583,6 +645,7 @@ jobs:
             --arg installer "$(sum "$out/install.yaml")" \
             --argjson imBuilt "$im_built" --arg imUsed "$im_used" \
             --arg mode "$MODE" --arg releaseCommitChecked "$RELEASE_COMMIT_CHECKED" \
+            --arg devImagesRun "$DEV_IMAGES_RUN" \
             '{
               dryRun: true,
               published: false,
@@ -590,7 +653,8 @@ jobs:
               commit: $commit,
               mode: $mode,
               promotedFrom: (if $mode == "promote" then
-                {tag: ("main-" + $commit), releaseMergeCommitChecked: ($releaseCommitChecked == "true")}
+                {tag: ("main-" + $commit), releaseMergeCommitChecked: ($releaseCommitChecked == "true"),
+                 devImagesRun: $devImagesRun}
                 else null end),
               commitTime: $created,
               builtAt: $built,

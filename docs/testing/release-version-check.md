@@ -206,9 +206,35 @@ gh workflow run release-dry-run.yml --ref main -f sha=<release PR merge commit> 
   -f manager-digest=sha256:<manager digest> -f instance-manager-digest=sha256:<Instance Manager digest>
 ```
 
+A `main-<sha>` tag on GHCR does not show which workflow pushed it: any
+workflow with `packages: write` can push an image labelled with the commit.
+So in promote mode a first job, `dev-images-run`, runs the workflow's own
+`hack/release-dev-images-run.sh` before anything is copied. It requires
+exactly one completed, successful `dev-images.yml` run in this repository
+on the branch `main` for the commit that holds an unexpired artifact
+`dev-image-digests-<sha>` (a run dispatched from another branch runs that
+branch's copy of the workflow and does not count; a failure to list a
+run's artifacts stops the check), downloads that artifact and requires its
+`digests.json` to name the commit and exactly the two candidate digests.
+Only the push run of the commit, or a manual dispatch from `main` while
+the commit is `main`'s head, can qualify: a dispatch builds the commit it
+is given but GitHub files it under `main`'s head, so a later
+`-f sha=<commit>` dispatch never qualifies, and a dispatch for another
+commit while this one is `main`'s head records the other commit and does
+not count. Never re-run a successful `dev-images.yml` run: the rerun
+fails on the existing tags, its conclusion becomes failure, and the commit
+has no candidate any more. `dev-images.yml` uploads
+that artifact only after all three pushes succeeded. This is the only job
+with `actions: read`, which it needs to list the runs and download the
+artifact; it runs no candidate code, and in build mode it checks nothing.
+The record's `promotedFrom.devImagesRun` names the run. An artifact past
+its retention (the repository default, at most 90 days) cannot be checked,
+so such a candidate cannot be promoted; a rebuild is a new candidate.
+
 A step right after the format check chooses the mode: no digest builds as
 above, both digests promote, and one digest alone or a digest that is not
-`sha256:<64 lowercase hex digits>` stops the run. In promote mode
+`sha256:<64 lowercase hex digits>` stops the run, as does promote mode
+without the run `dev-images-run` found. In promote mode
 `build-images` sets up no Buildx and runs neither build step. Instead,
 after the commit and version checks, it runs the workflow's own
 `hack/release-candidate-images.sh copy`, which refuses, before anything is
@@ -242,9 +268,10 @@ release PR has merged; the record then says
 exists only on the manual trigger, so the called dry run always checks the
 release commit.
 
-The registry is read without credentials, so the job keeps only
+The registry is read without credentials, so `build-images` keeps only
 `contents: read`; this needs the two GHCR packages to stay public, and a
-private package stops the copy. A promoted image carries the labels
+private package stops the copy. A token realm the registry names must be
+`https`. A promoted image carries the labels
 `dev-images.yml` gave it (source, revision, creation time), not an
 `org.opencontainers.image.version` label.
 
@@ -324,10 +351,18 @@ this order, and a failure stops every later step:
    `.release-please-manifest.json` at the commit sets the version and at its
    first parent does not. A later ordinary commit, which still names the same
    version, is refused. It takes the version's `CHANGELOG.md` section as the
-   release notes.
+   release notes. It then requires the candidate digests to be the ones
+   exactly one successful `dev-images.yml` run on `main` for the commit
+   recorded (`hack/release-dev-images-run.sh`, as in
+   [promote mode](#promote-mode-the-candidate-images-copied-by-digest)),
+   and both packages to answer the candidate digests for `main-<sha>`
+   without credentials (`hack/release-candidate-images.sh public`), which a
+   private package would not. Its `actions: read` covers the
+   environment, the run and its artifact.
 2. **`verify`** calls the release dry run in promote mode with the same
    commit, version and candidate digests and `keep-images`, with a read-only
-   token. It refuses a version with a tag or a published release, copies both
+   token (`contents: read`, and `actions: read` for the dry run's
+   `dev-images-run` job only). It refuses a version with a tag or a published release, copies both
    candidate images by digest after the checks of
    [promote mode](#promote-mode-the-candidate-images-copied-by-digest),
    builds `install.yaml`, requires
@@ -355,14 +390,18 @@ this order, and a failure stops every later step:
       `install.yaml` names both images by tag and those digests
       (`-require-digest`). It requires `verify` to have run in promote mode,
       with the release commit checked and exactly the candidate digests
-      this run was started with. It
+      this run was started with, and `verify` and `release-commit` to have
+      found the same `dev-images.yml` run. It
       writes the image record the push and the notes use from the outputs,
       and requires the installer job's record to name this version and
       commit;
    3. runs the version check with the App token, which can write and so
       also sees drafts: a tag, a published release, a draft for another
       commit or several drafts stop the run;
-   4. pushes the verified image archives with `hack/release-push-images.sh`
+   4. requires both packages to answer the candidate digests without
+      credentials once more, so a package made private since
+      `release-commit` stops the run before anything is pushed; then
+      pushes the verified image archives with `hack/release-push-images.sh`
       (below), then reads back from GHCR, without credentials, with
       `hack/release-candidate-images.sh compare`, that each image's release
       tag and its `main-<sha>` tag both answer the candidate digest; a
