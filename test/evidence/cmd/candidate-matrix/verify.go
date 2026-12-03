@@ -302,8 +302,9 @@ func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, 
 	}
 	var report strings.Builder
 	fmt.Fprintf(&report, "# Candidate v0.1 verdict\n\n- Candidate commit: `%s`\n- Operator image: `%s`\n"+
-		"- CUBRID image: `%s`\n\n**Overall v0.1 verdict: %s**\n\n",
-		manifest.Candidate.Commit, manifest.Candidate.Operator, manifest.Candidate.CUBRID, shown)
+		"- CUBRID image: `%s`\n- Workload client image: `%s`\n\n**Overall v0.1 verdict: %s**\n\n",
+		manifest.Candidate.Commit, manifest.Candidate.Operator, manifest.Candidate.CUBRID,
+		manifest.Candidate.Workload, shown)
 	report.WriteString("The automated checks pass only when every required variant is recorded by finished, " +
 		"indexed runs of registered lanes on this commit and these images, each record is a pass its evidence " +
 		"supports, and every must-measure record is measured without a safety violation. Raw and judged " +
@@ -417,6 +418,12 @@ func verifyRun(c candidate, source run, dir string) verifiedRun {
 	}
 	if vr.problem == "" && source.Level == evidence.LevelKind {
 		vr.problem = podImageProblem(root, c, source.Files)
+	}
+	if vr.problem == "" && source.Level == evidence.LevelVMLab && slices.ContainsFunc(actual.Results, goEligible) {
+		// A run none of whose results could count as Go, such as an attempt the
+		// lab refused before it created anything, has no record to read and is
+		// No-Go for its results already, whose reasons are the more telling.
+		vr.problem = labRecordProblem(root, c, source)
 	}
 	for _, result := range actual.Results {
 		problem := vr.problem

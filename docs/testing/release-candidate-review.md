@@ -28,6 +28,7 @@ an empty string that happens to compare equal.
 | Candidate install manifest + SHA-256 | _Not assessed_ |
 | Operator image repository and observed digest | _Not assessed_ |
 | Derived Instance Manager image and observed digest | _Not assessed_ |
+| Workload client image digest (the `workload-client` image of the same `dev-images.yml` run; the VM-lab runs' `-workload-image`) | _Not assessed_ |
 | CUBRID base image identity and observed engine build | _Not assessed_ |
 | Kubernetes distribution/version, architecture, StorageClass (CSI untested) | _Not assessed_ |
 | Storage and object-store scope, including retention | _Not assessed_ |
@@ -248,8 +249,33 @@ into the bundles. The rules, failing closed:
   form, is No-Go. The run must show at least one started container of each
   image. These snapshots are not themselves indexed by digest, so a bundle
   rewritten together with them is still detected only by comparing the
-  bundle with its Actions artifact digest. VM-lab runs are not checked
-  this way.
+  bundle with its Actions artifact digest. VM-lab runs are checked from
+  their own record instead (next item).
+- A VM-lab run is also checked against what its harness recorded of itself
+  and of what ran, in its `LAB01/record.json`; the two smoke lanes
+  (`lab-installed-smoke`, `lab-preallocated-component-smoke`) record
+  `LAB00/record.json` instead, where the same checks apply except the workload
+  client one. The record must be indexed with a digest and readable, and a run
+  none of whose results could count as Go (for example an attempt the lab
+  refused before it created anything) is judged by its results alone. Each
+  refusal names the value that differs:
+  - **Workload client image.** The candidate's `workloadImageDigest` must be
+    the digest of `expectedWorkloadImage`, the digest-pinned image the run was
+    given. A tag, a missing value or another digest is refused.
+  - **Harness build.** `harnessBuild.revision` must be the candidate's full
+    commit and `harnessBuild.modified` must be `false`. A different commit,
+    `modified: true`, and `unknown` or a missing value for either are refused.
+    The harness is built from a clean clone at the candidate commit
+    ([harness build](installed-smoke.md#harness-build)); a harness built from
+    another commit is not accepted.
+  - **Observed images.** The manager Pods of `operator` and `operatorAfter`
+    must each report the candidate's manager digest as their `imageID`, and
+    the member Pods of `members` and `membersAfter` (the database Pod
+    `database` for a smoke lane) the candidate's Instance Manager digest. An
+    observation that is missing or empty, a Pod with no image ID, or an image
+    ID in no digest form is refused, and so is another digest. Only the digest
+    part is compared, so a bare digest and `<repository>@sha256:<hex>` are the
+    same, as for `summary.json`.
 - A required variant is every registered result, at the Kind and VM-lab
   levels, of S00–S07 and S10–S15 whose v0.1 scope is must-pass or
   must-measure. It is Go only when it has at least one record and every

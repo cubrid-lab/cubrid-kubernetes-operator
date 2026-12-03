@@ -1,0 +1,275 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package main
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
+)
+
+const (
+	workloadRepository = "ghcr.io/cubrid-lab/cubrid-kubernetes-operator/workload-client@"
+	otherWorkload      = "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+	labRunCheck        = "| " + powerOffRunID + " | vm-lab | lab-installed-ha-s04 | NO-GO: "
+)
+
+// labRecordJSON is the part of a VM-lab run's LAB01/record.json (LAB00 for the
+// two smoke lanes) the verifier reads, for a harness built from the
+// candidate's commit on a clean tree and Pods on the candidate's images. The
+// other fields of the real record are not needed here.
+func labRecordJSON(lane, operator, cubrid string, change func(map[string]any)) []byte {
+	pod := func(name, repository, digest string) map[string]any {
+		return map[string]any{"pod": name, "uid": "u-" + name, "node": "node-1", "imageID": repository + digest}
+	}
+	manager := func() map[string]any {
+		return map[string]any{"deploymentUID": "d", "pods": []any{
+			pod("controller-manager-0", managerRepository, imageDigest(operator))}}
+	}
+	member := func(name string) any { return pod(name, instanceRepository, imageDigest(cubrid)) }
+	record := map[string]any{
+		"harnessBuild": map[string]any{"revision": candidateCommit, "modified": "false", "goVersion": "go1.26.0"},
+		"operator":     manager(), "operatorAfter": manager(),
+	}
+	if lane == "lab-installed-smoke" || lane == "lab-preallocated-component-smoke" {
+		record["database"] = member("standalone-0")
+	} else {
+		record["expectedWorkloadImage"] = workloadRepository + candidateWorkload
+		record["members"] = []any{member("hab-0"), member("hab-1"), member("hab-2")}
+		record["membersAfter"] = []any{member("hab-0"), member("hab-1"), member("hab-2")}
+	}
+	if change != nil {
+		change(record)
+	}
+	data, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		panic(err)
+	}
+	return append(data, '\n')
+}
+
+// rewriteLabRecord replaces a run's record file with the one change makes of
+// the usual one and indexes the new bytes, so that only the record's content
+// differs from an accepted run.
+func rewriteLabRecord(t *testing.T, root string, manifest *index, runID, file string, change func(map[string]any)) {
+	t.Helper()
+	var source run
+	for _, r := range manifest.Runs {
+		if r.ID == runID {
+			source = r
+		}
+	}
+	entry := indexEntry(t, manifest, runID, file)
+	*entry = writeFile(t, filepath.Join(root, runID), file,
+		labRecordJSON(source.Lane, source.Environment.Operator, source.Environment.CUBRID, change))
+}
+
+// requireRunNoGo checks that the run's row of the report is No-Go with the
+// reason, and that the candidate is No-Go.
+func requireRunNoGo(t *testing.T, root string, manifest index, want ...string) {
+	t.Helper()
+	out, ok := runVerifier(t, root, manifest, v01Families)
+	if ok || !strings.Contains(out, overallNoGo) {
+		t.Fatalf("the candidate is not No-Go:\n%s", out)
+	}
+	if !strings.Contains(out, labRunCheck) {
+		t.Fatalf("the VM-lab run is not shown as No-Go:\n%s", out)
+	}
+	for _, text := range want {
+		if !strings.Contains(out, text) {
+			t.Errorf("the report does not say %q:\n%s", text, out)
+		}
+	}
+}
+
+// A VM-lab run whose record holds the candidate's workload client, a clean
+// harness built from the candidate's commit and Pods on the candidate's
+// images stays Go, including when the Pod image IDs are bare digests.
+func TestVerifierAcceptsALabRecordOfTheCandidate(t *testing.T) {
+	root, manifest := buildCandidate(t, nil)
+	rewriteLabRecord(t, root, &manifest, powerOffRunID, haRecordPath, func(r map[string]any) {
+		r["operator"].(map[string]any)["pods"].([]any)[0].(map[string]any)["imageID"] = candidateOperator
+		r["members"].([]any)[0].(map[string]any)["imageID"] = candidateCUBRID
+	})
+	out, ok := runVerifier(t, root, manifest, v01Families)
+	if !ok || !strings.Contains(out, overallGo) {
+		t.Fatalf("a record of the candidate is not Go:\n%s", out)
+	}
+}
+
+// Each of these changes one observation of the record and keeps everything
+// else the candidate's, so the refusal comes from that observation alone and
+// names it.
+func TestVerifierRefusesALabRecordThatDiffersFromTheCandidate(t *testing.T) {
+	setBuild := func(key, value string) func(map[string]any) {
+		return func(r map[string]any) { r["harnessBuild"].(map[string]any)[key] = value }
+	}
+	otherCommit := strings.Repeat("d", 40)
+	tests := map[string]struct {
+		change func(map[string]any)
+		want   string
+	}{
+		"another workload client image": {func(r map[string]any) {
+			r["expectedWorkloadImage"] = workloadRepository + otherWorkload
+		}, "workload client image " + otherWorkload + ", expected " + candidateWorkload},
+		"a workload client image by tag": {func(r map[string]any) {
+			r["expectedWorkloadImage"] = "ghcr.io/cubrid-lab/cubrid-kubernetes-operator/workload-client:main"
+		}, "no workload client image digest"},
+		"no workload client image": {func(r map[string]any) { delete(r, "expectedWorkloadImage") },
+			"no workload client image digest"},
+		"a harness built from another commit": {setBuild("revision", otherCommit),
+			"harnessBuild revision " + otherCommit + ", but the candidate commit is " + candidateCommit},
+		"an unknown harness revision": {setBuild("revision", "unknown"), "harnessBuild revision \"unknown\""},
+		"no harness revision":         {func(r map[string]any) { delete(r, "harnessBuild") }, "harnessBuild revision \"\""},
+		"a modified harness tree":     {setBuild("modified", "true"), "harnessBuild modified \"true\""},
+		"an unknown modified flag":    {setBuild("modified", "unknown"), "harnessBuild modified \"unknown\""},
+		"no manager observation": {func(r map[string]any) {
+			r["operator"] = map[string]any{"deploymentUID": "d", "pods": []any{}}
+		}, "no manager Pod observation in operator"},
+		"no manager observation after": {func(r map[string]any) { delete(r, "operatorAfter") },
+			"no manager Pod observation in operatorAfter"},
+		"another manager image": {func(r map[string]any) {
+			r["operatorAfter"].(map[string]any)["pods"].([]any)[0].(map[string]any)["imageID"] =
+				managerRepository + otherDigest
+		}, "manager image " + otherDigest + ", expected " + candidateOperator},
+		"a manager image ID in no digest form": {func(r map[string]any) {
+			r["operator"].(map[string]any)["pods"].([]any)[0].(map[string]any)["imageID"] = "docker://abc"
+		}, "in no digest form"},
+		"no member observation": {func(r map[string]any) { r["members"] = []any{} },
+			"no Instance Manager Pod observation in members"},
+		"no member observation after": {func(r map[string]any) { delete(r, "membersAfter") },
+			"no Instance Manager Pod observation in membersAfter"},
+		"another Instance Manager image on one member": {func(r map[string]any) {
+			r["membersAfter"].([]any)[2].(map[string]any)["imageID"] = instanceRepository + otherDigest
+		}, "Instance Manager image " + otherDigest + ", expected " + candidateCUBRID},
+		"a member without an image ID": {func(r map[string]any) {
+			r["members"].([]any)[1].(map[string]any)["imageID"] = ""
+		}, "Pod hab-1 with no image ID"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			root, manifest := buildCandidate(t, nil)
+			rewriteLabRecord(t, root, &manifest, powerOffRunID, haRecordPath, tc.change)
+			requireRunNoGo(t, root, manifest, tc.want, haRecordPath)
+		})
+	}
+}
+
+// A VM-lab run without the record, with it marked unavailable, with it
+// unreadable or with it not a JSON object cannot show its harness or images.
+func TestVerifierRefusesAMissingOrUnreadableLabRecord(t *testing.T) {
+	tests := map[string]struct {
+		change func(t *testing.T, root string, manifest *index)
+		want   string
+	}{
+		"not indexed": {func(t *testing.T, root string, manifest *index) {
+			for i := range manifest.Runs {
+				if manifest.Runs[i].ID == powerOffRunID {
+					for j, f := range manifest.Runs[i].Files {
+						if f.Path == haRecordPath {
+							manifest.Runs[i].Files = append(manifest.Runs[i].Files[:j], manifest.Runs[i].Files[j+1:]...)
+							break
+						}
+					}
+				}
+			}
+		}, haRecordPath + " is not indexed"},
+		"unreadable": {func(t *testing.T, root string, manifest *index) {
+			*indexEntry(t, manifest, powerOffRunID, haRecordPath) =
+				writeFile(t, filepath.Join(root, powerOffRunID), haRecordPath, []byte("{\"harnessBuild\": {"))
+		}, haRecordPath + " could not be read"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			root, manifest := buildCandidate(t, nil)
+			tc.change(t, root, &manifest)
+			requireRunNoGo(t, root, manifest, tc.want)
+		})
+	}
+}
+
+// The two smoke lanes record LAB00, which runs no workload client: the same
+// harness and Pod image checks read it, and no workload client digest.
+func TestVerifierChecksTheSmokeLaneRecord(t *testing.T) {
+	smoke := func(t *testing.T, change func(map[string]any)) (string, index) {
+		root, manifest := buildCandidate(t, func(runs []evidence.Summary) {
+			for i := range runs {
+				if runs[i].RunID == powerOffRunID {
+					runs[i].Lane = "lab-installed-smoke"
+					runs[i].Scenarios = []evidence.Scenario{passed("LAB00", "")}
+					runs[i].Scenarios[0].Evidence = []string{smokeRecordPath}
+				}
+			}
+		})
+		if change != nil {
+			rewriteLabRecord(t, root, &manifest, powerOffRunID, smokeRecordPath, change)
+		}
+		return root, manifest
+	}
+	t.Run("the candidate's", func(t *testing.T) {
+		root, manifest := smoke(t, nil)
+		out, _ := runVerifier(t, root, manifest, v01Families)
+		if strings.Contains(out, "| "+powerOffRunID+" | vm-lab | lab-installed-smoke | NO-GO") {
+			t.Fatalf("a smoke record of the candidate was refused:\n%s", out)
+		}
+	})
+	t.Run("another database image", func(t *testing.T) {
+		root, manifest := smoke(t, func(r map[string]any) {
+			r["database"].(map[string]any)["imageID"] = instanceRepository + otherDigest
+		})
+		out, _ := runVerifier(t, root, manifest, v01Families)
+		if !strings.Contains(out, smokeRecordPath+" records in database Pod standalone-0 on the Instance Manager image "+otherDigest) {
+			t.Fatalf("another database image was not named:\n%s", out)
+		}
+	})
+	t.Run("a modified harness", func(t *testing.T) {
+		root, manifest := smoke(t, func(r map[string]any) { r["harnessBuild"].(map[string]any)["modified"] = "true" })
+		out, _ := runVerifier(t, root, manifest, v01Families)
+		if !strings.Contains(out, smokeRecordPath+" records harnessBuild modified \"true\"") {
+			t.Fatalf("a modified harness was not named:\n%s", out)
+		}
+	})
+}
+
+// The index of version 2 names the workload client digest. Version 1 has none
+// and is refused, so that no index can skip the comparison it drives.
+func TestIndexRequiresTheWorkloadClientDigest(t *testing.T) {
+	_, manifest := buildCandidate(t, nil)
+	write := func(m index) string {
+		path := filepath.Join(t.TempDir(), "index.json")
+		writeJSON(t, path, m)
+		return path
+	}
+	old := manifest
+	old.Version = "1"
+	if _, err := readIndex(write(old)); err == nil || !strings.Contains(err.Error(), "version 1") {
+		t.Errorf("an index of version 1 was read: %v", err)
+	}
+	for name, digest := range map[string]string{"missing": "", "a tag": "workload:main", "short": "sha256:6666"} {
+		changed := manifest
+		changed.Candidate.Workload = digest
+		if _, err := readIndex(write(changed)); err == nil || !strings.Contains(err.Error(), "workload client") {
+			t.Errorf("%s workload client digest was read: %v", name, err)
+		}
+	}
+	if _, err := readIndex(write(manifest)); err != nil {
+		t.Errorf("the index of the candidate was refused: %v", err)
+	}
+}

@@ -329,5 +329,11 @@ A value the binary does not hold is
 recorded as `unknown`. `go build -buildvcs=false` leaves `revision` and
 `modified` `unknown`, and so do `go run` and `go test` by default;
 `-buildvcs=true` makes those two stamp them. `-commit` declares the installed
-Operator's commit and never fills them. The values are recorded only: no
-verdict and no verifier reads them.
+Operator's commit and never fills them. No verdict of the run reads them. The
+release-candidate verifier does, in each VM-lab run's record (`LAB01/record.json`,
+or `LAB00/record.json` for the two smoke lanes): it refuses a run whose
+`revision` is not the candidate's full commit, whose `modified` is not `false`,
+or for which either is `unknown` or missing
+([the verifier's rules](release-candidate-review.md#v01-gono-go-verifier)). A
+candidate's VM-lab runs therefore need a harness built, as above, from a clean
+clone at the candidate commit.
