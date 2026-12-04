@@ -362,6 +362,27 @@ func TestVerifierRefusesADuplicateKeyInALabRecord(t *testing.T) {
 	requireRunNoGo(t, root, manifest, "twice, or in two cases")
 }
 
+// Two spellings of one key that Go's decoder treats as the same field by
+// Unicode case folding are refused even when they do not lowercase to the same
+// text: the long s (U+017F) folds with s but lowercases to itself, so the
+// verifier and a reader of the file could take different revisions.
+func TestVerifierRefusesAUnicodeCaseEquivalentKeyInALabRecord(t *testing.T) {
+	root, manifest := buildCandidate(t, nil)
+	data := string(labRecordJSON("lab-installed-ha-s04", candidateOperator, candidateCUBRID, nil))
+	if !strings.Contains(data, `"revision"`) {
+		t.Fatal("the record has no harness build revision to repeat")
+	}
+	// Control: the ordinary record is accepted.
+	if out, ok := runVerifier(t, root, manifest, v01Families); !ok || !strings.Contains(out, overallGo) {
+		t.Fatalf("the ordinary record is not Go:\n%s", out)
+	}
+	twin := "\"revi\u017fion\": \"0000000000000000000000000000000000000000\", "
+	text := strings.Replace(data, `"revision"`, twin+`"revision"`, 1)
+	*indexEntry(t, &manifest, powerOffRunID, haRecordPath) =
+		writeFile(t, filepath.Join(root, powerOffRunID), haRecordPath, []byte(text))
+	requireRunNoGo(t, root, manifest, "twice, or in two cases")
+}
+
 // A run none of whose results could count as Go holds no record to check and
 // stays No-Go for its own result, with that reason and not a missing record.
 func TestVerifierJudgesARunWithoutAGoResultByItsResults(t *testing.T) {
