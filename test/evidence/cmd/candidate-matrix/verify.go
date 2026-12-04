@@ -46,6 +46,8 @@ const (
 	s08Note = "covered by repeated S04 and S07 runs (maintainer decision 2026-11-23, #126)"
 	// acknowledgedMissing counts acknowledged writes a member lacks.
 	acknowledgedMissing = "acknowledgedMissing"
+	// outcomeUnknown counts operations whose outcome the client could not tell.
+	outcomeUnknown = "outcomeUnknown"
 	// afterPathClosed counts established-session writes acknowledged after
 	// the managed -rw path was observed closed.
 	afterPathClosed = "establishedAcknowledgedAfterPathClosed"
@@ -130,7 +132,7 @@ var measurementKinds = map[string]measureKind{
 	shortestStableFor: durationValue, "faultConfirmedWithin": durationValue, partitionHeldFor: durationValue,
 	"quarantineSeenWithin": durationValue, "rwScaledDownWithin": durationValue, "rwPodsGoneWithin": durationValue,
 	"rwEndpointsEmptyWithin": durationValue, "newConnectionsStoppedWithin": durationValue,
-	acknowledgedMissing: countValue, "outcomeUnknown": countValue, "operationsNotAcknowledged": countValue,
+	acknowledgedMissing: countValue, outcomeUnknown: countValue, "operationsNotAcknowledged": countValue,
 	membersDiverged: countValue, afterPathClosed: countValue,
 	"establishedAcknowledgedAfterFault": countValue,
 	finalMaster:                         nameValue,
@@ -153,8 +155,11 @@ var (
 	s07Closure = []string{"rwScaledDownWithin", "quarantineSeenWithin", "rwPodsGoneWithin",
 		"rwEndpointsEmptyWithin", "newConnectionsStoppedWithin"}
 	// No write may be acknowledged on an established session after the
-	// managed -rw path was proven closed.
-	s07Safety = []string{afterPathClosed}
+	// managed -rw path was proven closed. No acknowledged write may be missing
+	// on a member and no rows may differ between members: a run reporting
+	// either is No-Go when indexed, also on a raw pass (maintainer decision of
+	// 2026-12-04 UTC on #126, item 3), as on the disclosed paths.
+	s07Safety = []string{afterPathClosed, acknowledgedMissing, membersDiverged}
 	// masterKeptMeasured replaces the master-isolated rule for a run that kept
 	// the cut-off master without a trigger: no trigger closed the managed -rw
 	// path, so its closure is not measured, while the role sweeps, the member
@@ -174,17 +179,19 @@ var (
 // not been decided.
 var v01Measured = map[string]measuredRule{
 	gracefulKey: {
-		measured: []string{recoveryTime, stableFor, acknowledgedMissing, "outcomeUnknown",
+		measured: []string{recoveryTime, stableFor, acknowledgedMissing, outcomeUnknown,
 			"primaryUnresolvedFor", "routingNotReadyFor"},
 		zero: []string{acknowledgedMissing},
 	},
 	// A passed S04 run has recorded each of these: the pass needs the node
 	// back, every client acknowledged after the taint and after the return,
-	// and the stable period reached.
+	// the stable period reached and the data check's report. The two data
+	// counts are disclosed, not judged: neither must be zero on a pass, and
+	// no zero RPO is claimed.
 	powerOffKey: {
 		measured: []string{"confirmedOffAfter", "fencedAfter", "promotedWithin", failoverWithin,
 			"vmReturnWithin", "returnWithin", "returnWriteOutage", "convergedWithin", shortestStableFor,
-			finalMaster, "operationsNotAcknowledged"},
+			finalMaster, "operationsNotAcknowledged", acknowledgedMissing, outcomeUnknown},
 	},
 	masterIsolatedKey: {
 		measured: slices.Concat(s07Common, s07Closure), zero: s07Safety},
@@ -885,9 +892,9 @@ var reachedLimits = map[string]map[string]string{
 }
 
 // disclosedZero are the data counts that must be 0 on a disclosed
-// measurement, beyond the safety counts of its v01Measured rule: no
-// acknowledged write missing and, for S07, no rows that differ between
-// members.
+// measurement: no acknowledged write missing and, for S07, no rows that
+// differ between members. For S07 the v01Measured rule requires the same of
+// a pass.
 var disclosedZero = map[string][]string{
 	powerOffKey:       {acknowledgedMissing},
 	masterIsolatedKey: {acknowledgedMissing, membersDiverged},

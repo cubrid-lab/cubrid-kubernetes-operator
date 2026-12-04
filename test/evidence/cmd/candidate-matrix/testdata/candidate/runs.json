@@ -199,7 +199,9 @@
           "returnWriteOutage": "3.2s",
           "shortestStableFor": "31.5s",
           "finalMaster": "cluster-cubrid-1",
-          "operationsNotAcknowledged": 3
+          "operationsNotAcknowledged": 3,
+          "acknowledgedMissing": 0,
+          "outcomeUnknown": 2
         },
         "limits": {
           "vm_return_limit": "10m0s"

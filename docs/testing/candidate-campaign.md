@@ -170,7 +170,10 @@ follows:
   higher-rank partition variant No-Go. It is not left out of the index to keep
   the candidate Go.
 
-**This reading needs the maintainer's confirmation.** Running the item 6
+The maintainer confirmed this reading on 2026-12-04 UTC
+([#126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7396713855),
+item 3); the verifier refuses such a run of every S07 variant, also when
+its raw verdict is `pass`. Running the item 6
 runs outside the candidate index, for example on a build that is not the
 candidate, is not decided here and is not part of this table.
 

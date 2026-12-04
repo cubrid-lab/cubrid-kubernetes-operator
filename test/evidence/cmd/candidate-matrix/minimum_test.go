@@ -117,6 +117,8 @@ func TestVerifierRequiresTheMinimumEvidence(t *testing.T) {
 		s03Timeline  = "S03/abrupt/timeline.jsonl"
 		s01History   = "S01/history.jsonl"
 		brokerAgreed = "S05/one-broker-pod/agreement.txt"
+		kindHealth   = "member-rebuild/rebuilt-member-health.jsonl"
+		labHealth    = "S10/rebuilt-member-health.jsonl"
 	)
 	kindStart := time.Date(2026, 12, 8, 1, 0, 0, 0, time.UTC)
 	tests := []struct {
@@ -196,6 +198,55 @@ func TestVerifierRequiresTheMinimumEvidence(t *testing.T) {
 				sc.Evidence = slices.DeleteFunc(sc.Evidence, func(p string) bool { return p == "S10/data-check.json" })
 			}, want: "required evidence S10/data-check.json: MISSING EVIDENCE"},
 	}
+	// A file that must hold records but holds only whitespace is indexed with
+	// its hash and not empty in bytes, yet records nothing.
+	blank := func() []byte { return []byte("\n \t\r\n") }
+	for _, f := range []struct{ key, runID, file string }{
+		{rebuildKey, kindRunID, kindHealth}, {labRebuildKey, vmRunID, labHealth},
+		{s01Key, kindRunID, s01History}, {s03Key, kindRunID, s03Timeline}} {
+		tests = append(tests, struct {
+			name, key, file string
+			runID           string
+			mutate          func([]evidence.Summary)
+			content         func() []byte
+			want            string
+		}{name: "only blank lines in " + f.file, key: f.key, runID: f.runID, file: f.file, content: blank,
+			want: "required evidence " + f.file + ": EMPTY EVIDENCE: no JSON records"})
+	}
+	// A rebuilt member's health steps are timed on the runner's clock, as the
+	// run's start and finish are, at both levels.
+	vmStart := time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)
+	for _, f := range []struct {
+		key, runID, file string
+		start            time.Time
+	}{{rebuildKey, kindRunID, kindHealth, kindStart}, {labRebuildKey, vmRunID, labHealth, vmStart}} {
+		for _, s := range []struct {
+			name, fields, want string
+		}{
+			{"of an earlier run", healthTimes(f.start.Add(-time.Hour), f.start.Add(-time.Hour+time.Second)),
+				staleLine1},
+			{"timed after the run finished", healthTimes(f.start.Add(2*time.Hour), f.start.Add(2*time.Hour+time.Second)),
+				staleLine1},
+			{"ending after the run finished", healthTimes(f.start.Add(time.Minute), f.start.Add(2*time.Hour)),
+				staleLine1},
+			{"without a start", fmt.Sprintf("%q:%q", "end", f.start.Add(time.Minute).Format(time.RFC3339Nano)),
+				"MALFORMED EVIDENCE: line 1 has no start and end time"},
+			{"without an end", fmt.Sprintf("%q:%q", "start", f.start.Add(time.Minute).Format(time.RFC3339Nano)),
+				"MALFORMED EVIDENCE: line 1 has no start and end time"},
+			{"ending before it starts", healthTimes(f.start.Add(2*time.Minute), f.start.Add(time.Minute)),
+				"MALFORMED EVIDENCE: line 1 ends before it starts"},
+		} {
+			line := "{\"index\":0,\"kind\":\"health\"," + s.fields + "}\n"
+			tests = append(tests, struct {
+				name, key, file string
+				runID           string
+				mutate          func([]evidence.Summary)
+				content         func() []byte
+				want            string
+			}{name: "a health step " + s.name + " in " + f.file, key: f.key, runID: f.runID, file: f.file,
+				content: func() []byte { return []byte(line) }, want: "required evidence " + f.file + ": " + s.want})
+		}
+	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			root, manifest := buildCandidate(t, tc.mutate)
@@ -213,6 +264,46 @@ func TestVerifierRequiresTheMinimumEvidence(t *testing.T) {
 			if row := requiredRow(t, out, tc.key); !strings.Contains(row, "| NO-GO |") ||
 				!strings.Contains(row, tc.want) {
 				t.Errorf("row of %s does not say %q: %s", tc.key, tc.want, row)
+			}
+		})
+	}
+}
+
+// healthTimes are the start and end fields of a rebuilt member's health step.
+func healthTimes(start, end time.Time) string {
+	return fmt.Sprintf("%q:%q,%q:%q", "start", start.Format(time.RFC3339Nano), "end", end.Format(time.RFC3339Nano))
+}
+
+// Blank lines around and between records are skipped, and a health step
+// timed within the run is from it, at either level: such files leave the
+// candidate Go.
+func TestVerifierAcceptsRecordsBetweenBlankLinesAndHealthStepsOfTheRun(t *testing.T) {
+	kindStart := time.Date(2026, 12, 8, 1, 0, 0, 0, time.UTC)
+	vmStart := time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)
+	step := func(start time.Time) string {
+		return "{\"index\":0,\"kind\":\"health\"," + healthTimes(start.Add(time.Minute),
+			start.Add(time.Minute+time.Second)) + "}\n"
+	}
+	tests := []struct {
+		name, runID, file, content string
+	}{
+		{"a Kind history with blank lines around its record", kindRunID, "S01/history.jsonl",
+			fmt.Sprintf("\n \n{\"t\":%q,\"client\":\"c1\",\"event\":\"attempted\"}\n\n",
+				kindStart.Add(time.Minute).Format(time.RFC3339Nano))},
+		{"a Kind health step within the run", kindRunID, "member-rebuild/rebuilt-member-health.jsonl",
+			step(kindStart)},
+		{"a Kind health step within the whole-second slack", kindRunID, "member-rebuild/rebuilt-member-health.jsonl",
+			"{\"index\":0,\"kind\":\"health\"," + healthTimes(kindStart.Add(-time.Second/2),
+				kindStart.Add(50*time.Minute+time.Second/2)) + "}\n"},
+		{"a VM-lab health step within the run", vmRunID, "S10/rebuilt-member-health.jsonl", step(vmStart)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root, manifest := buildCandidate(t, nil)
+			replaceIndexed(t, root, &manifest, tc.runID, tc.file, []byte(tc.content))
+			out, ok := runVerifier(t, root, manifest, v01Families)
+			if !ok || !strings.Contains(out, overallGo) {
+				t.Fatalf("not Go:\n%s", out)
 			}
 		})
 	}

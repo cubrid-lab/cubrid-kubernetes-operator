@@ -296,9 +296,10 @@ into the bundles. The rules, failing closed:
   list every file the
   [minimum evidence table](scenario-contract.md#minimum-evidence-of-each-required-result)
   names for its result, and each must be well formed: one JSON object in a
-  `.json` file, a JSON object on every line of a `.jsonl` file, and every
-  `timeline.jsonl` line (and on Kind every `history.jsonl` line) timed
-  within the run. A missing, malformed, truncated or stale file is No-Go,
+  `.json` file, a JSON object on every line of a `.jsonl` file and at
+  least one in it, every `timeline.jsonl` line (and on Kind every
+  `history.jsonl` line) timed within the run, and every S10
+  `rebuilt-member-health.jsonl` step started and ended within the run. A missing, malformed, truncated or stale file is No-Go,
   named in the reason. Logs, cluster snapshots, the manager's memory and
   the optional files are not required of a result, though a Kind run needs
   its Pod snapshots for the image check above. Any other record keeps its raw
@@ -309,8 +310,12 @@ into the bundles. The rules, failing closed:
   count, a non-empty name, or a non-empty map of counts; `unknown`, an
   empty value or another type is No-Go. Acknowledged writes on the
   established S07 session after the managed `-rw` path was observed closed
-  must be `0`, and S03 `graceful` must miss no acknowledged write. The raw
-  verdict is always shown as recorded.
+  must be `0`, every S07 variant must miss no acknowledged write
+  (`acknowledgedMissing`) and hold no rows that differ between members
+  (`membersDiverged`), and S03 `graceful` must miss no acknowledged write.
+  S04 `power-off` must record `acknowledgedMissing` and `outcomeUnknown`
+  as whole counts, which need not be `0`. The raw verdict is always shown
+  as recorded.
 - The registered S07 variants cut network traffic both ways. An S07 record
   whose `partitionDirection` measurement is `inbound`, `outbound` or any
   value other than the name `both` (an empty or non-string value included)
