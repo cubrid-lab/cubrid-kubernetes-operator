@@ -234,7 +234,10 @@ The installed S04 `power-off` result records the acknowledged writes missing
 on a member as `acknowledgedMissing` and the operations whose outcome the
 client could not tell as `outcomeUnknown` (the names of the Kind S03 result).
 Both are `unknown` when the data check produced no report, and neither
-changes the verdict.
+changes the verdict. The candidate verifier requires both of a passed run
+as recorded whole counts (missing, `unknown`, another type or a negative
+number is No-Go) and does not require them to be zero: a measured loss
+is disclosed for review, not hidden.
 
 **S07 release claim:** the Operator offers **best-effort closure of the
 managed `-rw` Broker path**, not prevention of CUBRID native promotion or
@@ -246,6 +249,12 @@ assertion, as do identity-safe quarantine persistence, release and truthful
 Conditions. Loss of writes acknowledged *before* actual closure, including
 the 13–73 missing rows in #702, and an engine-elected master without those
 writes must be recorded and disclosed, not called fixed or silently hidden.
+An indexed run of any S07 variant that reports acknowledged writes missing
+on a member (`acknowledgedMissing`) or rows that differ between members
+(`membersDiverged`) is No-Go for the candidate, also when its raw verdict
+is `pass`, which is kept (maintainer decision of 2026-12-04 UTC on
+[#126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7396713855),
+item 3).
 If closure or the post-closure SQL observation is not established, the
 candidate claim is not qualified. The old 30-second `quarantine_limit` is
 reported for comparison, not a v0.1 numeric pass/fail criterion.
@@ -1195,9 +1204,9 @@ the table is checked as far as the bundle alone can decide:
 |---|---|---|
 | Missing | A file of the table not listed in the result's `evidence`, also when the index marks it `unavailable` | — |
 | `.json` | Anything but one JSON object, alone in the file: a file cut short does not parse | A whole object that lacks a field |
-| `.jsonl` | A line that is not a JSON object; when it is the last line, it is reported as truncated. Blank lines are skipped, as the history reader skips them | A file cut exactly at the end of a line |
+| `.jsonl` | A line that is not a JSON object; when it is the last line, it is reported as truncated. A file with no JSON object at all, such as one holding only blank lines, is refused as empty evidence. Blank lines between records are skipped, as the history reader skips them | A file cut exactly at the end of a line |
 | `.txt`, `member-log.jsonl` | Only what every listed file must pass: present and not empty | Where a text ends. A graceful-stop variant's `member-log.jsonl` is the followed container log as read, cut at the run's byte limit and not JSON, so it is checked as text |
-| Stale | A `timeline.jsonl` line whose `t` lies outside the run's `startedAt` to `finishedAt`, with one second of slack for times written in whole seconds; on Kind also a `history.jsonl` line, since its clients share the run's clock ([Measurements](#measurements)) | A VM-lab history: its times are the client node's clock. Any other file: it records no time the run's clock can be compared with |
+| Stale | A `timeline.jsonl` line whose `t` lies outside the run's `startedAt` to `finishedAt`, with one second of slack for times written in whole seconds; on Kind also a `history.jsonl` line, since its clients share the run's clock ([Measurements](#measurements)). At both levels a `rebuilt-member-health.jsonl` step whose `start` or `end` lies outside the run, with the same slack; a step without both times, or one that ends before it starts, is refused as malformed. The S10 observer times each step in the runner's process, on the clock that records the run's start and finish | A VM-lab history: its times are the client node's clock. Any other file: it records no time the run's clock can be compared with |
 
 These are never required, because this contract lets them be missing or says
 that they decide nothing: `logs/` and `cluster/` (collected on the VM lab

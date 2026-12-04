@@ -225,13 +225,22 @@ func formatProblem(file string, data []byte, run evidence.RecordedRun) string {
 	return ""
 }
 
-// linesProblem is what makes a JSON lines file malformed, truncated or stale,
-// or "". A blank line is skipped, as the history reader in test/workload
-// skips it.
+// linesProblem is what makes a JSON lines file malformed, truncated, stale or
+// empty, or "". A blank line is skipped, as the history reader in
+// test/workload skips it, but a file without a single JSON object records
+// nothing. A rebuilt member's health step is timed by its start and end,
+// which the S10 observer (test/faults/rebuildhealth.go) takes in the
+// runner's process on the clock that records the run's start and finish, on
+// Kind and on the VM lab alike.
 func linesProblem(file string, data []byte, run evidence.RecordedRun) string {
 	timed := path.Base(file) == "timeline.jsonl" ||
 		(path.Base(file) == "history.jsonl" && run.Summary.Environment.Level == evidence.LevelKind)
+	health := path.Base(file) == "rebuilt-member-health.jsonl"
 	s := run.Summary
+	outside := func(t time.Time) bool {
+		return t.Before(s.StartedAt.Add(-staleSlack)) || t.After(s.FinishedAt.Add(staleSlack))
+	}
+	records := 0
 	lines := bytes.Split(data, []byte("\n"))
 	for i, text := range lines {
 		n := i + 1
@@ -245,6 +254,23 @@ func linesProblem(file string, data []byte, run evidence.RecordedRun) string {
 			}
 			return fmt.Sprintf("MALFORMED EVIDENCE: line %d is not a JSON object", n)
 		}
+		records++
+		if health {
+			var step struct {
+				Start *time.Time `json:"start"`
+				End   *time.Time `json:"end"`
+			}
+			switch {
+			case json.Unmarshal(text, &step) != nil || step.Start == nil || step.End == nil:
+				return fmt.Sprintf("MALFORMED EVIDENCE: line %d has no start and end time", n)
+			case step.End.Before(*step.Start):
+				return fmt.Sprintf("MALFORMED EVIDENCE: line %d ends before it starts", n)
+			case outside(*step.Start) || outside(*step.End):
+				return fmt.Sprintf("STALE EVIDENCE: line %d is timed %s to %s, outside the run (%s to %s)", n,
+					step.Start.UTC().Format(time.RFC3339Nano), step.End.UTC().Format(time.RFC3339Nano),
+					s.StartedAt.UTC().Format(time.RFC3339Nano), s.FinishedAt.UTC().Format(time.RFC3339Nano))
+			}
+		}
 		if !timed {
 			continue
 		}
@@ -254,11 +280,14 @@ func linesProblem(file string, data []byte, run evidence.RecordedRun) string {
 		if json.Unmarshal(text, &line) != nil || line.T == nil {
 			return fmt.Sprintf("MALFORMED EVIDENCE: line %d has no time", n)
 		}
-		if line.T.Before(s.StartedAt.Add(-staleSlack)) || line.T.After(s.FinishedAt.Add(staleSlack)) {
+		if outside(*line.T) {
 			return fmt.Sprintf("STALE EVIDENCE: line %d is timed %s, outside the run (%s to %s)", n,
 				line.T.UTC().Format(time.RFC3339Nano), s.StartedAt.UTC().Format(time.RFC3339Nano),
 				s.FinishedAt.UTC().Format(time.RFC3339Nano))
 		}
+	}
+	if records == 0 {
+		return "EMPTY EVIDENCE: no JSON records"
 	}
 	return ""
 }

@@ -54,6 +54,9 @@ const (
 	listedState        = "listed"
 	unexplained        = "no judged result accounts for"
 	failoverUnmeasured = "failoverWithin is not measured"
+	ackUnmeasured      = "acknowledgedMissing is not measured"
+	outcomeUnmeasured  = "outcomeUnknown is not measured"
+	staleLine1         = "STALE EVIDENCE: line 1"
 	otherImages        = "image digests are not the candidate's"
 )
 
@@ -431,7 +434,7 @@ func TestVerifierRequiresMeasurementsAndSafetyOfMeasuredVariants(t *testing.T) {
 		}, passedButNoGo, failoverUnmeasured},
 		{"count recorded as a string", gracefulKey, func(runs []evidence.Summary) {
 			scenarioOf(runs, kindRunID, "S03/graceful").Measurements[acknowledgedMissing] = "0"
-		}, passedButNoGo, "acknowledgedMissing is not measured"},
+		}, passedButNoGo, ackUnmeasured},
 		{"count recorded as a boolean", masterIsolatedKey, func(runs []evidence.Summary) {
 			scenarioOf(runs, vmRunID, "S07/master-isolated").Measurements[membersDiverged] = false
 		}, passedButNoGo, "membersDiverged is not measured"},
@@ -443,6 +446,73 @@ func TestVerifierRequiresMeasurementsAndSafetyOfMeasuredVariants(t *testing.T) {
 			scenarioOf(runs, powerOffRunID, "S04/power-off").CleanupSucceeded = &failed
 		}, passedButNoGo, "the cleanup did not succeed"},
 	}
+	// A passed S07 run of any variant that reports acknowledged writes missing
+	// on a member, or rows that differ between members, is No-Go when indexed
+	// (maintainer decision of 2026-12-04 UTC on #126, item 3): the raw pass is
+	// kept, and the counts are judged as the disclosed paths judge them.
+	for _, v := range []struct{ name, key string }{
+		{s07MasterIsolated, masterIsolatedKey}, {s07Higher, higherRankKey},
+		{s07Slave, slaveIsolatedKey}} {
+		set := func(counts map[string]any) func([]evidence.Summary) {
+			return func(runs []evidence.Summary) {
+				maps.Copy(scenarioOf(runs, vmRunID, v.name).Measurements, counts)
+			}
+		}
+		tests = append(tests, []struct {
+			name   string
+			key    string
+			mutate func([]evidence.Summary)
+			raw    string
+			want   string
+		}{
+			{v.name + " pass with 14 acknowledged writes missing and 14 rows diverged", v.key,
+				set(map[string]any{acknowledgedMissing: 14, membersDiverged: 14}), passedButNoGo,
+				"acknowledgedMissing is 14, not 0"},
+			{v.name + " pass with 14 acknowledged writes missing", v.key,
+				set(map[string]any{acknowledgedMissing: 14}), passedButNoGo, "acknowledgedMissing is 14, not 0"},
+			{v.name + " pass with 14 rows diverged", v.key,
+				set(map[string]any{membersDiverged: 14}), passedButNoGo, "membersDiverged is 14, not 0"},
+			{v.name + " pass with a write acknowledged after proven closure", v.key,
+				set(map[string]any{afterPathClosed: 1}), passedButNoGo, afterPathClosed + " is 1, not 0"},
+		}...)
+	}
+	// A passed S04 run must record both data counts as whole numbers; neither
+	// has to be zero (TestVerifierAcceptsMeasuredDataCountsOfAPass).
+	s04 := func(change func(map[string]any)) func([]evidence.Summary) {
+		return func(runs []evidence.Summary) { change(scenarioOf(runs, powerOffRunID, s04PowerOff).Measurements) }
+	}
+	tests = append(tests, []struct {
+		name   string
+		key    string
+		mutate func([]evidence.Summary)
+		raw    string
+		want   string
+	}{
+		{"power-off pass without acknowledgedMissing", powerOffKey,
+			s04(func(m map[string]any) { delete(m, acknowledgedMissing) }), passedButNoGo,
+			ackUnmeasured},
+		{"power-off pass without outcomeUnknown", powerOffKey,
+			s04(func(m map[string]any) { delete(m, outcomeUnknown) }), passedButNoGo,
+			outcomeUnmeasured},
+		{"power-off pass without either data count", powerOffKey,
+			s04(func(m map[string]any) { delete(m, acknowledgedMissing); delete(m, outcomeUnknown) }),
+			passedButNoGo, ackUnmeasured},
+		{"power-off pass with acknowledgedMissing unknown", powerOffKey,
+			s04(func(m map[string]any) { m[acknowledgedMissing] = evidence.Unknown }), passedButNoGo,
+			ackUnmeasured},
+		{"power-off pass with outcomeUnknown unknown", powerOffKey,
+			s04(func(m map[string]any) { m[outcomeUnknown] = evidence.Unknown }), passedButNoGo,
+			outcomeUnmeasured},
+		{"power-off pass with acknowledgedMissing recorded as a string", powerOffKey,
+			s04(func(m map[string]any) { m[acknowledgedMissing] = "0" }), passedButNoGo,
+			ackUnmeasured},
+		{"power-off pass with a negative acknowledgedMissing", powerOffKey,
+			s04(func(m map[string]any) { m[acknowledgedMissing] = -1 }), passedButNoGo,
+			ackUnmeasured},
+		{"power-off pass with a negative outcomeUnknown", powerOffKey,
+			s04(func(m map[string]any) { m[outcomeUnknown] = -1 }), passedButNoGo,
+			outcomeUnmeasured},
+	}...)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			root, manifest := buildCandidate(t, tc.mutate)
@@ -460,6 +530,40 @@ func TestVerifierRequiresMeasurementsAndSafetyOfMeasuredVariants(t *testing.T) {
 			}
 			if after := summaryDigests(t, root); !slices.Equal(before, after) {
 				t.Error("the verifier changed a recorded summary")
+			}
+		})
+	}
+}
+
+// A passed S04 run discloses its data counts without a zero rule: zero and a
+// measured loss both leave it Go, the loss shown for its review. A passed S07
+// run with every data count zero is Go.
+func TestVerifierAcceptsMeasuredDataCountsOfAPass(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func([]evidence.Summary)
+	}{
+		{"S07 variants with every data count zero", nil},
+		{"power-off with both data counts zero", func(runs []evidence.Summary) {
+			m := scenarioOf(runs, powerOffRunID, s04PowerOff).Measurements
+			m[acknowledgedMissing], m[outcomeUnknown] = 0, 0
+		}},
+		{"power-off with a measured loss and unknown outcomes", func(runs []evidence.Summary) {
+			m := scenarioOf(runs, powerOffRunID, s04PowerOff).Measurements
+			m[acknowledgedMissing], m[outcomeUnknown] = 13, 2
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root, manifest := buildCandidate(t, tc.mutate)
+			out, ok := runVerifier(t, root, manifest, v01Families)
+			if !ok || !strings.Contains(out, overallGo) {
+				t.Fatalf("not Go:\n%s", out)
+			}
+			for _, key := range []string{powerOffKey, masterIsolatedKey, higherRankKey, slaveIsolatedKey} {
+				if row := recordedRow(t, out, key); !strings.Contains(row, "| PASS | PASS | GO |") {
+					t.Errorf("recorded row of %s is not a Go pass: %s", key, row)
+				}
 			}
 		})
 	}
@@ -694,7 +798,7 @@ func TestVerifierRefusesDisclosedMeasurementsWithoutTheirProof(t *testing.T) {
 			timeLimitOnly(powerOffRunID, s04PowerOff, failoverLimit, "30s", "48.017s > 30s"),
 			func(runs []evidence.Summary) {
 				scenarioOf(runs, powerOffRunID, s04PowerOff).Measurements[acknowledgedMissing] = evidence.Unknown
-			}), "acknowledgedMissing is unknown, not 0"},
+			}), ackUnmeasured},
 		{"a partition overrun with rows that differ between members", masterIsolatedKey, then(partitionLate,
 			isolated(func(sc *evidence.Scenario) { sc.Measurements[membersDiverged] = 2 })),
 			"membersDiverged is 2, not 0"},
@@ -933,7 +1037,9 @@ func syntheticEvidence(rec evidence.Summary, sc evidence.Scenario, path string) 
 		return fmt.Appendf(nil, "{\n  \"scenario\": %q\n}\n", sc.Name())
 	case filepath.Ext(path) == ".jsonl":
 		at := rec.StartedAt.Add(time.Minute).Format(time.RFC3339Nano)
-		return fmt.Appendf(nil, "{\"t\":%q,\"kind\":\"first\"}\n\n{\"t\":%q,\"kind\":\"second\"}\n", at, at)
+		// A rebuilt member's health steps are timed by start and end.
+		return fmt.Appendf(nil, "{\"t\":%q,\"start\":%[1]q,\"end\":%[1]q,\"kind\":\"first\"}\n\n"+
+			"{\"t\":%[1]q,\"start\":%[1]q,\"end\":%[1]q,\"kind\":\"second\"}\n", at)
 	}
 	return []byte("synthetic evidence of " + sc.Name() + "\n")
 }

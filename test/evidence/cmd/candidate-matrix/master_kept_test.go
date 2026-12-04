@@ -199,7 +199,7 @@ func TestVerifierRefusesACutOffMasterKeptWithoutItsProof(t *testing.T) {
 		{"the final master's missing writes not measured", masterIsolatedKey,
 			unmeasured(masterMissingAcknowledged), "masterMissingAcknowledged is not measured"},
 		{"the data check's count unknown", masterIsolatedKey, measured(acknowledgedMissing, evidence.Unknown),
-			"acknowledgedMissing is not measured"},
+			ackUnmeasured},
 		{"an established-session write after a closure", masterIsolatedKey, measured(afterPathClosed, 1),
 			"establishedAcknowledgedAfterPathClosed is 1, not 0"},
 		// Rows that differ.
