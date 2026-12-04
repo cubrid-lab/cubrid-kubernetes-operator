@@ -57,7 +57,10 @@ func (f *fakeLab) kubectl(_ context.Context, args ...string) ([]byte, error) {
 			"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}`), nil
 	case strings.HasPrefix(key, "get --raw"):
 		return []byte(`{"node":{"fs":{"capacityBytes":100,"availableBytes":60}}}`), nil
-	case strings.HasPrefix(key, "get pods"), strings.HasPrefix(key, "get persistentvolumeclaims"):
+	case strings.HasPrefix(key, "get pods"):
+		return []byte(`{"items":[{"metadata":{"namespace":"soak","name":"ha-0","uid":"u0"},
+			"spec":{"nodeName":"worker-1"},"status":{"phase":"Running"}}]}`), nil
+	case strings.HasPrefix(key, "get persistentvolumeclaims"):
 		return []byte(`{"items":[]}`), nil
 	}
 	return nil, errors.New("unexpected call " + key)
@@ -183,7 +186,10 @@ func samplesFile(t *testing.T, dir string, at ...time.Time) string {
 	t.Helper()
 	var b strings.Builder
 	for _, a := range at {
-		line, err := json.Marshal(soak.Sample{At: a, FinishedAt: a})
+		line, err := json.Marshal(soak.Sample{At: a, FinishedAt: a,
+			Nodes:   []soak.Node{{Name: "worker-1"}},
+			Pods:    []soak.Pod{{Namespace: "soak", Name: "ha-0", UID: "u0"}},
+			Storage: []soak.NodeStorage{{Node: "worker-1"}}})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -80,16 +80,34 @@ type Sample struct {
 	Pods       []Pod         `json:"pods,omitempty"`
 	Claims     []Claim       `json:"claims,omitempty"`
 	Storage    []NodeStorage `json:"storage,omitempty"`
-	// Errors names each read that failed. A sample with none is complete.
+	// Errors names each read that failed. A sample with none, and with the
+	// observations Complete requires, is complete.
 	Errors []string `json:"errors,omitempty"`
 }
 
-// Complete reports whether every read of the sample succeeded and its times
-// are consistent: it has a start and a finish, and the finish is not before
-// the start. A record without a finish, or with a reversed interval, cannot be
-// a reading that returned from Reader.Take, so it never counts as coverage.
+// Complete reports whether every read of the sample succeeded, its times are
+// consistent and it holds what those reads returned. Times: it has a start and
+// a finish, and the finish is not before the start. Content: it names at least
+// one node, has a storage observation (the kubelet's summary) for each named
+// node, and has at least one Pod of the sampled namespaces. A record with a
+// reversed interval, or with no observation at all, cannot be a reading that
+// returned from Reader.Take, so it never counts as coverage and an empty
+// restart or pressure list is never taken from it as "none found". The
+// kubelet's per-volume and file system figures may be absent; only the
+// observation itself is required.
 func (s Sample) Complete() bool {
-	return len(s.Errors) == 0 && !s.At.IsZero() && !s.FinishedAt.IsZero() && !s.FinishedAt.Before(s.At)
+	if len(s.Errors) != 0 || s.At.IsZero() || s.FinishedAt.IsZero() || s.FinishedAt.Before(s.At) {
+		return false
+	}
+	if len(s.Nodes) == 0 || len(s.Pods) == 0 {
+		return false
+	}
+	for _, n := range s.Nodes {
+		if n.Name == "" || !slices.ContainsFunc(s.Storage, func(st NodeStorage) bool { return st.Node == n.Name }) {
+			return false
+		}
+	}
+	return true
 }
 
 // Node is a node's conditions, taints and whether it is cordoned.
