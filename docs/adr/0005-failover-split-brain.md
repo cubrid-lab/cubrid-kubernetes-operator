@@ -36,7 +36,10 @@ What the runs did verify is that 13 to 73 acknowledged writes per run, the
 old master's last ones, were missing after the heal: they never reached the
 member CUBRID made master. Docker trials with clients inside each member and
 no Broker (POC-50, also POC-52 and POC-58) remain the only records of two
-servers acknowledging writes at once. These are observations of one engine series
+servers acknowledging writes at once. Later VM-lab runs on a development
+build (2026-12-02 and 2026-12-03 UTC, #982) did see two active servers
+during such a cut, after the quarantine had closed the managed path
+(section 8). These are observations of one engine series
 in small numbers of runs, not a general statement of CUBRID behavior.
 
 ## Constraints
@@ -327,6 +330,40 @@ The records are in `docs/poc/RESULTS.md`.
     observe its server from the master move to the first sweep (63 to
     81 s, apart from one check just before the cut) or from the last sweep
     in the cut to the heal (48 to 51 s).
+- **On the VM lab, on a later development build, two active servers were
+  seen while a member ranked above the master was cut off.** The lab ran
+  the installed Operator built from main `e15d0682` with engine
+  11.4.7.1995, on the shipped keepalive settings, with a 30 s quarantine
+  limit and a cut of about 2 minutes, in six single-cut runs on 2026-12-02
+  and 2026-12-03 UTC (#982; a run that cut twice, on #115, is counted
+  separately and not here).
+  - In 3 of the 6 runs the cut-off member's server became
+    `registered_and_active` while the master's server was too, 63 to 67 s
+    after the cut was issued: in 22 of 54 role sweeps of one run, in
+    21 of 33 of another, and in the third first seen at 14:53:59 UTC on
+    2026-12-02. The other three runs saw none. Why it happened in some
+    runs and not in others is not known.
+  - In those three runs the quarantine had closed the managed `-rw` path
+    before the second active server appeared (about 40 s before, in the
+    two runs where it was measured), and the harness's own clients had no
+    write acknowledged from the path being seen closed until the release or
+    the end of the run.
+    Writes through any other path were not observed, and no record ties a
+    write to the server that acknowledged it (#1177), so that no
+    acknowledged write landed on either side during those intervals is
+    not shown.
+  - At the heal the cut-off member's server was already active in those
+    three runs.
+  - In runs without two active servers, acknowledged writes were still
+    missing from the cut-off member that became master. In one run that
+    ended without a manual release, in `WriteQuarantinedMasterChanged`, 14
+    acknowledged writes that the other two members held were missing from
+    the final master at the last read, and whether they would have
+    arrived later is not shown. In one run with a release, 14 were missing
+    before the release and present at the next read. In another, on
+    2026-12-02, the release accepted 63 as lost.
+  - These are development-build rehearsals on one lab, not
+    release-candidate evidence, and they do not change any rule below.
 - **Writes acknowledged on one side during a cut were lost when it
   healed.** Where both sides took writes, one side's acknowledged writes
   were missing from the final master:
