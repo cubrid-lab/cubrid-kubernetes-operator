@@ -125,11 +125,14 @@ if [ "$files" != digests.json ] || [ -L "$work/artifact/digests.json" ] || [ ! -
   echo "::error::The artifact $name of dev-images.yml run $run_id does not hold exactly one file, digests.json"
   exit 1
 fi
-if ! jq -e --arg sha "$SHA" --arg m "$MANAGER_DIGEST" --arg i "$INSTANCE_MANAGER_DIGEST" '
-  type == "object"
-  and (keys == ["commit", "instance-manager", "manager", "workload-client"])
-  and .commit == $sha and .manager == $m and .["instance-manager"] == $i
-  and (.["workload-client"] | type == "string" and test("^sha256:[0-9a-f]{64}$"))' \
+# Slurp the stream: jq -e alone judges only the last value, so an earlier wrong
+# record or a repeated record would pass. Exactly one object is a valid record.
+if ! jq -es --arg sha "$SHA" --arg m "$MANAGER_DIGEST" --arg i "$INSTANCE_MANAGER_DIGEST" '
+  length == 1 and (.[0] |
+    type == "object"
+    and (keys == ["commit", "instance-manager", "manager", "workload-client"])
+    and .commit == $sha and .manager == $m and .["instance-manager"] == $i
+    and (.["workload-client"] | type == "string" and test("^sha256:[0-9a-f]{64}$")))' \
   "$work/artifact/digests.json" > /dev/null 2>&1; then
   echo "::error::The digests that dev-images.yml run $run_id recorded for $SHA are not the candidate digests; take them from that run"
   exit 1
