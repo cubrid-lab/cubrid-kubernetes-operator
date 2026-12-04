@@ -29,6 +29,7 @@ const (
 	testNamespace = "soak"
 	testPod       = "ha-0"
 	testNode      = "worker-1"
+	testNode2     = "worker-2"
 	diskPressure  = "DiskPressure"
 	verbGet       = "get"
 	resourcePods  = "pods"
@@ -44,10 +45,24 @@ func minute(m, s int) time.Time {
 	return soakStart.Add(time.Duration(m)*time.Minute + time.Duration(s)*time.Second)
 }
 
-func complete(at time.Time) Sample { return Sample{At: at, FinishedAt: at.Add(2 * time.Second)} }
+// complete returns a sample that holds what a successful reading holds: a
+// named node, a Pod of the soak namespace and the kubelet's storage summary of
+// that node, with no per-volume or file system figure (the contract permits
+// leaving them out).
+func complete(at time.Time) Sample {
+	return Sample{At: at, FinishedAt: at.Add(2 * time.Second),
+		Nodes:   []Node{{Name: testNode, Conditions: map[string]string{condReady: statusTrue}}},
+		Pods:    []Pod{pod(testPod, "a", 0)},
+		Storage: []NodeStorage{{Node: testNode}}}
+}
+
+// timesOnly returns a sample with consistent times and no observation.
+func timesOnly(at time.Time) Sample { return Sample{At: at, FinishedAt: at.Add(2 * time.Second)} }
 
 func incomplete(at time.Time) Sample {
-	return Sample{At: at, FinishedAt: at.Add(2 * time.Second), Errors: []string{"kubectl get nodes -o json: timeout"}}
+	s := complete(at)
+	s.Errors = []string{"kubectl get nodes -o json: timeout"}
+	return s
 }
 
 // everyMinute returns a complete sample each minute from minute first to
@@ -203,7 +218,7 @@ func TestEvaluateListsRestartsAndReplacedPods(t *testing.T) {
 func TestEvaluateMergesNodePressureIntoIntervals(t *testing.T) {
 	healthy := Node{Name: testNode, Conditions: map[string]string{condReady: statusTrue, diskPressure: "False"}}
 	disk := Node{Name: testNode, Conditions: map[string]string{condReady: statusTrue, diskPressure: statusTrue}}
-	noReady := Node{Name: "worker-2", Conditions: map[string]string{}}
+	noReady := Node{Name: testNode2, Conditions: map[string]string{}}
 	samples := []Sample{
 		{At: minute(0, 0), Nodes: []Node{healthy}},
 		{At: minute(1, 0), Nodes: []Node{disk, noReady}},
@@ -218,7 +233,7 @@ func TestEvaluateMergesNodePressureIntoIntervals(t *testing.T) {
 	}
 	want := []Pressure{
 		{Node: testNode, Condition: diskPressure, Status: statusTrue, First: minute(1, 0), Last: minute(3, 0), Samples: 2},
-		{Node: "worker-2", Condition: condReady, Status: "absent", First: minute(1, 0), Last: minute(1, 0), Samples: 1},
+		{Node: testNode2, Condition: condReady, Status: "absent", First: minute(1, 0), Last: minute(1, 0), Samples: 1},
 		{Node: testNode, Condition: diskPressure, Status: statusTrue, First: minute(5, 0), Last: minute(5, 0), Samples: 1},
 	}
 	if !slices.Equal(e.Pressure, want) {
@@ -253,7 +268,8 @@ func TestEvaluateDoesNotCountASampleWithoutAConsistentFinish(t *testing.T) {
 	if !valid.Complete() {
 		t.Fatal("a sample with a later finish and no errors must stay complete")
 	}
-	same := Sample{At: minute(0, 0), FinishedAt: minute(0, 0)}
+	same := complete(minute(0, 0))
+	same.FinishedAt = same.At
 	if !same.Complete() {
 		t.Fatal("a finish equal to the start is consistent")
 	}
@@ -281,5 +297,86 @@ func TestEvaluateReportsTheObservedLongestGapAndAlwaysListsRestartsAndPressure(t
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("output %s lacks %s", raw, want)
 		}
+	}
+}
+
+// A reading that holds no observation cannot show that the lab was read, so it
+// must not cover the soak, however consistent its times are: the verdict stays
+// blocked and an empty restart or pressure list is not taken as "none found".
+// Each case is 1,441 samples one minute apart across 24 hours.
+func TestEvaluateCountsOnlyASampleThatHoldsWhatItObserved(t *testing.T) {
+	mk := map[string]func(at time.Time) Sample{
+		"timestamps only": timesOnly,
+		"empty node and storage lists": func(at time.Time) Sample {
+			s := complete(at)
+			s.Nodes, s.Storage = []Node{}, []NodeStorage{}
+			return s
+		},
+		"a node without its storage observation": func(at time.Time) Sample {
+			s := complete(at)
+			s.Storage = nil
+			return s
+		},
+		"storage of another node only": func(at time.Time) Sample {
+			s := complete(at)
+			s.Storage = []NodeStorage{{Node: testNode2}}
+			return s
+		},
+		"a node without a name": func(at time.Time) Sample {
+			s := complete(at)
+			s.Nodes[0].Name = ""
+			return s
+		},
+		"no Pod of the soak namespaces": func(at time.Time) Sample {
+			s := complete(at)
+			s.Pods = nil
+			return s
+		},
+		"a finish before the start": func(at time.Time) Sample {
+			s := complete(at)
+			s.FinishedAt = at.Add(-time.Second)
+			return s
+		},
+		"a read error": func(at time.Time) Sample {
+			s := complete(at)
+			s.Errors = []string{"kubectl get nodes -o json: timeout"}
+			return s
+		},
+	}
+	for name, f := range mk {
+		t.Run(name, func(t *testing.T) {
+			var samples []Sample
+			for m := 0; m <= 24*60; m++ {
+				samples = append(samples, f(minute(m, 0)))
+			}
+			if samples[0].Complete() {
+				t.Fatal("Complete() = true, want false")
+			}
+			e, err := Evaluate(samples, soakStart, minute(24*60, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.Verdict != Blocked || e.Samples != 1441 || e.CompleteSamples != 0 ||
+				e.LongestGapSeconds != (24*time.Hour).Seconds() || len(e.Reasons) == 0 {
+				t.Fatalf("Evaluate() = verdict %s, %d complete of %d, longest gap %v, reasons %q; want blocked with none complete",
+					e.Verdict, e.CompleteSamples, e.Samples, e.LongestGapSeconds, e.Reasons)
+			}
+			if len(e.Restarts) != 0 || len(e.Pressure) != 0 {
+				t.Fatalf("Evaluate() listed restarts %+v and pressure %+v from samples that observed none", e.Restarts, e.Pressure)
+			}
+		})
+	}
+
+	var samples []Sample
+	for m := 0; m <= 24*60; m++ {
+		samples = append(samples, complete(minute(m, 0)))
+	}
+	e, err := Evaluate(samples, soakStart, minute(24*60, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Verdict != Complete || e.CompleteSamples != 1441 || e.LongestGapSeconds != 60 {
+		t.Fatalf("Evaluate(observed) = %s with %d complete, longest gap %v; want complete, 1441, 60",
+			e.Verdict, e.CompleteSamples, e.LongestGapSeconds)
 	}
 }

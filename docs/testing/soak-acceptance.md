@@ -165,8 +165,11 @@ taken:
 | `errors` | Each read that failed | |
 
 A figure the kubelet did not report is left out, never written as 0. A
-sample is **complete** when none of its reads failed and its `finishedAt`
-is present and not before its `at`. kubectl's error output
+sample is **complete** when none of its reads failed, its `finishedAt`
+is present and not before its `at`, and it holds what was read: at least one
+named node, a `storage` entry for each of those nodes (the kubelet's summary
+was read; its per-volume and file system figures may be absent) and at least
+one Pod of the two namespaces. A record with only timestamps never counts. kubectl's error output
 goes to the sampler's terminal only, because it can name the API server.
 The evidence names only the command that failed.
 
