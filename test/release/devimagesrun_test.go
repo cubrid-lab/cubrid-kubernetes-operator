@@ -275,6 +275,26 @@ func TestDevImagesRunRefusesAnUnprovenCandidate(t *testing.T) {
 			return nil
 		}
 	}
+	records := func(join func(good, wrong string) string) func(e *devRunEnv, t *testing.T) []string {
+		return func(e *devRunEnv, t *testing.T) []string {
+			encode := func(d map[string]string) string {
+				b, err := json.Marshal(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(b)
+			}
+			wrong := recordedDigests()
+			wrong[imManager] = digestOf('d')
+			path := filepath.Join(e.artifact, "digests.json")
+			if err := os.WriteFile(path, []byte(join(encode(recordedDigests()), encode(wrong)+"\n")), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}
+	}
+	wrongThenGood := func(good, wrong string) string { return wrong + good }
+	goodTwice := func(good, _ string) string { return good + "\n" + good }
 	const notOne = "not exactly one"
 	const notCandidate = "are not the candidate digests"
 	cases := []struct {
@@ -341,6 +361,8 @@ func TestDevImagesRunRefusesAnUnprovenCandidate(t *testing.T) {
 		}), notCandidate},
 		{"an unexpected field", digests(func(d map[string]string) { d["extra"] = "x" }), notCandidate},
 		{"a missing field", digests(func(d map[string]string) { delete(d, "workload-client") }), notCandidate},
+		{"a wrong record followed by the correct one", records(wrongThenGood), notCandidate},
+		{"two identical correct records", records(goodTwice), notCandidate},
 		{"a second file in the artifact", func(e *devRunEnv, t *testing.T) []string {
 			if err := os.WriteFile(filepath.Join(e.artifact, "other.json"), []byte("{}"), 0o644); err != nil {
 				t.Fatal(err)
