@@ -23,6 +23,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
 )
@@ -180,9 +181,25 @@ func podNames(pods []labPod) string {
 	return "[" + strings.Join(names, " ") + "]"
 }
 
+// foldKey maps a key to the smallest rune of each Unicode simple case-folding
+// orbit, the equivalence encoding/json uses to match a key to a struct field.
+// strings.ToLower is not enough: the long s (U+017F) folds with s but
+// lowercases to itself.
+func foldKey(key string) string {
+	var b strings.Builder
+	for _, r := range key {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			least = min(least, f)
+		}
+		b.WriteRune(least)
+	}
+	return b.String()
+}
+
 // readStrict refuses a record that holds one key twice in an object, or two
 // keys that differ only in case: encoding/json takes the last of the first
-// and matches the second case-insensitively, so such a record could show one
+// and matches the second by case folding, so such a record could show one
 // value to the reader of the file and another to this verifier.
 func readStrict(root *os.Root, name string) error {
 	f, err := root.Open(name)
@@ -205,11 +222,11 @@ func readStrict(root *os.Root, name string) error {
 				if err != nil {
 					return err
 				}
-				lower := strings.ToLower(key.(string))
-				if seen[lower] {
+				folded := foldKey(key.(string))
+				if seen[folded] {
 					return fmt.Errorf("%s holds the key %q twice, or in two cases", name, key)
 				}
-				seen[lower] = true
+				seen[folded] = true
 				if err := walk(); err != nil {
 					return err
 				}
