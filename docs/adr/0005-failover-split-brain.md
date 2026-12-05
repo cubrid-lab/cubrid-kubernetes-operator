@@ -67,8 +67,12 @@ Grounded in CUBRID 11.4 + prior ADRs:
     server was not observed in that run.
   - **Promoted is not writable.** A member that `cubrid heartbeat status`
     reports as `master` accepts writes only once its server is
-    `registered_and_active`, and the server becomes active only when every
-    log applier on it is done. A member stayed `master` with its server
+    `registered_and_active`. In POC-53 the server went active in the same
+    millisecond as an applier on it reported `done`. That is the observed
+    promotion condition, not proof that the member holds every acknowledged
+    write: in a VM-lab run on 2026-12-02 (section 8), a member that had
+    just become active lacked 63 acknowledged writes, which a read 71 s
+    later found on it. A member stayed `master` with its server
     `registered_and_to_be_active` for about 31 s and 60 s in two trials
     without a frozen server, and for over three minutes in the two with
     one. Members in that state refused every write tried on them (`-581`).
@@ -320,8 +324,9 @@ The records are in `docs/poc/RESULTS.md`.
     second server accepted a write in 85 trials, including a 600 s hold
     (POC-50).
 - **On the VM lab, with the Operator and Brokers, no two active servers
-  were seen.** A member ranked above the master was cut off in five runs
-  (2026-11-17 and 2026-11-18 UTC, #115; traced on #702 on 2026-11-18).
+  were seen in the five runs of 2026-11-17 and 2026-11-18 UTC.** A member
+  ranked above the master was cut off in those five runs (#115; traced on
+  #702 on 2026-11-18). The later runs below did see two.
   - It became heartbeat master during the cut, but its server stayed
     `registered_and_to_be_active`. No sweep of 959 saw more than one
     active server.
@@ -361,7 +366,13 @@ The records are in `docs/poc/RESULTS.md`.
     the final master at the last read, and whether they would have
     arrived later is not shown. In one run with a release, 14 were missing
     before the release and present at the next read. In another, on
-    2026-12-02, the release accepted 63 as lost.
+    2026-12-02, the release accepted 63 as lost, but they arrived later.
+    At 14:43:07 UTC the cut-off member had been `registered_and_active`
+    since 14:43:05 and lacked those 63 acknowledged writes. At 14:44:18
+    every member held them, with no Pod change, and the final check found
+    none missing. The record on #982 corrects the earlier report of a loss.
+    How they reached it, by CUBRID's own log copy and apply resuming, is an
+    inference that no engine log shows.
   - These are development-build rehearsals on one lab, not
     release-candidate evidence, and they do not change any rule below.
 - **Writes acknowledged on one side during a cut were lost when it
