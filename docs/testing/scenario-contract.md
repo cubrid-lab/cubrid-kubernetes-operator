@@ -1288,9 +1288,11 @@ item 10, for the differences reported on #1180):
   read and write it, and no check reads it. It is not in the table above,
   and a result is judged the same with or without it. The SQL history of
   that client is a different input: the runner adds its operations to the
-  run's client history, which stays under the data rules. Whether S15
-  refuses a pass when that history could not be read completely is a
-  separate finding on #1180, which this decision does not change.
+  run's client history, which stays under the data rules. S15 is blocked,
+  not passed, when that history could not be read or kept completely or is
+  not that client's own (the finding on #1180; the
+  [S15 runner](installed-ha.md#s15-node-drain) lists the cases); this does
+  not make the diagnostics file an input.
 - After each abrupt S03 variant, `S03/<variant>/replication-state.txt`
   stays required, as the table above lists it. It records the state for
   #357 and judges nothing, but a candidate result without it is No-Go.

@@ -1039,7 +1039,19 @@ select the same runs.
    period. What happened to the connection `s15open` held is recorded, not
    judged (`openConnection`): an evicted Broker's connections end, and which
    Broker the connection reached is not known. Its connection diagnostics are
-   kept in `open-connection.jsonl`.
+   kept in `open-connection.jsonl` when they can be read; they are optional
+   and judge nothing.
+   The SQL history of `s15open` is required, because its acknowledged writes
+   go into the data rules. A history that could not be read or kept in
+   `LAB01/history.jsonl`, is empty or whitespace only, ends inside an event
+   (also an otherwise complete last event without its newline), holds a line
+   that is not JSON, or is not the one consistent history of `s15open` blocks
+   S15 instead of letting it pass. The history checks are those S07 applies to
+   its established session; S15 does not require the connection to survive
+   the drain. The bytes read are kept in
+   `open-connection-history-raw.jsonl`, and only complete events of
+   `s15open`'s own history are added to `LAB01/history.jsonl`. A never-event
+   or a broken expectation still fails S15.
 8. The data rules must hold on every member and both Services, over
    everything every client and every new-connection write recorded.
 

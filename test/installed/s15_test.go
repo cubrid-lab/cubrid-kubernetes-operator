@@ -113,12 +113,19 @@ func passingS15Record(variant string) *s15Record {
 		{Pod: rec.SecondMember, Kind: evictMember, Node: testSecondNode, Second: true, RequestedAt: *at(40),
 			AnsweredAt: *at(40), Code: http.StatusTooManyRequests, Outcome: evictionPDBBlocked},
 	}
+	// The open-connection client's SQL history was read completely and is its
+	// own: a run that cannot show it does not pass.
+	rec.OpenConnection = &s15OpenConnection{Acknowledged: 40, OpenAtEnd: true}
 	return rec
 }
 
 func passingS15Clients() *clientAnswers {
 	return &clientAnswers{stableMeasured: true, shortestStable: time.Minute, slowestRecovery: 5 * time.Second}
 }
+
+// testSQLHistory is in the reason of a run blocked by the open-connection
+// client's SQL history.
+const testSQLHistory = "SQL history"
 
 var testS15Limits = s15Limits{Failover: 30 * time.Second, Drain: 5 * time.Minute, Stable: 30 * time.Second}
 
@@ -229,6 +236,40 @@ func TestJudgeS15(t *testing.T) {
 				return c
 			},
 			want: evidence.Fail, reason: "s15r1"},
+		// The SQL history of the client that held one connection open is
+		// mandatory evidence, unlike its connection diagnostics: without it the
+		// run cannot show that no acknowledged write of that client was lost,
+		// so it is blocked; a confirmed never-event or broken expectation still
+		// fails the run.
+		"open-connection client's SQL history never read": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers { r.OpenConnection = nil; return c },
+			want:   evidence.Blocked, reason: testSQLHistory},
+		"open-connection client's SQL history unreadable": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				r.OpenConnection.ReadError = "exec: container not found"
+				return c
+			},
+			want: evidence.Blocked, reason: "container not found"},
+		"two members evicted with the SQL history unreadable": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				r.Evictions[2].Code, r.Evictions[2].Outcome, r.SecondEviction = http.StatusCreated, evictionEvicted,
+					evictionEvicted
+				r.OpenConnection.ReadError = "exec: container not found"
+				return c
+			},
+			want: evidence.Fail, reason: "two members were evicted"},
+		"replacement never seen Pending with the SQL history missing": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				r.PendingAt, r.OpenConnection = nil, nil
+				return c
+			},
+			want: evidence.Fail, reason: "never seen Pending"},
+		"connection diagnostics not kept": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				r.OpenConnection.Diagnostics = ""
+				return c
+			},
+			want: evidence.Pass},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
