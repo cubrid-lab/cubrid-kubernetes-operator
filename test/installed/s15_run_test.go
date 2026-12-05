@@ -19,9 +19,11 @@ package installed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -325,6 +327,140 @@ func TestRunS15PassesWhenTheBudgetHoldsTheSecondMember(t *testing.T) {
 			err := f.runner.Client.List(t.Context(), other, client.MatchingLabels{instanceLabel: testOtherRelease})
 			if err != nil || len(other.Items) != 2 {
 				t.Fatalf("other release's Pods = %d (%v), want both left", len(other.Items), err)
+			}
+		})
+	}
+}
+
+// The SQL history of s15open, the client that held one connection open
+// through the drain, is mandatory evidence of an otherwise passing run: its
+// acknowledged writes go into the data rules. In every case below the
+// members hold the rows s15open wrote; only what the run reads of its history
+// differs. A history that is empty, ends inside a record, belongs to another
+// client, could not be read or kept, or is not valid JSON blocks the run
+// instead of passing it, and the bytes read are kept. An acknowledged write
+// that no member holds fails the run, also when the open client's history is
+// unusable. The connection diagnostics stay optional.
+func TestRunS15RequiresTheOpenConnectionClientsCompleteSQLHistory(t *testing.T) {
+	const rawFile = "open-connection-history-raw.jsonl"
+	same := func(own string) (string, error) { return own, nil }
+	for name, tc := range map[string]struct {
+		// history is what reading s15open's history returns, given the
+		// complete history of what it wrote.
+		history func(own string) (string, error)
+		// loseOpenRow and loseOtherRow take the first row s15open or s15r1
+		// wrote, an acknowledged insert, off every member.
+		loseOpenRow, loseOtherRow bool
+		// readOnlyHistory makes LAB01 unwritable while the history is read,
+		// so the run cannot keep it in LAB01/history.jsonl.
+		readOnlyHistory bool
+		want            evidence.Result
+		reason          string
+		// keepsRaw is set when the bytes read must be kept as read.
+		keepsRaw bool
+	}{
+		"complete history of the client": {history: same, want: evidence.Pass},
+		"empty history": {history: func(string) (string, error) { return "", nil },
+			want: evidence.Blocked, reason: testSQLHistory},
+		"whitespace-only history": {history: func(string) (string, error) { return " \n\t\n", nil },
+			want: evidence.Blocked, reason: testSQLHistory, keepsRaw: true},
+		"last JSON record truncated": {
+			history: func(own string) (string, error) {
+				return own + `{"t":"2026-12-05T10:00:00Z","client":"s15open","seq":41,"ev`, nil
+			},
+			want: evidence.Blocked, reason: testSQLHistory, keepsRaw: true},
+		"last acknowledgement without its newline": {
+			history: func(own string) (string, error) { return strings.TrimSuffix(own, "\n"), nil },
+			want:    evidence.Blocked, reason: testSQLHistory, keepsRaw: true},
+		"history of another client": {
+			history: func(string) (string, error) {
+				history, _ := backgroundWorkload("s15other", nil)
+				return history, nil
+			},
+			want: evidence.Blocked, reason: testSQLHistory, keepsRaw: true},
+		"history could not be read": {
+			history: func(string) (string, error) { return "", errors.New("exec: container not found") },
+			want:    evidence.Blocked, reason: "container not found"},
+		"history could not be kept": {history: same, readOnlyHistory: true,
+			want: evidence.Blocked, reason: testSQLHistory},
+		"complete line that is not JSON": {
+			history: func(own string) (string, error) { return own + "not json\n", nil },
+			want:    evidence.Blocked, reason: testSQLHistory, keepsRaw: true},
+		"acknowledged write missing from every member": {history: same, loseOpenRow: true,
+			want: evidence.Fail, reason: "for " + s15OpenClient + "-000001"},
+		"another client's acknowledged write missing while the history is unusable": {
+			history:      func(string) (string, error) { return "", nil },
+			loseOtherRow: true,
+			want:         evidence.Fail, reason: testSQLHistory},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testS15Config(t, FaultDrainSlaveNode)
+			f, cluster := newS15Fixture(t, cfg)
+			lab01 := filepath.Join(cfg.EvidenceDir, filepath.Dir(haHistoryFile))
+			t.Cleanup(func() { _ = os.Chmod(lab01, 0o750) })
+			f.backgroundHistory = func(id string) string {
+				history, rows := backgroundWorkload(id, nil)
+				if tc.loseOtherRow && id == s15Clients[0] {
+					rows = rows[1:]
+				}
+				f.mu.Lock()
+				f.rows = append(f.rows, rows...)
+				f.mu.Unlock()
+				return history
+			}
+			var read string
+			f.clientHook = func(script string) (string, error, bool) {
+				switch script {
+				case "cat /tmp/" + s15OpenClient + ".jsonl":
+					own, rows := backgroundWorkload(s15OpenClient, nil)
+					if tc.loseOpenRow {
+						rows = rows[1:]
+					}
+					f.mu.Lock()
+					f.rows = append(f.rows, rows...)
+					f.mu.Unlock()
+					history, err := tc.history(own)
+					read = history
+					if tc.readOnlyHistory {
+						if err := os.Chmod(lab01, 0o500); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return history, err, true
+				case "cat /tmp/" + s15OpenClient + ".diag.jsonl":
+					// The diagnostics are read after the history was kept.
+					if err := os.Chmod(lab01, 0o750); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return cluster.client(script)
+			}
+			err := f.runner.RunHA(t.Context(), cfg)
+			if (err == nil) != (tc.want == evidence.Pass) {
+				t.Fatalf("RunHA() = %v, want S15 %s", err, tc.want)
+			}
+			s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+			if s15.Result != tc.want || !strings.Contains(s15.Reason, tc.reason) {
+				t.Fatalf("S15 = %s %q; want %s with %q", s15.Result, s15.Reason, tc.want, tc.reason)
+			}
+			if tc.loseOtherRow {
+				data, err := os.ReadFile(filepath.Join(cfg.EvidenceDir, s15File(FaultDrainSlaveNode, "data-check.json")))
+				var report workload.Report
+				if err == nil {
+					err = json.Unmarshal(data, &report)
+				}
+				if err != nil || !slices.ContainsFunc(report.Members[testMemberHA0].Violations, func(v workload.Violation) bool {
+					return v.Rule == workload.RuleMissing && v.OpID == s15Clients[0]+"-000001"
+				}) {
+					t.Fatalf("data check %+v (%v); want the acknowledged write %s-000001 missing on %s", report, err,
+						s15Clients[0], testMemberHA0)
+				}
+			}
+			if tc.keepsRaw {
+				kept, err := os.ReadFile(filepath.Join(cfg.EvidenceDir, s15File(FaultDrainSlaveNode, rawFile)))
+				if err != nil || string(kept) != read {
+					t.Fatalf("kept history %q (%v); want the %d bytes read kept as they were", kept, err, len(read))
+				}
 			}
 		})
 	}

@@ -140,14 +140,38 @@ type s15Probe struct {
 }
 
 // s15OpenConnection is what happened to the one connection s15OpenClient
-// held open. It is recorded, not judged: an evicted Broker's connections end.
+// held open. Whether and when it ended is recorded, not judged: an evicted
+// Broker's connections end. Its SQL history is mandatory evidence, because its
+// acknowledged writes go into the data rules: ReadError says why it could not
+// be read or kept, and Insufficient why what was read is not the complete
+// history of s15OpenClient; RawFile keeps the bytes read when either is set.
+// Diagnostics, the connection diagnostics file, is optional and judges nothing.
 type s15OpenConnection struct {
 	Acknowledged int        `json:"acknowledged"`
 	EndedAt      *time.Time `json:"endedAt,omitempty"`
 	EndedBy      string     `json:"endedBy,omitempty"`
 	OpenAtEnd    bool       `json:"openAtEnd"`
 	ReadError    string     `json:"readError,omitempty"`
+	Events       int        `json:"events"`
+	Insufficient string     `json:"insufficientEvidence,omitempty"`
+	RawFile      string     `json:"rawFile,omitempty"`
 	Diagnostics  string     `json:"diagnosticsFile,omitempty"`
+}
+
+// s15HistoryProblem says why the SQL history of s15OpenClient cannot show
+// that none of its acknowledged writes was lost, or "".
+func s15HistoryProblem(o *s15OpenConnection) string {
+	switch {
+	case o == nil:
+		return "the SQL history of the open-connection client " + s15OpenClient + " was not read"
+	case o.ReadError != "":
+		return "the SQL history of the open-connection client " + s15OpenClient + " could not be read or kept: " +
+			o.ReadError
+	case o.Insufficient != "":
+		return "the SQL history of the open-connection client " + s15OpenClient + " is not complete: " +
+			o.Insufficient
+	}
+	return ""
 }
 
 // s15Record is the evidence of an S15 run besides the fault timeline.
@@ -1360,7 +1384,7 @@ func s15Measurements(rec *s15Record, clients *clientAnswers) map[string]any {
 	}
 	m["failoverWithin"], m["shortestStableFor"], m["operationsNotAcknowledged"] = failover, stable, notAcknowledged
 	m["openConnection"] = evidence.Unknown
-	if o := rec.OpenConnection; o != nil && o.ReadError == "" {
+	if o := rec.OpenConnection; s15HistoryProblem(o) == "" {
 		m["openConnection"] = "ended by " + o.EndedBy
 		if o.OpenAtEnd {
 			m["openConnection"] = "open at the end"
@@ -1452,6 +1476,9 @@ func judgeS15(rec *s15Record, clients *clientAnswers, limits s15Limits) s15Verdi
 		v.Result = evidence.Blocked
 		v.Reason = fmt.Sprintf("the second member eviction, of %s, was not answered by the PodDisruptionBudget: %s",
 			rec.SecondMember, cmpOr(rec.SecondEviction, "not sent"))
+		return v
+	case s15HistoryProblem(rec.OpenConnection) != "":
+		v.Result, v.Reason = evidence.Blocked, s15HistoryProblem(rec.OpenConnection)
 		return v
 	}
 	if clients == nil {
@@ -1663,38 +1690,97 @@ func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.
 	*clients = &answers
 	result.Operations = &answers.operations
 	rec.NotAcknowledged = &answers.notAcknowledged
-	if err := h.checkData(ctx, time.Now(), s15File(rec.Variant, "data-check.json")); err != nil {
+	report, held, err := h.checkDataOf(ctx, h.history.String(), h.sourceTarget(), time.Now(),
+		s15File(rec.Variant, "data-check.json"))
+	if problem := s15HistoryProblem(rec.OpenConnection); err != nil && problem != "" {
+		// Rows of s15OpenClient that no history accounts for are what an
+		// unusable history of that client leaves; they confirm no violation.
+		if s15OnlyOpenClientRows(report) && len(s15NeverEvents(rec)) == 0 {
+			return end(evidence.Blocked, "%s; the data rules cannot be judged without it: %v", problem, err)
+		}
+		return end(evidence.Fail, "%v; also %s", err, problem)
+	}
+	if err != nil {
 		return end(evidence.Fail, "%v", err)
 	}
+	seconds := held.Seconds()
+	h.rec.DataRulesHeldAfterSeconds = &seconds
 	v := judgeS15(rec, &answers, h.s15Limits())
 	result.Measurements, result.Limits = v.Measurements, v.Limits
 	result.NeverEvents = v.NeverEvents
 	return end(v.Result, "%s", v.Reason)
 }
 
-// readOpenConnection reads the history of the client that held one
-// connection open, adds it to the run's history so the data rules account
-// for its rows, and records whether and when that connection ended. The
-// client's connection diagnostics are kept as evidence.
+// s15OnlyOpenClientRows reports whether every violation of report is a row of
+// s15OpenClient that no client operation accounts for.
+func s15OnlyOpenClientRows(report *workload.Report) bool {
+	if report == nil || len(report.Diverged) > 0 || len(report.ReadMismatches) > 0 {
+		return false
+	}
+	found := false
+	for _, m := range report.Members {
+		for _, v := range m.Violations {
+			if v.Rule != workload.RuleUnexpected || !strings.HasPrefix(v.OpID, s15OpenClient+"-") {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
+// readOpenConnection reads the SQL history of the client that held one
+// connection open, adds its complete events to the run's history so the data
+// rules account for its rows, and records whether and when that connection
+// ended. A history that is empty, ends inside an event, is not valid JSON or
+// is not s15OpenClient's own one client history, as S07 checks its
+// established session's (checkS07SessionEvents), is insufficient; one that is
+// not that client's consistent history is not added to the run's history,
+// where it would break the data rules for every client. The bytes read are
+// kept whenever the history is not complete. The client's connection
+// diagnostics are kept as optional evidence.
 func (h *haRun) readOpenConnection(ctx context.Context, rec *s15Record, faultAt time.Time) {
 	o := &s15OpenConnection{}
 	rec.OpenConnection = o
-	text, err := h.clientRun(ctx, "cat /tmp/"+s15OpenClient+".jsonl")
+	raw, err := h.clientRun(ctx, "cat /tmp/"+s15OpenClient+".jsonl")
 	if err != nil {
 		o.ReadError = err.Error()
 		return
 	}
-	text = text[:strings.LastIndex(text, "\n")+1]
-	h.history.WriteString(text)
-	if err := h.write(haHistoryFile, []byte(h.history.String())); err != nil {
-		o.ReadError = err.Error()
-	}
+	text := raw[:strings.LastIndex(raw, "\n")+1]
 	events, err := workload.ReadEvents(strings.NewReader(text))
-	if err != nil {
-		o.ReadError = err.Error()
-		return
+	switch {
+	case err != nil:
+		o.Insufficient = err.Error()
+	case strings.TrimSpace(raw[len(text):]) != "":
+		o.Insufficient = fmt.Sprintf("it ends in an incomplete event (%d byte(s) after the last newline): the "+
+			"collector may have been interrupted", len(raw)-len(text))
 	}
-	o.OpenAtEnd = true
+	problem := o.Insufficient
+	if err == nil {
+		problem = checkS07SessionEvents(text, s15OpenClient, events)
+	}
+	if problem == "" {
+		h.history.WriteString(text)
+		if err := h.write(haHistoryFile, []byte(h.history.String())); err != nil {
+			o.ReadError = err.Error()
+		}
+	} else if o.Insufficient == "" {
+		o.Insufficient = problem
+	}
+	if o.Insufficient != "" && raw != "" {
+		file := s15File(rec.Variant, "open-connection-history-raw.jsonl")
+		if err := h.write(file, []byte(raw)); err != nil {
+			o.ReadError = cmpOr(o.ReadError, "keep the history as read: "+err.Error())
+		} else {
+			o.RawFile = file
+		}
+	}
+	if problem != "" {
+		// Not that client's history: none of it is counted as its own.
+		events = nil
+	}
+	o.Events, o.OpenAtEnd = len(events), len(events) > 0
 	for _, e := range events {
 		if e.Event == workload.Acknowledged {
 			o.Acknowledged++
