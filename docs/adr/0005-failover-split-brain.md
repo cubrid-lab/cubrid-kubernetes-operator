@@ -36,7 +36,10 @@ What the runs did verify is that 13 to 73 acknowledged writes per run, the
 old master's last ones, were missing after the heal: they never reached the
 member CUBRID made master. Docker trials with clients inside each member and
 no Broker (POC-50, also POC-52 and POC-58) remain the only records of two
-servers acknowledging writes at once. These are observations of one engine series
+servers acknowledging writes at once. Later VM-lab runs on a development
+build (2026-12-02 and 2026-12-03 UTC, #982) did see two active servers
+during such a cut, after the quarantine had closed the managed path
+(section 8). These are observations of one engine series
 in small numbers of runs, not a general statement of CUBRID behavior.
 
 ## Constraints
@@ -45,7 +48,42 @@ Grounded in CUBRID 11.4 + prior ADRs:
 
 - Master is runtime-decided by CUBRID heartbeat; on failure the
   highest-priority slave in `ha_node_list` is promoted. **Failover is
-  automatic; failback is not.**
+  automatic; failback is not.** POC-53 (#355; Docker, 11.4.6, a few trials
+  per condition, not a CUBRID guarantee and not reproduced on Kind or the
+  VM lab) qualifies that rule in three ways:
+  - **A stopping master holds failover back until its stop ends.** During
+    `cubrid heartbeat stop` the master goes on telling its peers that it is
+    master, and no slave fails over until the stop has finished. A stop
+    took 2.1 s in every graceful trial with a responsive server. With a
+    frozen server it took 61.5 to 61.7 s, the 60 s that heartbeat waits by
+    default for a process that does not deregister
+    (`ha_max_process_dereg_confirm` times
+    `ha_process_dereg_confirm_interval_in_msecs`) before it kills it.
+  - **"Highest-priority slave" includes a member that has just returned.**
+    In 2 frozen-server trials, a higher-priority slave whose heartbeat had
+    been stopped returned while the master was still stopping. It took the
+    master role, and the only member that had stayed up remained a slave.
+    The CI run of #355 ended in the same shape. The returned member's
+    server was not observed in that run.
+  - **Promoted is not writable.** A member that `cubrid heartbeat status`
+    reports as `master` accepts writes only once its server is
+    `registered_and_active`. In POC-53 the server went active in the same
+    millisecond as an applier on it reported `done`. That is the observed
+    promotion condition, not proof that the member holds every acknowledged
+    write: in a VM-lab run on 2026-12-02 (section 8), a member that had
+    just become active lacked 63 acknowledged writes, which a read 71 s
+    later found on it. A member stayed `master` with its server
+    `registered_and_to_be_active` for about 31 s and 60 s in two trials
+    without a frozen server, and for over three minutes in the two with
+    one. Members in that state refused every write tried on them (`-581`).
+    The Operator already reads that state as no active master: the active
+    master of section 8 requires `registered_and_active`, and a `master`
+    whose server is not active is not authoritative under section 3
+    (`MasterNotYetActive` in `roleprober.go`). A failover ends with a
+    committed write, not with a heartbeat role.
+
+  None of the three asks the Operator to act: promoting a member, stopping
+  a server or forcing its mode would break section 6.
 - ADR-0001: `currentPrimary` nullable; `instances[].role`
   master|slave|replica|unknown; `PrimaryResolved`; the operator must
   never report two masters as a healthy steady state.
@@ -286,8 +324,9 @@ The records are in `docs/poc/RESULTS.md`.
     second server accepted a write in 85 trials, including a 600 s hold
     (POC-50).
 - **On the VM lab, with the Operator and Brokers, no two active servers
-  were seen.** A member ranked above the master was cut off in five runs
-  (2026-11-17 and 2026-11-18 UTC, #115; traced on #702 on 2026-11-18).
+  were seen in the five runs of 2026-11-17 and 2026-11-18 UTC.** A member
+  ranked above the master was cut off in those five runs (#115; traced on
+  #702 on 2026-11-18). The later runs below did see two.
   - It became heartbeat master during the cut, but its server stayed
     `registered_and_to_be_active`. No sweep of 959 saw more than one
     active server.
@@ -296,6 +335,46 @@ The records are in `docs/poc/RESULTS.md`.
     observe its server from the master move to the first sweep (63 to
     81 s, apart from one check just before the cut) or from the last sweep
     in the cut to the heal (48 to 51 s).
+- **On the VM lab, on a later development build, two active servers were
+  seen while a member ranked above the master was cut off.** The lab ran
+  the installed Operator built from main `e15d0682` with engine
+  11.4.7.1995, on the shipped keepalive settings, with a 30 s quarantine
+  limit and a cut of about 2 minutes, in six single-cut runs on 2026-12-02
+  and 2026-12-03 UTC (#982; a run that cut twice, on #115, is counted
+  separately and not here).
+  - In 3 of the 6 runs the cut-off member's server became
+    `registered_and_active` while the master's server was too, 63 to 67 s
+    after the cut was issued: in 22 of 54 role sweeps of one run, in
+    21 of 33 of another, and in the third first seen at 14:53:59 UTC on
+    2026-12-02. The other three runs saw none. Why it happened in some
+    runs and not in others is not known.
+  - In those three runs the quarantine had closed the managed `-rw` path
+    before the second active server appeared (about 40 s before, in the
+    two runs where it was measured), and the harness's own clients had no
+    write acknowledged from the path being seen closed until the release or
+    the end of the run.
+    Writes through any other path were not observed, and no record ties a
+    write to the server that acknowledged it (#1177), so that no
+    acknowledged write landed on either side during those intervals is
+    not shown.
+  - At the heal the cut-off member's server was already active in those
+    three runs.
+  - In runs without two active servers, acknowledged writes were still
+    missing from the cut-off member that became master. In one run that
+    ended without a manual release, in `WriteQuarantinedMasterChanged`, 14
+    acknowledged writes that the other two members held were missing from
+    the final master at the last read, and whether they would have
+    arrived later is not shown. In one run with a release, 14 were missing
+    before the release and present at the next read. In another, on
+    2026-12-02, the release accepted 63 as lost, but they arrived later.
+    At 14:43:07 UTC the cut-off member had been `registered_and_active`
+    since 14:43:05 and lacked those 63 acknowledged writes. At 14:44:18
+    every member held them, with no Pod change, and the final check found
+    none missing. The record on #982 corrects the earlier report of a loss.
+    How they reached it, by CUBRID's own log copy and apply resuming, is an
+    inference that no engine log shows.
+  - These are development-build rehearsals on one lab, not
+    release-candidate evidence, and they do not change any rule below.
 - **Writes acknowledged on one side during a cut were lost when it
   healed.** Where both sides took writes, one side's acknowledged writes
   were missing from the final master:
@@ -486,6 +565,9 @@ The records are in `docs/poc/RESULTS.md`.
        it. So does a recorded Pod followed after an earlier Pod's confirmed
        end and then gone without its own, and one that gives no non-master
        answer within the 90-second wait, even with no other active master.
+       A quarantine that started with no Pod of M read escalates the same
+       way on a pass after its 90-second deadline that still reads no Pod
+       of M.
      - **Late observation of the end:** the kubelet reports a graceful
        deletion's end before the Pod object is removed. If the Operator's
        watch and reads see that report only after the pass that read the
@@ -843,6 +925,26 @@ Retained-data rejoin/rebuild remain explicit recovery procedures (#116/#117).
 
   #115 measures it. The implementation should shorten it, for example by
   probing more often while a member is unverified.
+- **A stalled log copy can lose acknowledged writes (#1035; decided by the
+  maintainer on 2026-12-02 UTC, #126).** The Operator does not set
+  `ha_copy_log_timeout`, so the engine's default of 5 s applies. In POC-69
+  (Docker, 11.4.7.1995, nine trials), a copier that stopped making
+  progress delayed commits once, for 4.2 to 5.1 s. The master then dropped
+  that copier and acknowledged every later commit in 0.01 to 0.23 s without
+  it, while heartbeat still reported it `master` and
+  `registered_and_active`. Only the server error log recorded the drop. A
+  failover in that state loses the writes no slave copied: on the VM lab,
+  13 acknowledged writes were missing after a failover that followed an
+  induced copy stall (#1035). For v0.1:
+  - the default stays; `ha_copy_log_timeout=-1` is not rendered. In POC-69
+    it made commits wait, and in 4 of 4 trials the engine demoted the
+    waiting master 37.7 to 43.8 s after the stall began, with the blocked
+    commits' outcome unknown to their clients and their rows on no member;
+  - the Operator takes no action on a stalled copy: it neither detects one
+    nor closes the write path because of one;
+  - no zero-RPO claim is made: writes acknowledged while no slave copies
+    the master's log can be lost at a later failover. Other choices, such
+    as detecting a stalled copy, are backlog work.
 - **Only the managed path is closed.** A client connected directly to a
   database member, or through a Broker the Operator does not manage, is not
   affected.
