@@ -15,6 +15,27 @@ contracts remain in [the architecture](../architecture/README.md),
 [validation inventory](../../ROADMAP.md). A passing unit/Kind test is not
 evidence of a real VM failure or a safe manual split-brain recovery.
 
+## Procedures and where they are
+
+Every procedure below is **proposed**: it was written from the source, the
+CRD schemas, the samples and the tests of the repository, and has not been
+followed end to end on a cluster by a maintainer other than its author
+(#127). None of them was executed on a cluster while it was written.
+
+| Task | Procedure | Notes |
+|---|---|---|
+| Install the Operator and create a standalone or HA cluster | [Install and verify SQL](#2-install-and-verify-sql--candidate-procedure-not-yet-signed-off), [HA cluster](#create-a-three-member-ha-cluster) | |
+| Check SQL access through the `-rw` and `-ro` Services | [Check access through the Broker Services](#check-access-through-the-broker-services) | Uses the client of the Kind end-to-end test |
+| Create a backup | [Create a backup](backup-restore.md#6-procedure-create-a-backup) | |
+| Restore into a new cluster | [Restore into a new cluster](backup-restore.md#7-procedure-restore-into-a-new-cluster) | No in-place restore exists |
+| Check a member that restarted on its own volume | [Check a member after its Pod restarted](#check-a-member-after-its-pod-restarted) | Read-only, plus one marker row |
+| Rebuild a member whose volume was lost | [Rebuilding a member](../observability.md#rebuilding-a-member) | Deletes the member's claim; UID-guarded |
+| Release a write quarantine by hand | [Manual release](../observability.md#manual-release) | Accepts that acknowledged writes may be lost |
+| Recover data from retained volumes of a deleted HA cluster | [Retained-volume recovery](retained-volume-recovery.md) | |
+| Uninstall | [Uninstall](#uninstall) | Deleting the CRDs deletes every cluster and backup |
+| Delete kept claims | [Deleting kept claims safely](data-retention.md#deleting-kept-claims-safely) | UID-guarded |
+| Recover from a split brain by hand | **Not supported.** Fence the members, keep every volume and ask a maintainer ([section 3](#3-diagnose-access-and-native-ha-without-intervening-in-election)) | The Operator never picks a winner between diverged data |
+
 ## Where the current evidence stands
 
 | Operation | Current documentation/evidence | Still required before supported use |
@@ -232,6 +253,68 @@ kubectl -n "$NS" apply -f <your-copy-of-the-sample>.yaml
 kubectl -n "$NS" wait cubridcluster/"$CLUSTER" --for=condition=Ready --timeout=10m
 ```
 
+#### Create a three-member HA cluster
+
+The repository has no HA sample. The manifest below follows the API's
+validation rules in
+[`cubridcluster_types.go`](../../api/v1alpha1/cubridcluster_types.go) and the
+cluster the Kind HA bootstrap test creates (`test/e2e/ha_bootstrap_test.go`),
+without that test's single-node settings:
+
+- `highAvailability.enabled: true` requires `topology.promotableMembers: 3`,
+  and `readReplicas` must be `0`. Neither can be changed after creation.
+- An HA cluster requires `spec.objectStorage` with a `bucket`: the first
+  database is copied from the member that created it to the other two through
+  that bucket. The bucket must already exist and the Secret's credentials must
+  be able to write to it; the Operator does not create buckets.
+- `spec.placement.memberSpread` left unset is recorded as `Required` for a
+  new cluster, so each member needs a schedulable node of its own; with fewer
+  than three such nodes a member stays `Pending`
+  ([member placement](member-placement.md)). The Kind test sets `Preferred`
+  because Kind has one node; do not copy that to the reference layout.
+- `spec.storage.retentionPolicy` defaults to `Retain`
+  ([data retention](data-retention.md)).
+
+```yaml
+apiVersion: database.cubrid.io/v1alpha1
+kind: CubridCluster
+metadata:
+  name: <cluster>
+spec:
+  version: "11.4"
+  databases:
+    - name: <database>
+  topology:
+    promotableMembers: 3
+    readReplicas: 0
+  highAvailability:
+    enabled: true
+  storage:
+    data:
+      size: <size>          # cannot change later; see data-volume-sizing.md
+  objectStorage:
+    endpoint: <host[:port]>
+    insecure: false         # true only for a development store over plain HTTP
+    bucket: <existing-bucket>
+    credentialsSecretRef:
+      name: <secret-name>   # keys accessKey and secretKey
+```
+
+```sh
+CLUSTER="<cluster>"
+kubectl -n "$NS" apply -f <your-ha-cluster>.yaml
+kubectl -n "$NS" wait cubridcluster/"$CLUSTER" --for=condition=Ready --timeout=30m
+kubectl -n "$NS" get cubridcluster "$CLUSTER" \
+  -o jsonpath='{range .status.instances[*]}{.name}{"\t"}{.role}{"\t"}{.ready}{"\n"}{end}'
+```
+
+The 30-minute wait is a choice for this procedure, not a bound the Operator
+enforces: the HA bootstrap creates the database on one member, backs it up to
+the bucket and restores it on each of the other two, and its duration depends
+on the store and the volume. `Ready` stays `False` with `MemberNotSeeded`
+until every member is recorded as seeded ([Conditions](../observability.md#conditions)).
+A timed-out wait is not a verdict: read `BootstrapReady` and its reason.
+
 Expected result:
 
 - `kubectl get crd cubridclusters.database.cubrid.io cubridbackups.database.cubrid.io`
@@ -249,10 +332,15 @@ Expected result:
   ([Conditions](../observability.md#conditions)).
 - A SQL write and read-back over TCP on a member, as `<db>@<member hostname>`,
   never `<db>@localhost` (the local socket lost sessions in POC-70, #238).
-  The table has a primary key because a table without one is not replicated:
+  The table has a primary key because a table without one is not replicated.
+  A standalone cluster's one member is `$CLUSTER-0`. On an HA cluster a write
+  is accepted only on the master: with `PrimaryResolved=True`, use the member
+  that `status.currentPrimary` names, which is an observation, and never
+  assume that ordinal 0 is the master:
 
   ```sh
-  kubectl -n "$NS" exec "$CLUSTER-0" -c cubrid -- bash -c '
+  POD="$CLUSTER-0"     # HA: POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"
+  kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c '
     export PATH="$CUBRID/bin:$PATH"
     csql -u dba -c "CREATE TABLE install_check (id INT PRIMARY KEY, note VARCHAR(40));" "appdb@$(hostname)" &&
     csql -u dba -c "INSERT INTO install_check VALUES (1, '"'"'installed'"'"');" "appdb@$(hostname)" &&
@@ -262,12 +350,12 @@ Expected result:
   The last statement prints one row, `1` and `'installed'`. Keep any `-199` or
   `-111` message, even when a row is printed. If the cluster names a DBA
   password Secret, follow [DBA password](dba-password.md) instead of the empty
-  password this command assumes. The sample's database is `appdb`.
+  password this command assumes. The sample's database is `appdb`; replace
+  it with your database name.
 - A write through `<cluster>-rw:33000` and a refused write through
   `<cluster>-ro:33001` (refused by the Broker with `-581`, not a connection
-  error) with a real client; the
-  [installed smoke](../testing/installed-smoke.md) and
-  [HA workload](../testing/installed-ha.md) hold the client and assertions.
+  error) with a real client:
+  [check access through the Broker Services](#check-access-through-the-broker-services).
   A Pod `Ready` or `RoutingReady=True` alone never proves SQL is writable.
 
 Drop the check table afterwards (`DROP TABLE install_check;`) unless you
@@ -291,6 +379,159 @@ artifact location together. `not_run` or `blocked` is never `pass`.
 **Exit criterion:** a second maintainer performs the entire path from the
 document without unstated setup (#127). Until then it is a *candidate*
 procedure, not a verified customer installation guide.
+
+### Check access through the Broker Services
+
+> [!NOTE]
+> Proposed: not yet followed end to end by a maintainer other than the
+> author (#127). Nothing here has been run on a cluster as written. The
+> client script is the one the Kind end-to-end tests run against a standalone
+> cluster (S00, `test/e2e/s00_test.go`) and an HA cluster
+> (`test/e2e/ha_bootstrap_test.go`); this page changes only its namespace,
+> image pull policy and password source.
+
+This check uses the CUBRID driver for Python, `pycubrid`, from a Pod: it
+commits a row through `<cluster>-rw` (port 33000), reads it back through
+`<cluster>-ro` (port 33001), and expects a write through `<cluster>-ro` to be
+refused with the read-only Broker's error `-581`. `broker_tester` is not used
+because its statements do not persist ([POC-8](../poc/RESULTS.md)).
+
+**Prerequisites.**
+
+- The cluster is `Ready`, and on HA `PrimaryResolved=True` with no
+  `status.writeQuarantine` ([section 3](#3-diagnose-access-and-native-ha-without-intervening-in-election)).
+- The client Pod may reach the Broker ports. Unless
+  `spec.networkPolicy.clients` is set, the `<cluster>-broker` NetworkPolicy
+  admits every Pod of the cluster's namespace, so run the Pod there. When
+  `clients` is set it **replaces** that default: run the Pod in a namespace
+  or with labels the list admits (the end-to-end tests use a separate
+  namespace listed by `kubernetes.io/metadata.name`)
+  ([network access](network-access.md)).
+- The nodes can pull `docker.io/library/python:3.12-slim`, and the Pod can
+  reach the Python package index to install `pycubrid==1.9.0`. The Kind tests
+  preload the image; without either, the check is `blocked`, not `fail`.
+- The Pod sets no `securityContext` and runs as the image's root user. A
+  namespace that enforces the `restricted` Pod Security level refuses it; use
+  a namespace that admits it and that the Broker policy admits.
+- No table named `broker_check` exists in the database; the script creates it.
+
+Write this manifest to a file, replacing `<cluster>`, `<cluster-namespace>`
+and `<database>`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: broker-client
+spec:
+  restartPolicy: Never
+  containers:
+    - name: client
+      image: docker.io/library/python:3.12-slim
+      imagePullPolicy: IfNotPresent
+      env:
+        - {name: RW_HOST, value: "<cluster>-rw.<cluster-namespace>.svc"}
+        - {name: RO_HOST, value: "<cluster>-ro.<cluster-namespace>.svc"}
+        - {name: DATABASE, value: "<database>"}
+        - {name: PIP_DISABLE_PIP_VERSION_CHECK, value: "1"}
+        # With spec.dbaPasswordSecretRef, read the same Secret key (the Secret
+        # must be in the Pod's namespace):
+        # - name: DBA_PASSWORD
+        #   valueFrom: {secretKeyRef: {name: <secret>, key: <key>}}
+      command: ["sh", "-c"]
+      args:
+        - |
+          set -e
+          pip install --quiet --no-cache-dir pycubrid==1.9.0
+          python - <<'PY'
+          import os, sys, time
+          import pycubrid
+
+          db = os.environ["DATABASE"]
+          pw = os.environ.get("DBA_PASSWORD", "")
+
+          def connect(host, port):
+              return pycubrid.connect(host=host, port=port, database=db, user="dba", password=pw)
+
+          rw = connect(os.environ["RW_HOST"], 33000)
+          cur = rw.cursor()
+          cur.execute("CREATE TABLE broker_check (id INT PRIMARY KEY, marker VARCHAR(32))")
+          cur.execute("INSERT INTO broker_check VALUES (1, 'through-rw')")
+          rw.commit()
+          rw.close()
+          print("write through -rw committed")
+
+          rows = None
+          for attempt in range(60):
+              try:
+                  ro = connect(os.environ["RO_HOST"], 33001)
+                  cur = ro.cursor()
+                  cur.execute("SELECT id, marker FROM broker_check")
+                  rows = cur.fetchall()
+                  if rows:
+                      break
+                  ro.close()
+              except Exception as exc:  # the table may not have replicated yet
+                  print("read through -ro, attempt", attempt, ":", exc)
+              time.sleep(2)
+          if not rows or rows[0][1] != "through-rw":
+              sys.exit("the row written through -rw was not read through -ro: %r" % (rows,))
+          print("read through -ro:", rows)
+
+          try:
+              cur.execute("INSERT INTO broker_check VALUES (2, 'through-ro')")
+              ro.commit()
+          except Exception as exc:
+              # The read-only Broker's refusal, not any failure (POC-22, POC-33).
+              if getattr(exc, "errno", None) != -581:
+                  sys.exit("a write through -ro failed, but not as a refused update: %r" % (exc,))
+              print("write through -ro refused:", repr(exc))
+          else:
+              sys.exit("a write through -ro was accepted")
+          print("BROKER-CHECK-OK")
+          PY
+```
+
+**Commands.**
+
+```sh
+CLIENT_NS="$NS"        # or the namespace spec.networkPolicy.clients admits
+kubectl -n "$CLIENT_NS" apply -f <your-broker-client>.yaml
+kubectl -n "$CLIENT_NS" get pod broker-client -w     # until Completed or Error; stop with Ctrl-C
+kubectl -n "$CLIENT_NS" logs broker-client
+```
+
+**Expected result.** The Pod ends `Completed` (phase `Succeeded`), and its
+log has, in this order, `write through -rw committed`, `read through -ro:`
+with the row `(1, 'through-rw')`, `write through -ro refused:` with the
+`-581` error, and `BROKER-CHECK-OK`. The end-to-end tests then require
+`BrokerReady`, `WriteEndpointReady` and `ReadEndpointReady` (and, for a
+standalone cluster, `RoutingReady`) to be `True`.
+
+On a standalone cluster `-ro` reads the same single server, not a replica. On
+HA the read may go to a slave, so the script retries the read for about two
+minutes while the row replicates.
+
+**Clean up.** Delete the Pod, then drop the table on the member that accepts
+writes (`$CLUSTER-0` for a standalone cluster, the member in
+`status.currentPrimary` for HA), over TCP:
+
+```sh
+kubectl -n "$CLIENT_NS" delete pod broker-client
+kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c \
+  'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "DROP TABLE broker_check;" "$1@$(hostname)"' _ "<database>"
+```
+
+**If it fails.**
+
+| Seen | Do |
+|---|---|
+| `ImagePullBackOff`, or `pip install` fails | The client could not start; record `blocked`, not a database result. Provide the image or package index and run it again. Nothing was written. |
+| Connecting to `-rw` times out or is refused | Check that the namespace is admitted ([network access](network-access.md)), that `<cluster>-rw` has endpoints, and the cluster's `RoutingReady` and `status.writeQuarantine` ([section 3](#3-diagnose-access-and-native-ha-without-intervening-in-election)). |
+| `CREATE TABLE` fails because `broker_check` exists | An earlier run left it. Read it, then drop it as in the clean-up step before running again. |
+| `the row written through -rw was not read through -ro` | On HA, read `ReplicationHealthy` and `status.instances[].replication`. Record `fail`; do not repeat the write, whose commit was acknowledged. |
+| `a write through -ro failed, but not as a refused update`, or `a write through -ro was accepted` | Record `fail` with the full log and ask a maintainer. |
+| A `-199` or `-111` error | Record it, even when the script later succeeds ([section 5 of the backup guide](backup-restore.md#5-establish-a-usable-restore-independently)). |
 
 ## 3. Diagnose access and Native HA without intervening in election
 
@@ -438,7 +679,8 @@ flowchart TD
 - **Pod restart with retained PVC:** Kubernetes recreates the member;
   CUBRID handles its HA role. Observe role, replication/applier progress,
   original volume identity and SQL acknowledgements before treating the
-  cluster as recovered. No automatic role promotion by the Operator.
+  cluster as recovered. No automatic role promotion by the Operator. Steps:
+  [check a member after its Pod restarted](#check-a-member-after-its-pod-restarted).
 - **Lost PVC or divergent former master:** stop and obtain an explicit
   authoritative-source and destructive-target decision. Do not assume
   rejoin is safe because the member reports `slave`. Automatic rejoin (S09)
@@ -472,6 +714,85 @@ flowchart TD
   [What deleting a cluster does to its data](data-retention.md) separates
   `spec.storage.retentionPolicy` from the StorageClass reclaim policy and
   shows a cleanup that deletes only the recorded claims.
+
+### Check a member after its Pod restarted
+
+> [!NOTE]
+> Proposed: not yet followed end to end by a maintainer other than the
+> author (#127). Nothing here has been run on a cluster as written.
+
+This is for a member of a three-member HA cluster whose Pod was recreated or
+restarted on **its own data claim**, for example after a Pod deletion or a
+node restart. CUBRID's heartbeat decides the member's role when it rejoins;
+the Operator does not promote, demote or fail back any member. A returning
+member that reports `slave` has not been shown to hold the same data, so this
+procedure reads its state and then checks one new row on every member. It
+deletes nothing. A member whose claim was replaced or lost is not covered:
+that is the [rebuild](../observability.md#rebuilding-a-member).
+
+**Prerequisites.** `NS`, `CLUSTER`, `DB` and `MEMBER` (for example
+`<cluster>-1`) are set; you may commit one marker row to the database.
+
+**Commands.** First read, without changing anything:
+
+```sh
+# 1. The member's claim is still the one recorded as holding the database.
+kubectl -n "$NS" get pvc "data-$MEMBER" -o jsonpath='{.metadata.uid}{"\t"}{.spec.volumeName}{"\n"}'
+kubectl -n "$NS" get cubridcluster "$CLUSTER" \
+  -o jsonpath='{range .status.memberDataClaims[*]}{.name}{"\t"}{.claimUID}{"\t"}{.volumeName}{"\n"}{end}'
+
+# 2. Roles, readiness, replication and the time of each observation.
+kubectl -n "$NS" get cubridcluster "$CLUSTER" \
+  -o jsonpath='{range .status.instances[*]}{.name}{"\t"}{.role}{"\t"}{.ready}{"\t"}{.lastObservedTime}{"\t"}{.replication.delayedPages}{"\t"}{.replication.failCount}{"\n"}{end}'
+kubectl -n "$NS" get cubridcluster "$CLUSTER" \
+  -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\n"}{end}'
+
+# 3. Whether a write quarantine is in force.
+kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}{"\n"}'
+```
+
+Continue only when the claim UID and volume of `data-$MEMBER` match the
+member's entry in `status.memberDataClaims`, `PrimaryResolved`, `HAReady` and
+`ReplicationHealthy` are `True`, and `status.writeQuarantine` is empty. Then
+commit one marker row on the observed master and read it on every member over
+TCP (`<db>@<member hostname>`, never `<db>@localhost`; the table has a
+primary key, or it is not replicated):
+
+```sh
+POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"
+kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c '
+  export PATH="$CUBRID/bin:$PATH"
+  csql -u dba -c "CREATE TABLE restart_check (id INT PRIMARY KEY, note VARCHAR(40));" "$1@$(hostname)" &&
+  csql -u dba -c "INSERT INTO restart_check VALUES (1, '"'"'after restart'"'"');" "$1@$(hostname)"' _ "$DB"
+
+for ordinal in 0 1 2; do
+  printf '%s\n' "$CLUSTER-$ordinal"
+  kubectl -n "$NS" exec "$CLUSTER-$ordinal" -c cubrid -- bash -c \
+    'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "SELECT id, note FROM restart_check;" "$1@$(hostname)"' \
+    _ "$DB" || break
+done
+```
+
+**Expected result.** The member is `ready` with role `slave` (or `master`, if
+CUBRID elected it), every member has a fresh `lastObservedTime`, `failCount`
+is empty or zero, and the marker row, `1` and `'after restart'`, is printed
+on all three members. A slave may need some seconds to apply it; repeat only
+the read, never the write. Drop the table on the master afterwards
+(`DROP TABLE restart_check;`). One new row reaching every member shows that
+replication runs now; it does not show that writes acknowledged before the
+restart are on every member (see [known limitations](#known-limitations)).
+To check those, compare the rows your application recorded as acknowledged.
+
+**If it fails.**
+
+| Seen | Do |
+|---|---|
+| The claim UID or volume differs from `status.memberDataClaims` | The member runs on a replaced claim; this is not a restart. Stop and follow [rebuilding a member](../observability.md#rebuilding-a-member). |
+| The member has no entry in `status.memberDataClaims` | The Operator has not recorded which claim held its database, so the claim cannot be compared. Do not write; keep the claim and ask a maintainer. |
+| `status.writeQuarantine` is set | Read its `reason` and follow [the write quarantine](../observability.md#the-write-quarantine). Do not release it without its checks; a manual release accepts that acknowledged writes may be lost. |
+| `ReplicationHealthy=False` (`ReplicationStalled`, `ApplyFailures`, `LogCopyStalled`) | Follow the reason in [Conditions](../observability.md#conditions) and, for `LogCopyStalled`, [its runbook](../observability.md#runbook-a-slave-whose-copy-of-the-masters-log-does-not-grow). The Operator changes nothing because of it. |
+| `PrimaryResolved` is not `True`, or two members report `master` | Do not write. Follow [section 3](#3-diagnose-access-and-native-ha-without-intervening-in-election); do not choose a master yourself. |
+| The marker row is missing on a member, or a read prints `-199`/`-111` | Record `fail` with the output and the member's server log. Keep every volume; do not delete the member's claim or Pod to make it rejoin. Ask a maintainer. |
 
 ### Uninstall
 
