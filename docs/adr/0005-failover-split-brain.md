@@ -241,7 +241,7 @@ HA findings.
 
 | Scenario | Promotion decided by | `-rw` | Stale master identified | Stale writes minimized | Fencing / surfacing |
 |---|---|---|---|---|---|
-| Master reachable, slave isolated | CUBRID (usually none) | RW brokers seek master natively | isolated slave is `unknown` to the Operator; it may have promoted itself and become a second active server (section 8) | `PrimaryObservationIncomplete`; RW quarantine (section 8) only if the isolated slave outranks the active master or is the last resolved primary, else reported only | no auto-fence; `Degraded / InstanceObservationIncomplete` |
+| Master reachable, slave isolated | CUBRID (heartbeat promoted the isolated slave in the runs of section 8) | RW brokers seek master natively | isolated slave is `unknown` to the Operator; it may have promoted itself and become a second active server (section 8) | `PrimaryObservationIncomplete`; RW quarantine (section 8) only if the isolated slave outranks the active master or is the last resolved primary, else reported only | no auto-fence; `Degraded / InstanceObservationIncomplete` |
 | Master isolated, slave reachable | CUBRID promotes per `ha_node_list` | RW brokers stayed on the isolated old master in POC-40 | old master stale only once it returns as master or two masters seen | `HAReady=False`, `PrimaryObservationIncomplete` until verified; RW quarantine once another member is an active master while the old master stays unverified, or two active masters are seen (section 8) | no auto-fence while unreachable; if it returns as master → `FencingRequired / ManualInterventionRequired` |
 | Operator partitioned/restarted | CUBRID continues | existing brokers continue | operator can't ID while partitioned; rebuilds from fresh observations | nothing worsens (no in-memory promotion/fencing); a recorded quarantine stays in force (section 8) | no fencing without evidence |
 | Kubernetes node partition | CUBRID (not Node condition) | RW brokers | NodeNotReady/PodUnknown ≠ DB death | affected members `unknown`; RW quarantine if one of them outranks the active master or is the last resolved primary (section 8) | no pod delete/evict; `KubernetesNodePartitionSuspected`; `FencingRequired` only if conflicting masters |
@@ -378,25 +378,37 @@ The records are in `docs/poc/RESULTS.md`.
 - **On the VM lab, a cut-off member ranked below the master became a second
   active server.** The installed candidate of source `e16492a2` (engine
   image `cubrid/cubrid:11.4`), a cut of one such slave from both other
-  members and the manager Pod, held for the 2-minute `partition_duration`:
+  members and the manager Pod (not from the Brokers), held for the 2-minute
+  `partition_duration`. The slave cut in these runs was ranked second of
+  three; the lowest-ranked member was not cut:
   - In 2 of 3 control runs on 2026-12-07 UTC and 2 of 3 diagnostic runs on
     2026-12-08 UTC (#126), the cut-off slave became heartbeat master and its
     server `registered_and_active` while the master stayed active. In the
     other two it stayed `registered_and_to_be_active` until the cut ended.
   - In the diagnostic runs, the cut-off member's server became active after
-    both its log writers had marked their peers `dead`. The shipped Pod
-    keepalive ends an idle connection to a silent peer after about 60 s
-    (#982), and both writers did so at 61 s in the two runs that saw a
-    second active server. In the third, one writer's connection had
-    unacknowledged data early in the cut, so TCP retransmission applied
-    instead of keepalive, and that writer marked its peer `dead` only after
-    the cut. This explanation rests on one such run.
+    both its log copy processes (`copylogdb`) had marked their peers `dead`.
+    The Pod keepalive the Operator sets ends an idle connection to a silent peer after about 60 s
+    (#982), and both processes did so at 61 s in the two runs that saw a
+    second active server. In the third, the connection from the master had
+    unacknowledged data from the start of the cut, so TCP retransmission
+    applied instead of keepalive, and that process marked its peer `dead`
+    only after the cut. This explanation rests on one such run. A longer cut,
+    or a cut under a heavier write load, was not tested, so that run does not
+    show that such a member stays inactive.
+  - That keepalive was added with #1144 on 2026-11-26 so that a server does
+    not stay `to-be-active` after a heal. The same control case on
+    2026-11-17, before it, started no quarantine. That the setting is what
+    lets the cut-off server become active during a cut fits these records
+    but is not proven: no engine log was kept in that run.
   - The manager Pod was cut from the member too. In the two diagnostic runs
-    with a second active server, rule 1 started a quarantine within a second
-    of the drop rules being removed.
-  - No write was attempted on the second active server, so whether it would
-    acknowledge one was not observed here. The data checks of the three
-    diagnostic runs found no acknowledged write missing and no diverged row.
+    with a second active server, rule 1 started a quarantine within 2 s of
+    the drop rules being removed.
+  - Writes through the read-write Brokers continued while both servers were
+    active. The data checks of the three diagnostic runs found no
+    acknowledged write missing from the final master and no diverged row.
+    Which server served each write is not recorded (#1177), and the Brokers
+    could still reach the master, so these runs do not show what happens to
+    writes of a client that reaches only the cut-off member.
 - **Writes acknowledged on one side during a cut were lost when it
   healed.** Where both sides took writes, one side's acknowledged writes
   were missing from the final master:
@@ -1022,10 +1034,13 @@ Retained-data rejoin/rebuild remain explicit recovery procedures (#116/#117).
   A missing Operator observation is not, on its own, a reason to quarantine.
 - **A cut-off lower-ranked slave is not covered while it is cut off.** It can
   become a second active server about a minute into a cut. While the
-  Operator cannot read it, the read-write Brokers stay up and nothing stops a
-  client that still reaches that member from writing to it.
-- **A short cut of a slave can stop writes until a person acts.** When the
-  Operator then reads two active masters, the rule 1 quarantine stays until
+  Operator cannot read it, the read-write Brokers stay up. Their host list
+  holds every member, so nothing stops a Broker or another client that
+  reaches that member but not the master from writing to it. Writes
+  acknowledged on one side of a cut have been lost at the heal in other
+  states (section 8).
+- **A cut of a slave of about a minute or more can stop writes until a person
+  acts.** When the Operator then reads two active masters, the rule 1 quarantine stays until
   an administrator releases it.
 - **Writes are refused during a cut.** While a higher-ranked member or the
   former master is cut off by a network or node failure, writes through
