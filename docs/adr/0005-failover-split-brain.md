@@ -632,19 +632,23 @@ Nothing in this block is in force. The rules above and the Operator's
 behaviour stay as they are until a maintainer accepts a policy.
 
 *Proposed rule.* In rule 2, name every unverified member beside the one
-active master M, whatever its rank. Rules 1 and 3, the evidence a member
+active master M, whatever its rank. No new exception is added: the existing
+cover for a confirmed Pod end, the out-of-service taint and the exemption
+after a manual release stay as they are. Rules 1 and 3, the evidence a member
 needs to be verified, the closing of sessions and the release rules do not
-change. Two kinds of member ranked below M stay unnamed, because naming them
-would break their own recovery or stop writes for a member with no process:
+change.
 
-- a member whose old Pod's end was confirmed and whose next Pod is not yet
-  bound to a node;
-- the target of an accepted rebuild. Without this, a rebuild still running
-  90 s after the old Pod's end starts a quarantine, the quarantine fails the
-  rebuild, its data claim is never offered again, and the member cannot
-  answer to release the quarantine. Whether a rebuild target can be treated
-  as unable to accept writes is for the maintainer to judge; it is not
-  proven here.
+*Effect on rebuilding a slave.* A member on an empty replacement claim never
+answers, so 90 s after its old Pod's confirmed end it is named, and no
+rebuild is offered while a quarantine is in force. A person must release the
+quarantine first, which is what the rules already require for a member that
+outranks M. A quarantine that starts during an accepted rebuild, for example
+for another member or after the exemption ends with an Operator restart or
+leader change, withdraws the rebuild if its restore has not started. After
+the restore started it fails the rebuild: that data claim is never offered
+again, the member is stopped, and a new empty claim is needed. Excepting the
+rebuild target from the rule was considered and is not proposed: after a
+forced Pod deletion the old database process may still run elsewhere.
 
 *What it might have changed in the observed runs.* The Operator could not
 read the cut-off slave, so the rule would have started a quarantine when the
@@ -659,13 +663,15 @@ the master; none of these is refused today unless stated):
 | Event | Expected refusal | Basis |
 |---|---|---|
 | Slave cut off for the 2-minute hold, no second active server | about 195 to 210 s | estimate |
-| Slave cut off, second active server | about 150 s more than today | estimate |
+| Slave cut off, second active server | about 150 s more than today, then until a person releases it, as today | estimate |
 | Slave node drained and back within 90 s of the Pod's end | none | the 90 s cover; drain runs rejoined in about 34 s |
-| Slave node in maintenance while its next Pod is bound but cannot answer | the maintenance, less 90 s, plus about 17 s | estimate |
+| Slave node in maintenance longer than that, with no node to move to | the maintenance, less 90 s, plus about 17 s | estimate |
+| Rebuild of any slave | from 90 s after the old Pod's end until a person releases it | from the rules |
 | Slave container restart, which is no confirmed Pod end | about 45 s | estimate, not measured |
 | One unanswered probe of a healthy slave (#438) | about 20 s each | estimate; frequency unknown |
 | Slave node permanently lost | until the VM is fenced and the node tainted, or a person releases it, again after each Operator restart or leader change | from the rules; no bound |
-| First start of an HA cluster | about 17 s | estimate |
+| CUBRID moves the master during any such quarantine | until a person releases it, unless the old master's end is confirmed | from the rules |
+| First start of an HA cluster, or a new cluster restored from a backup | until every slave has been seeded and answers, which grows with the database | from the rules; not measured |
 | Backup from a slave, rolling update, Operator restart | unknown | not measured |
 
 *Risks the proposal does not remove.*
@@ -683,21 +689,25 @@ the master; none of these is refused today unless stated):
 *Acceptance criteria before any claim.*
 
 1. Tests that fail on the present code show that a lower-ranked unverified
-   member starts a quarantine. Further tests show that none starts for a
-   pending non-master answer, a confirmed Pod end within its cover, an
-   unbound next Pod or an accepted rebuild target, and that two active
-   masters still quarantine.
-2. A rebuild of a lower-ranked slave that runs past 90 s completes.
-3. On the VM lab, a cut of a lower-ranked slave closes the managed `-rw`
-   path within `quarantine_limit`, before any sweep reads a second active
-   server, with no write acknowledged after the path is seen closed.
+   member starts a quarantine, including after a forced Pod deletion and for
+   a member awaiting a rebuild. Further tests show that none starts for a
+   pending non-master answer or a confirmed Pod end within its cover, that
+   two active masters still quarantine, and that a member exempt after a
+   manual release still escalates when it answers as an active master.
+2. A rebuild of a lower-ranked slave completes through the manual release,
+   and a quarantine raised during it for another member ends as described
+   above without data being deleted.
+3. On the VM lab, in repeated cuts of a lower-ranked slave, the managed
+   `-rw` path is closed within `quarantine_limit` and in every run earlier
+   than 60 s after the cut, with no write acknowledged after the path is seen
+   closed.
 4. With the Brokers also unable to reach the master, the serving member of
    each acknowledged write is recorded and none is acknowledged through the
    cut-off member after the path is seen closed.
 5. Each cost above that a release states is measured, including a drain held
-   longer than 90 s.
-6. The scenario contract, harness, candidate verifier and campaign document
-   expect a quarantine where they now require none.
+   longer than 90 s and the first start.
+6. The scenario contract, harness, candidate verifier, campaign document and
+   the rebuild procedure expect these quarantines and releases.
 
 **When the write path is quarantined.** The rules are checked in this
 order on every pass:
