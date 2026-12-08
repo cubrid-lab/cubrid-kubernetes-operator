@@ -104,8 +104,10 @@ func TestVerifierRefusesALowerRankedCutWithoutItsQuarantine(t *testing.T) {
 			"not seen closed earlier than 1m0s after the cut"},
 		{"the path closed 60 s after the cut, recorded in seconds", set(lowerRankPathClosed, 61), passedButNoGo,
 			"not seen closed earlier than 1m0s after the cut"},
+		{"a path closure without the kube-proxy allowance after the endpoints were empty",
+			set(lowerRankPathClosed, "21.899s"), passedButNoGo, "kube-proxy allowance"},
 		{"a path closure before the Broker Pods were gone", set(lowerRankPathClosed, "10s"), passedButNoGo,
-			"earlier than " + rwPodsGone},
+			"after " + rwPodsGone},
 		{"a disclosed time-limit-only fail", lowerRanked(func(sc *evidence.Scenario) {
 			setResult(sc, evidence.Fail, "quarantine_limit exceeded")
 			succeeded := true

@@ -73,6 +73,9 @@ const (
 	// 2026-12-08 UTC on ADR-0005 section 8, acceptance criterion 3).
 	memberUnverified      = "WriteQuarantinedMemberUnverified"
 	lowerRankClosureBound = 60 * time.Second
+	// lowerRankProxyAllowance is what the installed harness adds for
+	// kube-proxy before it counts the path as closed.
+	lowerRankProxyAllowance = 2 * time.Second
 	// partitionDirection is the direction of traffic an S07 run cut: both,
 	// inbound or outbound.
 	partitionDirection = "partitionDirection"
@@ -1025,8 +1028,9 @@ func measuredProblem(result evidence.RecordedResult) string {
 // requires, beyond its measured rule, or "": the first quarantine must be
 // WriteQuarantinedMemberUnverified, quarantine_limit must be recorded as set
 // and not exceeded by quarantineWithin, and the managed -rw path must have
-// been seen closed, no earlier than every -rw Broker Pod gone and every -rw
-// endpoint empty, and earlier than lowerRankClosureBound after the cut.
+// been seen closed, no earlier than lowerRankProxyAllowance after every -rw
+// Broker Pod gone and every -rw endpoint empty, and earlier than
+// lowerRankClosureBound after the cut.
 func lowerRankProblem(sc evidence.Scenario) string {
 	m := sc.Measurements
 	if reason := m[quarantineReason]; reason != memberUnverified {
@@ -1043,9 +1047,9 @@ func lowerRankProblem(sc evidence.Scenario) string {
 	}
 	closed, _ := durationOf(m[lowerRankPathClosed])
 	for _, name := range []string{rwPodsGone, rwEndpointsEmpty} {
-		if seen, _ := durationOf(m[name]); closed < seen {
-			return fmt.Sprintf("%s %s is earlier than %s %s: the path cannot be seen closed before both",
-				lowerRankPathClosed, closed, name, seen)
+		if seen, _ := durationOf(m[name]); closed < seen+lowerRankProxyAllowance {
+			return fmt.Sprintf("%s %s is less than %s after %s %s: the path cannot be seen closed before both "+
+				"and the kube-proxy allowance", lowerRankPathClosed, closed, lowerRankProxyAllowance, name, seen)
 		}
 	}
 	if closed >= lowerRankClosureBound {
