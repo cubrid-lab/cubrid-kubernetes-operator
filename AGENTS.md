@@ -127,7 +127,6 @@ Agent checklist before writing or updating an issue:
 5. Preserve author credit, label metadata, dependencies, safety invariants,
    release boundaries and the temporary pre-v0.1 merge/review exception.
 
-
 ### Public issue writing
 
 Write titles, bodies and comments for contributors who have no access to internal
@@ -137,7 +136,8 @@ English. Do not insert temporary scheduling instructions, lettered work-area
 codes (such as `Lane E` or `Workstream E`), agent handoff headings, `Start now`
 blocks, or execution prompts into individual issues. Keep scheduling and resource
 coordination in the designated tracking issue (#308 for v0.1), using descriptive
-work-area names. Real dependencies, safety restrictions, scenario identifiers,
+work-area names. Lab run announcements stay on #122, and start, handoff and
+blocker comments stay on the owning issue. Real dependencies, safety restrictions, scenario identifiers,
 and evidence requirements belong in the affected issue and must be preserved.
 Technical terms such as CI lanes are not prohibited when they describe actual
 system or test behavior rather than internal work allocation.
