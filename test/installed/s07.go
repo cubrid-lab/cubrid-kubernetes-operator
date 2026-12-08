@@ -2254,7 +2254,7 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 	defer cutLogs.wait()
 	stopWatch := h.removeOnEnd(ctx, rec, p)
 	defer stopWatch()
-	stopBrokersWatch := rec.BrokerCut.removeOnEnd(ctx, rec)
+	stopBrokersWatch := rec.BrokerCut.removeOnEnd(ctx, h, rec)
 	defer stopBrokersWatch()
 	cut := &s07Cut{Partition: p, h: h, rec: rec, brokers: rec.BrokerCut}
 	outcome := faults.Run(ctx, faults.Scenario{
@@ -2762,6 +2762,7 @@ type s07CutFile struct {
 	// injection that failed part way holds only the members it reached.
 	DropRules         []netfault.RuleTime `json:"dropRules,omitempty"`
 	DropRulesComplete bool                `json:"dropRulesComplete,omitempty"`
+	BrokerCut         *s07BrokerCutFile   `json:"brokerCut,omitempty"`
 }
 
 // s07Cut is the partition with the cut state written around its injection
@@ -2818,7 +2819,12 @@ func (c *s07Cut) dropper() s07Drops {
 // have installed some members' rules and not the others'.
 func (c *s07Cut) Inject(ctx context.Context) error {
 	now := time.Now().UTC()
-	c.writeState(func(f *s07CutFile) { f.InjectRequestedAt = &now })
+	c.writeState(func(f *s07CutFile) {
+		f.InjectRequestedAt = &now
+		if b := c.brokers; b != nil {
+			f.BrokerCut = &s07BrokerCutFile{Master: b.Master, MasterIP: b.MasterIP, Brokers: slices.Clone(b.Brokers)}
+		}
+	})
 	err := c.dropper().Inject(ctx)
 	rules := c.dropper().Record().RuleTimes
 	c.writeState(func(f *s07CutFile) { f.DropRules, f.DropRulesComplete = rules, err == nil })

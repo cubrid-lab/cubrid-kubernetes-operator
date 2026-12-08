@@ -211,10 +211,13 @@ type s07CutMemberRows struct {
 // the new connections, with what the run knows of where it went. Outcome is
 // the client's own: acknowledged, failed, unknown, or no answer. An unknown
 // outcome stays unknown whatever member holds its row. ServedBy is read from
-// the members' rows while the cut held (OnMembersDuringCut): a row on the
-// isolated member alone was written there; a row on the original master,
-// alone or with the other slave it still replicates to, and not on the
-// isolated member, was written on the original master.
+// the members' rows while the cut held (OnMembersDuringCut), and names a
+// member only for a write attempted while the cut held and answered before
+// those rows were read: a row on the isolated member alone was written
+// there; a row on the original master, alone or with the other slave it
+// still replicates to, and not on the isolated member, was written on the
+// original master. Otherwise it says only what was observed, or why nothing
+// is attributed.
 type s07BrokerWrite struct {
 	OpID        string     `json:"opId"`
 	Client      string     `json:"client"`
@@ -222,11 +225,12 @@ type s07BrokerWrite struct {
 	AnsweredAt  *time.Time `json:"answeredAt,omitempty"`
 	Outcome     string     `json:"outcome"`
 	Error       string     `json:"error,omitempty"`
-	// Phase places the attempt, on the run's clock, before the fault was
-	// issued (faultIssuedAt), after the whole removal was seen complete
-	// (faultRemovedAt), or between them, while the cut held; the drop rules
-	// themselves were taken away shortly before faultRemovedAt (see the rule
-	// times of each partition).
+	// Phase places the attempt, on the run's clock: before the fault was
+	// issued (faultIssuedAt); after it but before every Broker's drop rule was
+	// in place (DropRulesInPlaceAt), or with no such time recorded, when a
+	// Broker may still have reached the original master; while the cut held;
+	// or after the whole removal was seen complete (faultRemovedAt). The drop
+	// rules themselves were taken away shortly before faultRemovedAt.
 	Phase               string `json:"phase"`
 	AfterPathSeenClosed bool   `json:"afterPathSeenClosed,omitempty"`
 	// OnMembersDuringCut is nil when the rows were not read while the cut
@@ -244,9 +248,11 @@ type s07BrokerWrite struct {
 
 // Phases of a write.
 const (
-	s07BeforeFault  = "before the fault"
-	s07WhileCut     = "while the cut held"
-	s07AfterRemoval = "after the removal"
+	s07BeforeFault     = "before the fault"
+	s07WhileCut        = "while the cut held"
+	s07AfterRemoval    = "after the removal"
+	s07BeforeBrokerCut = "after the fault was issued, before every Broker's drop rule was in place"
+	s07BrokerCutUnseen = "after the fault was issued, with no time at which every Broker's drop rule was in place"
 )
 
 // s07BrokerCut is, with -partition-broker-cut, the cut of each read-write
@@ -269,8 +275,15 @@ type s07BrokerCut struct {
 	// whose network namespace, with its rules, went with them.
 	RemovedOnEnd      bool     `json:"dropRulesRemovedOnRunEnd,omitempty"`
 	RemoveOnEndErrors []string `json:"dropRulesRemovalOnRunEndErrors,omitempty"`
-	RemoveError       string   `json:"removeError,omitempty"`
-	GoneAtRemoval     []string `json:"brokerPodsGoneAtRemoval,omitempty"`
+	// GoneAtRunEnd are the Broker Pods gone, replaced or being deleted when
+	// the removal at the run's end failed for them: no cleanup error.
+	GoneAtRunEnd []string `json:"brokerPodsGoneAtRunEnd,omitempty"`
+	// DropRulesInPlaceAt is the latest install time of any Broker's drop
+	// rule, from which a write counts as made while the cut held; nil when a
+	// Broker's partition recorded no rule.
+	DropRulesInPlaceAt *time.Time `json:"dropRulesInPlaceAt,omitempty"`
+	RemoveError        string     `json:"removeError,omitempty"`
+	GoneAtRemoval      []string   `json:"brokerPodsGoneAtRemoval,omitempty"`
 	// HeldAtHoldEnd is what the confirmation of the Brokers' cut at the end
 	// of the hold found; it never ends the hold.
 	HeldAtHoldEnd string `json:"heldAtHoldEnd,omitempty"`
@@ -495,14 +508,8 @@ func (b *s07BrokerCut) remove(ctx context.Context, h *haRun, rec *s07Record) err
 	var errs []error
 	var gone []string
 	for i, p := range b.partitions {
-		broker, pod := b.Brokers[i], &corev1.Pod{}
-		err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: broker.Pod}, pod)
-		switch {
-		case apierrors.IsNotFound(err):
-			gone = append(gone, broker.Pod+" is gone")
-			continue
-		case err == nil && string(pod.UID) != broker.UID:
-			gone = append(gone, fmt.Sprintf("%s was replaced (UID %s, was %s)", broker.Pod, pod.UID, broker.UID))
+		if why := h.s07BrokerGone(ctx, b.Brokers[i]); why != "" {
+			gone = append(gone, why)
 			continue
 		}
 		if err := p.Remove(ctx); err != nil {
@@ -519,18 +526,51 @@ func (b *s07BrokerCut) remove(ctx context.Context, h *haRun, rec *s07Record) err
 	return err
 }
 
+// s07BrokerGone says how a cut Broker Pod is gone, replaced or being
+// deleted, or "" when it is still the Pod the run cut, or could not be read.
+// A Pod being deleted counts as gone: its removal is under way, and its
+// network namespace goes with it.
+func (h *haRun) s07BrokerGone(ctx context.Context, broker s07CutBroker) string {
+	pod := &corev1.Pod{}
+	err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: broker.Pod}, pod)
+	switch {
+	case apierrors.IsNotFound(err):
+		return broker.Pod + " is gone"
+	case err != nil:
+		return ""
+	case string(pod.UID) != broker.UID:
+		return fmt.Sprintf("%s was replaced (UID %s, was %s)", broker.Pod, pod.UID, broker.UID)
+	case pod.DeletionTimestamp != nil:
+		return broker.Pod + " is being deleted"
+	}
+	return ""
+}
+
 // removeOnEnd takes the Brokers' drop rules away as soon as ctx ends, as the
-// member cut's removeOnEnd does. The returned func stops the watches and
-// returns once they have; a nil b watches nothing.
-func (b *s07BrokerCut) removeOnEnd(ctx context.Context, rec *s07Record) func() {
+// member cut's removeOnEnd does. A removal that failed for a Broker Pod that
+// is gone, replaced or being deleted is recorded as such, not as an error.
+// The returned func stops the watches and returns once they have; a nil b
+// watches nothing.
+func (b *s07BrokerCut) removeOnEnd(ctx context.Context, h *haRun, rec *s07Record) func() {
 	if b == nil {
 		return func() {}
 	}
 	stops := make([]func(), 0, len(b.partitions))
-	for _, p := range b.partitions {
+	for i, p := range b.partitions {
 		stops = append(stops, p.RemoveOnEnd(ctx, s07EndRemoveBound, func(err error) {
+			gone := ""
+			if err != nil {
+				read, cancel := context.WithTimeout(context.WithoutCancel(ctx), s07EndRemoveBound)
+				gone = h.s07BrokerGone(read, b.Brokers[i])
+				cancel()
+			}
 			rec.mu.Lock()
 			defer rec.mu.Unlock()
+			if gone != "" {
+				b.GoneAtRunEnd = append(b.GoneAtRunEnd, gone)
+				b.RemovedOnEnd = len(b.RemoveOnEndErrors) == 0
+				return
+			}
 			if err != nil {
 				b.RemoveOnEndErrors = append(b.RemoveOnEndErrors, err.Error())
 				b.RemovedOnEnd = false
@@ -697,6 +737,7 @@ func (h *haRun) finishS07BrokerCut(rec *s07Record, offset time.Duration) {
 		return
 	}
 	b.PathSeenClosedAt = s07PathClosedAt(rec)
+	b.DropRulesInPlaceAt = s07BrokerRulesInPlace(b)
 	history, err := workload.ReadHistory(strings.NewReader(h.history.String()))
 	if err != nil {
 		b.WritesError = "read the run's history: " + err.Error()
@@ -735,8 +776,11 @@ func classifyS07BrokerWrites(rec *s07Record, history workload.History, offset ti
 		}
 		w.Phase = s07WritePhase(rec, w.AttemptedAt)
 		w.AfterPathSeenClosed = b.PathSeenClosedAt != nil && w.AttemptedAt.After(*b.PathSeenClosedAt)
-		w.OnMembersDuringCut, w.ServedBy = s07ServedBy(b, id, w.AttemptedAt)
+		w.OnMembersDuringCut, w.ServedBy = s07ServedBy(b, w)
 		s07AfterRecovery(b, &w)
+		if w.Phase == s07BeforeBrokerCut || w.Phase == s07BrokerCutUnseen {
+			summary[w.Outcome+", "+w.Phase]++
+		}
 		if w.Phase == s07WhileCut {
 			summary[w.Outcome+", "+w.ServedBy]++
 			if w.Outcome == workload.Acknowledged {
@@ -754,19 +798,31 @@ func classifyS07BrokerWrites(rec *s07Record, history workload.History, offset ti
 }
 
 // s07WritePhase places an attempt, on the run's clock, against the fault.
+// The cut holds, for a write, only from the moment every Broker's drop rule
+// was in place: before that a Broker may still have reached the original
+// master.
 func s07WritePhase(rec *s07Record, at time.Time) string {
+	inPlace := rec.BrokerCut.DropRulesInPlaceAt
 	switch {
 	case rec.FaultIssuedAt == nil || at.Before(*rec.FaultIssuedAt):
 		return s07BeforeFault
 	case rec.FaultRemovedAt != nil && at.After(*rec.FaultRemovedAt):
 		return s07AfterRemoval
+	case inPlace == nil:
+		return s07BrokerCutUnseen
+	case at.Before(*inPlace):
+		return s07BeforeBrokerCut
 	}
 	return s07WhileCut
 }
 
 // s07ServedBy returns the members whose rows held the write while the cut
 // held, and which member that shows served it.
-func s07ServedBy(b *s07BrokerCut, id string, attempted time.Time) ([]string, string) {
+//
+// Only a write attempted while the cut held and answered before the rows
+// were read (the read of the first member started) is attributed; the
+// labels say only what was observed.
+func s07ServedBy(b *s07BrokerCut, w s07BrokerWrite) ([]string, string) {
 	rows := b.RowsDuringCut
 	if rows == nil || b.duringRows == nil {
 		return nil, "unknown: the members' rows were not read while the cut held"
@@ -778,24 +834,28 @@ func s07ServedBy(b *s07BrokerCut, id string, attempted time.Time) ([]string, str
 			unread = append(unread, m)
 			continue
 		}
-		if slices.ContainsFunc(b.duringRows[m], func(r workload.Row) bool { return r.OpID == id }) {
+		if slices.ContainsFunc(b.duringRows[m], func(r workload.Row) bool { return r.OpID == w.OpID }) {
 			on = append(on, m)
 		}
 	}
 	others := len(rows.Members) - 1
 	switch {
-	case !attempted.Before(rows.At):
-		return on, "unknown: attempted after the rows were read while the cut held"
+	case w.Phase != s07WhileCut:
+		return on, "not attributed: " + w.Phase
+	case w.AnsweredAt == nil:
+		return on, "not attributed: no answer was recorded, so it may have been written after the rows were read"
+	case !w.AnsweredAt.Before(rows.At):
+		return on, "not attributed: answered after the rows were read while the cut held"
 	case len(unread) > 0:
 		return on, "undetermined: " + strings.Join(unread, ", ") + " could not be read while the cut held"
 	case len(on) == 0:
-		return on, "on no member while the cut held"
+		return on, "found on no member read while the cut held"
 	case slices.Equal(on, []string{b.IsolatedMember}):
 		return on, "the isolated member " + b.IsolatedMember
 	case slices.Contains(on, b.Master) && !slices.Contains(on, b.IsolatedMember) && len(on) <= others:
 		return on, "the original master " + b.Master
 	case len(on) == len(rows.Members):
-		return on, "every member: written before the members were separated"
+		return on, "found on every member read while the cut held"
 	}
 	return on, "undetermined: on " + strings.Join(on, ", ")
 }
@@ -837,4 +897,36 @@ func s07BrokerCutVerdict(rec *s07Record, v s07Verdict) s07Verdict {
 	}
 	v.Result, v.Reason = evidence.Blocked, "diagnostic only: "+s07BrokerCutDiagnostic+"; judged without it: "+v.Reason
 	return v
+}
+
+// s07BrokerRulesInPlace is when every Broker's drop rules were in place: the
+// latest install time any Broker's partition recorded, or nil when a
+// partition recorded none.
+func s07BrokerRulesInPlace(b *s07BrokerCut) *time.Time {
+	var latest time.Time
+	for _, p := range b.partitions {
+		rules := p.Record().RuleTimes
+		if len(rules) == 0 {
+			return nil
+		}
+		for _, r := range rules {
+			if r.InstalledAt.After(latest) {
+				latest = r.InstalledAt
+			}
+		}
+	}
+	if latest.IsZero() {
+		return nil
+	}
+	return &latest
+}
+
+// s07BrokerCutFile is what cut.json says of the Brokers' cut, written before
+// anything is injected: the original master's address and each Broker Pod
+// that gets drop rules, so that a run killed during the cut leaves on disk
+// which Pods to clean up.
+type s07BrokerCutFile struct {
+	Master   string         `json:"originalMaster"`
+	MasterIP string         `json:"originalMasterIP"`
+	Brokers  []s07CutBroker `json:"brokers"`
 }

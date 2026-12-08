@@ -1262,6 +1262,16 @@ remove what is left with:
 
   The `netfault` container stays in each member Pod; it only sleeps.
 
+  With `-partition-broker-cut`, the read-write Broker Pods hold drop rules
+  too. `cut.json` names them under `brokerCut`, with their UIDs and IPs and
+  the original master's IP, before anything is injected. Check each the
+  same way before deleting the run namespace, which removes them with the
+  rest:
+
+  ```sh
+  kubectl -n <run namespace> exec <broker pod> -c netfault -- iptables-save | grep NETFAULT
+  ```
+
 The run namespace is created with Pod Security `enforce=privileged`, and
 `warn` and `audit` at `restricted`, for the ephemeral container with
 `NET_ADMIN` and `NET_RAW`. The labels are in `LAB01/record.json`.
@@ -1957,9 +1967,15 @@ The cut, beside the unchanged member cut (`cut.json`):
   signal, the run's timeout or a lost Lease, the Brokers' drop rules are
   taken away at once by the same watch as the member cut's. When a Broker's
   preparation fails, the run removes every cut it prepared before the fault
-  starts. A Broker Pod gone or replaced at the removal (as when a quarantine
-  scaled the Brokers down) took its network namespace and rules with it; the
-  record names it. A Broker Pod started during the cut is not cut.
+  starts. A Broker Pod gone, replaced or being deleted at the removal (as
+  when a quarantine scaled the Brokers down) took, or is taking, its network
+  namespace and rules with it; the record names it, at the full removal and
+  at the removal when the run ends, instead of reporting a cleanup error. A
+  Broker Pod started during the cut is not cut.
+- before anything is injected, `cut.json` names under `brokerCut` the
+  original master's IP and each Broker Pod that gets drop rules, with its
+  UID and IP, so that a run killed during the cut leaves on disk which Pods
+  to check (see "The 2-second window" above).
 
 What the run records, beside the variant's own evidence:
 
@@ -1977,17 +1993,25 @@ What the run records, beside the variant's own evidence:
 - in `broker-cut/writes.json`, every insert of the established session and
   of the new-connection clients: the client's own outcome (`acknowledged`,
   `failed`, `unknown` or `no answer`), its attempt and answer times on the
-  run's clock, whether it was attempted before the fault, while the cut held
-  or after the removal, whether after the run saw the `-rw` path closed by a
-  quarantine (`pathSeenClosedAt`), the members its row was on while the cut
-  held, which member that shows served it, and, when the data check ran,
-  the members its row is on after recovery, the members that lack it when
-  it was acknowledged, and whether members hold it with different values.
-  A row on the isolated member alone was written there; a row on the
-  original master, alone or with the other slave it still replicates to,
-  and not on the isolated member, was written on the original master. An
-  `unknown` outcome stays unknown wherever its row is: it is never counted
-  as acknowledged;
+  run's clock, and its phase: before the fault; after the fault was issued
+  but before every Broker's drop rule was in place (`dropRulesInPlaceAt`,
+  the latest install time of any Broker's rule), when a Broker may still
+  have reached the original master; while the cut held, from that time on;
+  or after the removal was seen complete. It also says whether it was
+  attempted after the run saw the `-rw` path closed by a quarantine
+  (`pathSeenClosedAt`), the members its row was on while the cut held, and,
+  when the data check ran, the members its row is on after recovery, the
+  members that lack it when it was acknowledged, and whether members hold it
+  with different values. A serving member is named only for a write
+  attempted while the cut held and answered before the rows were read (when
+  the first member's read started): a row on the isolated member alone was
+  written there; a row on the original master, alone or with the other slave
+  it still replicates to, and not on the isolated member, was written on the
+  original master. Otherwise the label says only what was observed (`found
+  on no member read while the cut held`, `found on every member read while
+  the cut held`) or why nothing is attributed: another phase, no answer
+  recorded, or an answer after the rows were read. An `unknown` outcome
+  stays unknown wherever its row is: it is never counted as acknowledged;
 - `brokerCut` in `record.json`, with the Brokers and the master they were
   cut off, every Broker's partition with its probes and rule times, what
   each removal left, and `summary`, which counts the writes attempted while

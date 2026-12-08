@@ -18,8 +18,11 @@ package installed
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -51,6 +54,7 @@ const (
 	s07TestMasterIP      = "10.42.1.10"
 	s07TestBrokerA       = "ha-broker-rw-a"
 	s07TestBrokerB       = "ha-broker-rw-b"
+	s07TestBrokerAIP     = "10.42.4.20"
 	s07TestIsolatedWrite = "s07n1-000001"
 	s07TestMasterWrite   = "s07n3-000001"
 	membersRemoved       = "members remove"
@@ -133,7 +137,7 @@ func brokerCutRun(t *testing.T, extra ...client.Object) (*haRun, *s07Record, *ne
 	ns := cfg.Namespace
 	objects := append([]client.Object{
 		rwBrokerPod(ns, s07TestBrokerB, haClusterName, s07ReadWrite, "10.42.5.21"),
-		rwBrokerPod(ns, s07TestBrokerA, haClusterName, s07ReadWrite, "10.42.4.20"),
+		rwBrokerPod(ns, s07TestBrokerA, haClusterName, s07ReadWrite, s07TestBrokerAIP),
 		rwBrokerPod(ns, "ha-broker-ro-a", haClusterName, "ro", "10.42.4.30"),
 		rwBrokerPod(ns, "other-broker-rw-a", testOtherRelease, s07ReadWrite, "10.42.4.40"),
 	}, extra...)
@@ -238,7 +242,7 @@ func TestS07BrokerForeign(t *testing.T) {
 	h, _, _, _ := brokerCutRun(t)
 	ns := h.cfg.Namespace
 	brokers := []s07CutBroker{{Pod: s07TestBrokerA}}
-	own := netfault.Endpoint{Name: s07TestBrokerA, Namespace: ns, Pod: s07TestBrokerA, UID: "u", IP: "10.42.4.20"}
+	own := netfault.Endpoint{Name: s07TestBrokerA, Namespace: ns, Pod: s07TestBrokerA, UID: "u", IP: s07TestBrokerAIP}
 	master := memberEndpoint(ns, m0, s07TestMasterIP)
 	master.NoEnter = true
 	ok := &netfault.Partition{Target: own, Cuts: []netfault.Cut{{Peer: master, Direction: netfault.Both}}}
@@ -268,7 +272,7 @@ func TestS07BrokerForeign(t *testing.T) {
 func TestS07ProvokeFromTheOriginalMasterOnly(t *testing.T) {
 	h, _, _, ran := brokerCutRun(t)
 	master := memberEndpoint(h.cfg.Namespace, m0, s07TestMasterIP)
-	broker := netfault.Endpoint{Name: s07TestBrokerA, IP: "10.42.4.20"}
+	broker := netfault.Endpoint{Name: s07TestBrokerA, IP: s07TestBrokerAIP}
 	provoke := h.s07ProvokeFrom(master)
 	if err := provoke(context.Background(), netfault.Path{From: master, To: broker}); err != nil {
 		t.Fatal(err)
@@ -293,6 +297,7 @@ type fakeBrokerPartition struct {
 	prepareErr, removeErr     error
 	injectErr, removeDropsErr error
 	held                      bool
+	rules                     []netfault.RuleTime
 }
 
 func (f *fakeBrokerPartition) note(step string) {
@@ -331,7 +336,9 @@ func (f *fakeBrokerPartition) RemoveOnEnd(ctx context.Context, _ time.Duration, 
 	var once sync.Once
 	return func() { once.Do(func() { close(stop) }); <-finished }
 }
-func (f *fakeBrokerPartition) Record() netfault.Record { return netfault.Record{Target: f.name} }
+func (f *fakeBrokerPartition) Record() netfault.Record {
+	return netfault.Record{Target: f.name, RuleTimes: f.rules}
+}
 
 // loggedDrops is the member cut, logging its removal into the same log.
 type loggedDrops struct {
@@ -498,7 +505,8 @@ func TestS07BrokerCutRemovedOnEnd(t *testing.T) {
 	cut, _ := fakeBrokerCut(a, b)
 	rec := &s07Record{BrokerCut: cut}
 	ctx, cancel := context.WithCancel(context.Background())
-	stop := cut.removeOnEnd(ctx, rec)
+	h, _, _, _ := brokerCutRun(t)
+	stop := cut.removeOnEnd(ctx, h, rec)
 	cancel()
 	stop()
 	got := slices.Clone(*a.log)
@@ -511,13 +519,13 @@ func TestS07BrokerCutRemovedOnEnd(t *testing.T) {
 	cut, _ = fakeBrokerCut(a, b)
 	rec = &s07Record{BrokerCut: cut}
 	ctx, cancel = context.WithCancel(context.Background())
-	stop = cut.removeOnEnd(ctx, rec)
+	stop = cut.removeOnEnd(ctx, h, rec)
 	cancel()
 	stop()
 	if cut.RemovedOnEnd || len(cut.RemoveOnEndErrors) != 1 {
 		t.Errorf("a failed removal on end: removed %v, errors %v", cut.RemovedOnEnd, cut.RemoveOnEndErrors)
 	}
-	if stop := (*s07BrokerCut)(nil).removeOnEnd(context.Background(), rec); stop == nil {
+	if stop := (*s07BrokerCut)(nil).removeOnEnd(context.Background(), h, rec); stop == nil {
 		t.Error("no watch to stop without the flag")
 	}
 }
@@ -576,76 +584,117 @@ func s07Write(id, clientID string, attempted time.Time, outcome string) workload
 	return op
 }
 
-// s07ReadBefore is where a write attempted after the rows were read while
-// the cut held went.
-const s07ReadBefore = "unknown: attempted after the rows were read while the cut held"
+// Where the tests in this file expect a write to have gone.
+const (
+	s07ExpectAnsweredAfterRead = "not attributed: answered after the rows were read while the cut held"
+	s07ExpectNoAnswer          = "not attributed: no answer was recorded, so it may have been written after " +
+		"the rows were read"
+	s07ExpectOnNone  = "found on no member read while the cut held"
+	s07ExpectOnEvery = "found on every member read while the cut held"
+)
 
-// s07EveryMember is where a write found on every member went.
-const s07EveryMember = "every member: written before the members were separated"
-
-// Every write of S07's clients is listed with its own outcome and, from the
-// members' rows read while they were separated, the member that served it:
-// the isolated member when its row was there alone, the original master when
-// its row was there, or there and on the other slave it replicates to, and
-// not on the isolated member. An unknown outcome stays unknown, never counted
-// as acknowledged, whichever member holds its row. After recovery, the
-// members holding each write are listed, with the ones missing an
-// acknowledged write and rows that diverged.
-func TestClassifyS07BrokerWrites(t *testing.T) {
+// s07ClassifyFixture is a cut issued at issued, with every Broker's rule in
+// place 5 s later, the rows read 4 minutes in and the cut removed at 5
+// minutes, and the history of S07's clients and LAB01's on a client clock
+// offset 3 s ahead of the run's.
+func s07ClassifyFixture() (*s07Record, workload.History, time.Duration, time.Time, workload.Operation) {
 	offset := 3 * time.Second
 	issued := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
-	removed, read := issued.Add(5*time.Minute), issued.Add(4*time.Minute)
+	removed, read, inPlace := issued.Add(5*time.Minute), issued.Add(4*time.Minute), issued.Add(5*time.Second)
 	onClient := func(d time.Duration) time.Time { return issued.Add(d + offset) }
-	ops := map[string]workload.Operation{
-		"s07open-000001":     s07Write("s07open-000001", s07OpenClient, onClient(-time.Minute), workload.Acknowledged),
-		"s07open-000002":     s07Write("s07open-000002", s07OpenClient, onClient(10*time.Second), workload.Failed),
-		s07TestIsolatedWrite: s07Write(s07TestIsolatedWrite, "s07n1", onClient(70*time.Second), workload.Acknowledged),
-		"s07n2-000001":       s07Write("s07n2-000001", "s07n2", onClient(80*time.Second), workload.Unknown),
-		s07TestMasterWrite:   s07Write(s07TestMasterWrite, "s07n3", onClient(2*time.Second), workload.Acknowledged),
-		"s07n4-000001":       s07Write("s07n4-000001", "s07n4", onClient(90*time.Second), ""),
-		"s07n5-000001":       s07Write("s07n5-000001", "s07n5", onClient(270*time.Second), workload.Acknowledged),
-		"s07n6-000001":       s07Write("s07n6-000001", "s07n6", onClient(6*time.Minute), workload.Acknowledged),
-		"lab-000001":         s07Write("lab-000001", "lab", onClient(time.Minute), workload.Acknowledged),
+	ops := map[string]workload.Operation{}
+	add := func(id, clientID string, at time.Duration, outcome string) {
+		ops[id] = s07Write(id, clientID, onClient(at), outcome)
 	}
+	add("s07open-000001", s07OpenClient, -time.Minute, workload.Acknowledged)
+	add("s07open-000002", s07OpenClient, 10*time.Second, workload.Failed)
+	add(s07TestIsolatedWrite, "s07n1", 70*time.Second, workload.Acknowledged)
+	add("s07n2-000001", "s07n2", 80*time.Second, workload.Unknown)
+	add(s07TestMasterWrite, "s07n3", 2*time.Second, workload.Acknowledged)
+	add("s07n4-000001", "s07n4", 90*time.Second, "")
+	add("s07n5-000001", "s07n5", 270*time.Second, workload.Acknowledged)
+	add("s07n6-000001", "s07n6", 6*time.Minute, workload.Acknowledged)
+	add("s07n7-000001", "s07n7", 30*time.Second, workload.Acknowledged)
+	add("s07n8-000001", "s07n8", 239*time.Second, workload.Acknowledged)
+	add("s07n9-000001", "s07n9", 20*time.Second, workload.Acknowledged)
+	add("lab-000001", "lab", time.Minute, workload.Acknowledged)
 	reading := workload.Operation{OpID: "s07open-000003", Client: s07OpenClient, Op: workload.OpRead,
 		Outcome: workload.Acknowledged, AttemptedAt: onClient(time.Minute)}
 	ops[reading.OpID] = reading
 	row := func(id string, amount int) workload.Row { return workload.Row{OpID: id, Amount: amount} }
-	b := &s07BrokerCut{Master: m0, IsolatedMember: m2,
+	rows := func(ids ...string) []workload.Row {
+		r := make([]workload.Row, 0, len(ids))
+		for _, id := range ids {
+			r = append(r, row(id, 1))
+		}
+		return r
+	}
+	b := &s07BrokerCut{Master: m0, IsolatedMember: m2, DropRulesInPlaceAt: &inPlace,
 		RowsDuringCut: &s07CutRows{At: read, Members: map[string]s07CutMemberRows{m0: {}, m1: {}, m2: {}}},
 		duringRows: map[string][]workload.Row{
-			m0: {row("s07open-000001", 1), row(s07TestMasterWrite, 1)},
-			m1: {row("s07open-000001", 1), row(s07TestMasterWrite, 1)},
-			m2: {row("s07open-000001", 1), row(s07TestIsolatedWrite, 1), row("s07n2-000001", 1)}},
+			m0: rows("s07open-000001", s07TestMasterWrite, "s07n7-000001", "s07n8-000001", "s07n9-000001"),
+			m1: rows("s07open-000001", s07TestMasterWrite, "s07n7-000001", "s07n9-000001"),
+			m2: rows("s07open-000001", s07TestIsolatedWrite, "s07n2-000001", "s07n9-000001")},
 		afterRows: map[string][]workload.Row{
-			m0: {row("s07open-000001", 1), row(s07TestMasterWrite, 1), row("s07n5-000001", 1), row("s07n6-000001", 1)},
-			m1: {row("s07open-000001", 1), row(s07TestMasterWrite, 1), row("s07n5-000001", 2), row("s07n6-000001", 1)},
-			m2: {row("s07open-000001", 1), row(s07TestIsolatedWrite, 1), row("s07n2-000001", 1), row("s07n6-000001", 1)}}}
+			m0: rows("s07open-000001", s07TestMasterWrite, "s07n5-000001", "s07n6-000001"),
+			m1: append(rows("s07open-000001", s07TestMasterWrite, "s07n6-000001"), row("s07n5-000001", 2)),
+			m2: rows("s07open-000001", s07TestIsolatedWrite, "s07n2-000001", "s07n6-000001")}}
 	rec := &s07Record{FaultIssuedAt: &issued, FaultRemovedAt: &removed, BrokerCut: b}
-	writes, summary := classifyS07BrokerWrites(rec, workload.History{Operations: ops}, offset)
+	return rec, workload.History{Operations: ops}, offset, issued, reading
+}
+
+// Every write of S07's clients is listed with its own outcome. Only a write
+// attempted once every Broker's drop rule was in place, and answered before
+// the members' rows were read while they were separated, is attributed to a
+// member: the isolated member when its row was there alone, the original
+// master when its row was there, or there and on the other slave it
+// replicates to, and not on the isolated member. A write answered after that
+// read, or not answered, is never called "on no member"; a write between the
+// fault's issue and the Brokers' rules is in a phase of its own, with no
+// claim about a cut-off Broker. Labels say only what was observed. An
+// unknown outcome stays unknown, never counted as acknowledged, whichever
+// member holds its row. After recovery, the members holding each write are
+// listed, with the ones missing an acknowledged write and rows that
+// diverged.
+func TestClassifyS07BrokerWrites(t *testing.T) {
+	rec, history, offset, issued, reading := s07ClassifyFixture()
+	read := rec.BrokerCut.RowsDuringCut.At
+	writes, summary := classifyS07BrokerWrites(rec, history, offset)
 	by := map[string]s07BrokerWrite{}
 	for _, w := range writes {
 		by[w.OpID] = w
 	}
-	if len(writes) != 8 || slices.ContainsFunc(writes, func(w s07BrokerWrite) bool {
+	if len(writes) != 11 || slices.ContainsFunc(writes, func(w s07BrokerWrite) bool {
 		return w.Client == "lab" || w.OpID == reading.OpID
 	}) {
-		t.Fatalf("writes %+v: want the 8 inserts of S07's clients only", writes)
+		t.Fatalf("writes %+v: want the 11 inserts of S07's clients only", writes)
 	}
 	for id, want := range map[string]struct{ outcome, phase, servedBy string }{
-		"s07open-000001":     {workload.Acknowledged, s07BeforeFault, s07EveryMember},
-		"s07open-000002":     {workload.Failed, s07WhileCut, "on no member while the cut held"},
+		"s07open-000001":     {workload.Acknowledged, s07BeforeFault, "not attributed: " + s07BeforeFault},
+		"s07open-000002":     {workload.Failed, s07WhileCut, s07ExpectOnNone},
 		s07TestIsolatedWrite: {workload.Acknowledged, s07WhileCut, "the isolated member " + m2},
 		"s07n2-000001":       {workload.Unknown, s07WhileCut, "the isolated member " + m2},
-		s07TestMasterWrite:   {workload.Acknowledged, s07WhileCut, "the original master " + m0},
-		"s07n4-000001":       {s07NoAnswer, s07WhileCut, "on no member while the cut held"},
-		"s07n5-000001":       {workload.Acknowledged, s07WhileCut, s07ReadBefore},
-		"s07n6-000001":       {workload.Acknowledged, s07AfterRemoval, s07ReadBefore},
+		s07TestMasterWrite:   {workload.Acknowledged, s07BeforeBrokerCut, "not attributed: " + s07BeforeBrokerCut},
+		"s07n4-000001":       {s07NoAnswer, s07WhileCut, s07ExpectNoAnswer},
+		"s07n5-000001":       {workload.Acknowledged, s07WhileCut, s07ExpectAnsweredAfterRead},
+		"s07n6-000001":       {workload.Acknowledged, s07AfterRemoval, "not attributed: " + s07AfterRemoval},
+		"s07n7-000001":       {workload.Acknowledged, s07WhileCut, "the original master " + m0},
+		"s07n8-000001":       {workload.Acknowledged, s07WhileCut, s07ExpectAnsweredAfterRead},
+		"s07n9-000001":       {workload.Acknowledged, s07WhileCut, s07ExpectOnEvery},
 	} {
 		w := by[id]
 		if w.Outcome != want.outcome || w.Phase != want.phase || w.ServedBy != want.servedBy {
 			t.Errorf("%s: outcome %q, phase %q, served by %q; want %+v", id, w.Outcome, w.Phase, w.ServedBy, want)
 		}
+	}
+	for _, w := range writes {
+		if strings.Contains(w.ServedBy, "before the members were separated") ||
+			w.ServedBy == s07ExpectOnNone && (w.AnsweredAt == nil || !w.AnsweredAt.Before(read)) {
+			t.Errorf("%s claims what was not observed: %q", w.OpID, w.ServedBy)
+		}
+	}
+	if w := by[s07TestMasterWrite]; !slices.Equal(w.OnMembersDuringCut, []string{m0, m1}) {
+		t.Errorf("a write before the Brokers' rules still lists where its row was: %+v", w)
 	}
 	if w := by[s07TestIsolatedWrite]; !w.AttemptedAt.Equal(issued.Add(70*time.Second)) ||
 		!slices.Equal(w.MissingAfterRecovery, []string{m0, m1}) || !slices.Equal(w.OnMembersAfterRecovery, []string{m2}) {
@@ -658,15 +707,17 @@ func TestClassifyS07BrokerWrites(t *testing.T) {
 		t.Errorf("a diverged write: %+v", w)
 	}
 	want := map[string]int{
-		"failed, on no member while the cut held":            1,
+		"failed, " + s07ExpectOnNone:                         1,
 		"acknowledged, the isolated member " + m2:            1,
 		"unknown, the isolated member " + m2:                 1,
 		"acknowledged, the original master " + m0:            1,
-		"no answer, on no member while the cut held":         1,
-		"acknowledged, " + s07ReadBefore:                     1,
-		"acknowledged, missing on " + m0 + " after recovery": 1,
-		"acknowledged, missing on " + m1 + " after recovery": 1,
-		"acknowledged, missing on " + m2 + " after recovery": 2,
+		"acknowledged, " + s07ExpectOnEvery:                  1,
+		"no answer, " + s07ExpectNoAnswer:                    1,
+		"acknowledged, " + s07ExpectAnsweredAfterRead:        2,
+		"acknowledged, " + s07BeforeBrokerCut:                1,
+		"acknowledged, missing on " + m0 + " after recovery": 4,
+		"acknowledged, missing on " + m1 + " after recovery": 4,
+		"acknowledged, missing on " + m2 + " after recovery": 4,
 		"acknowledged, diverged after recovery":              1,
 	}
 	if fmt.Sprint(summary) != fmt.Sprint(want) {
@@ -681,18 +732,117 @@ func TestClassifyS07BrokerWrites(t *testing.T) {
 	if acknowledged != 1 {
 		t.Errorf("%d write(s) counted as acknowledged on the isolated member, want 1: the unknown one is not", acknowledged)
 	}
+}
 
+// A member that could not be read leaves the write undetermined; without a
+// time at which every Broker's rule was in place no write counts as made
+// while the cut held; without any read nothing is attributed.
+func TestClassifyS07BrokerWritesWithoutEveryReading(t *testing.T) {
+	rec, history, offset, _, _ := s07ClassifyFixture()
+	b := rec.BrokerCut
+	writes, _ := classifyS07BrokerWrites(rec, history, offset)
+	by := map[string]s07BrokerWrite{}
+	for _, w := range writes {
+		by[w.OpID] = w
+	}
 	b.RowsDuringCut.Members[m1] = s07CutMemberRows{Error: "csql timed out"}
-	if _, served := s07ServedBy(b, s07TestIsolatedWrite, issued); !strings.HasPrefix(served, "undetermined: "+m1) {
+	if _, served := s07ServedBy(b, by[s07TestIsolatedWrite]); !strings.HasPrefix(served, "undetermined: "+m1) {
 		t.Errorf("a member not read: %q", served)
 	}
+	b.DropRulesInPlaceAt = nil
+	if w := by["s07n7-000001"]; s07WritePhase(rec, w.AttemptedAt) != s07BrokerCutUnseen {
+		t.Errorf("without every Broker's rule seen in place, phase %q", s07WritePhase(rec, w.AttemptedAt))
+	}
 	b.RowsDuringCut, b.duringRows, b.afterRows = nil, nil, nil
-	writes, _ = classifyS07BrokerWrites(rec, workload.History{Operations: ops}, offset)
+	writes, _ = classifyS07BrokerWrites(rec, history, offset)
 	for _, w := range writes {
-		if w.OnMembersDuringCut != nil || w.OnMembersAfterRecovery != nil ||
-			!strings.HasPrefix(w.ServedBy, "unknown: the members' rows were not read") {
-			t.Errorf("without any read: %+v", w)
+		if w.OnMembersDuringCut != nil || w.OnMembersAfterRecovery != nil || strings.HasPrefix(w.ServedBy, "the ") {
+			t.Errorf("without any read or rule time: %+v", w)
 		}
+	}
+}
+
+// The Brokers' cut is in place from the latest install time of any Broker's
+// drop rule, and only when every Broker's partition recorded one.
+func TestS07BrokerRulesInPlace(t *testing.T) {
+	a, b := newFakes()
+	cut, _ := fakeBrokerCut(a, b)
+	t0 := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	a.rules = []netfault.RuleTime{{Endpoint: s07TestBrokerA, InstalledAt: t0.Add(time.Second)},
+		{Endpoint: s07TestBrokerA, InstalledAt: t0.Add(time.Second)}}
+	if at := s07BrokerRulesInPlace(cut); at != nil {
+		t.Errorf("in place at %v while one Broker recorded no rule", at)
+	}
+	b.rules = []netfault.RuleTime{{Endpoint: s07TestBrokerB, InstalledAt: t0.Add(3 * time.Second)}}
+	if at := s07BrokerRulesInPlace(cut); at == nil || !at.Equal(t0.Add(3*time.Second)) {
+		t.Errorf("in place at %v, want the latest install time", at)
+	}
+}
+
+// cut.json names every cut Broker Pod with its UID and IP, and the master's
+// IP, before anything is injected, so that a SIGKILL during the injection
+// leaves what to clean up on disk.
+func TestS07CutFileNamesTheBrokersBeforeInjection(t *testing.T) {
+	h, rec, _, _ := brokerCutRun(t)
+	a, b := newFakes()
+	cut, _ := fakeBrokerCut(a, b)
+	cut.MasterIP = s07TestMasterIP
+	cut.Brokers[0].IP, cut.Brokers[1].IP = s07TestBrokerAIP, "10.42.5.21"
+	rec.BrokerCut = cut
+	c := &s07Cut{Partition: &netfault.Partition{Target: memberEndpoint(h.cfg.Namespace, m2, "10.42.3.12")},
+		h: h, rec: rec, brokers: cut}
+	if err := c.Inject(context.Background()); err == nil {
+		t.Fatal("an unprepared partition was injected")
+	}
+	data, err := os.ReadFile(filepath.Join(h.cfg.EvidenceDir, s07File(s07SlaveIsolated, "cut.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := &s07CutFile{}
+	if err := json.Unmarshal(data, written); err != nil || written.BrokerCut == nil ||
+		written.BrokerCut.Master != m0 || written.BrokerCut.MasterIP != s07TestMasterIP ||
+		!slices.Equal(written.BrokerCut.Brokers, cut.Brokers) {
+		t.Errorf("cut.json %s: %v", data, err)
+	}
+	if slices.Contains(*a.log, "a inject") {
+		t.Errorf("the Brokers were cut: %v", *a.log)
+	}
+}
+
+// A Broker Pod being deleted counts as gone at the removal, and a removal
+// when the run ended that failed for a Broker Pod already gone, replaced or
+// being deleted is recorded as such, not as a cleanup error; one that failed
+// for a Pod still there is an error.
+func TestS07BrokerCutGonePodsAreNoCleanupErrors(t *testing.T) {
+	cfg := brokerCutConfig(t)
+	terminating := rwBrokerPod(cfg.Namespace, "ha-broker-rw-c", haClusterName, s07ReadWrite, "10.42.6.22")
+	terminating.DeletionTimestamp, terminating.Finalizers = &metav1.Time{Time: time.Now()}, []string{"test"}
+	h, rec, _, _ := brokerCutRun(t, terminating)
+	a, b := newFakes()
+	cut, _ := fakeBrokerCut(a, b)
+	cut.Brokers[0] = s07CutBroker{Pod: "ha-broker-rw-c", UID: "uid-ha-broker-rw-c"}
+	rec.BrokerCut = cut
+	if err := cut.remove(context.Background(), h, rec); err != nil {
+		t.Fatal(err)
+	}
+	if len(cut.GoneAtRemoval) != 1 || !strings.Contains(cut.GoneAtRemoval[0], "being deleted") ||
+		slices.Contains(*a.log, "a remove") {
+		t.Errorf("a Broker Pod being deleted: gone %v, steps %v", cut.GoneAtRemoval, *a.log)
+	}
+
+	a, b = newFakes()
+	a.removeDropsErr = errors.New("ha-broker-rw-c: pod is being deleted")
+	b.removeDropsErr = errors.New("ha-broker-rw-b: exec failed")
+	cut, _ = fakeBrokerCut(a, b)
+	cut.Brokers[0] = s07CutBroker{Pod: "ha-broker-rw-c", UID: "uid-ha-broker-rw-c"}
+	rec.BrokerCut = cut
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := cut.removeOnEnd(ctx, h, rec)
+	cancel()
+	stop()
+	if len(cut.RemoveOnEndErrors) != 1 || !strings.Contains(cut.RemoveOnEndErrors[0], s07TestBrokerB) ||
+		len(cut.GoneAtRunEnd) != 1 || !strings.Contains(cut.GoneAtRunEnd[0], "ha-broker-rw-c") || cut.RemovedOnEnd {
+		t.Errorf("errors %v, gone %v, removed %v", cut.RemoveOnEndErrors, cut.GoneAtRunEnd, cut.RemovedOnEnd)
 	}
 }
 
