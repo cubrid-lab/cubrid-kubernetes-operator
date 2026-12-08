@@ -20,11 +20,13 @@ limitations under the License.
 package evidence
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
@@ -717,10 +719,145 @@ func (r *Redactor) Redact(data []byte) []byte {
 	return []byte(text)
 }
 
+// credentialMember is the name of a JSON member whose value is a credential,
+// the names fieldPatterns know.
+var credentialMember = regexp.MustCompile(`(?i)(?:password|passwd|token|secret[_-]?access[_-]?key|secret[_-]?key|` +
+	`secret|access[_-]?key(?:[_-]?id)?|api[_-]?key|private[_-]?key|client[_-]?key[_-]?data|` +
+	`client[_-]?certificate[_-]?data)\z`)
+
+// redactJSON redacts a JSON text, one value or several as in JSON Lines, a
+// string at a time: each string is decoded, redacted as Redact does with any
+// text, and encoded again. So a pattern that runs to a space, to a colon, or
+// to the end or from the start of the text stops at the end of its string,
+// and cannot take the quote that closes it (#254). The value of a member named
+// like a credential is replaced whole, as a string, also when it is a number;
+// an object or an array under such a name is redacted inside. Everything
+// outside the strings is kept byte for byte. ok is false when data is not
+// JSON; the caller then redacts it as raw text.
+func (r *Redactor) redactJSON(data []byte) (clean []byte, ok bool) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	for {
+		var value json.RawMessage
+		if err := dec.Decode(&value); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return nil, false
+		}
+	}
+	out := make([]byte, 0, len(data))
+	member := false // the next value is a credential member's
+	for i := 0; i < len(data); {
+		switch c := data[i]; {
+		case c == '"':
+			end := i + 1
+			for data[end] != '"' {
+				if data[end] == '\\' {
+					end++
+				}
+				end++
+			}
+			end++
+			var text string
+			if err := json.Unmarshal(data[i:end], &text); err != nil {
+				return nil, false
+			}
+			next := end
+			for next < len(data) && strings.IndexByte(" \t\r\n", data[next]) >= 0 {
+				next++
+			}
+			isName := next < len(data) && data[next] == ':'
+			switch clean := string(r.Redact([]byte(text))); {
+			case member && !isName && text != "":
+				out = append(out, `"`+redacted+`"`...)
+			case clean == text:
+				out = append(out, data[i:end]...)
+			default:
+				quoted, err := json.Marshal(clean)
+				if err != nil {
+					return nil, false
+				}
+				out = append(out, quoted...)
+			}
+			member = isName && credentialMember.MatchString(text)
+			i = end
+		case member && (c == '-' || c >= '0' && c <= '9'):
+			for i < len(data) && strings.IndexByte("+-.eE0123456789", data[i]) >= 0 {
+				i++
+			}
+			out = append(out, `"`+redacted+`"`...)
+			member = false
+		default:
+			if strings.IndexByte(" \t\r\n:", c) < 0 {
+				member = false
+			}
+			out = append(out, c)
+			i++
+		}
+	}
+	return out, true
+}
+
+// redactXML redacts an XML document a text or an attribute value at a time,
+// for the reason redactJSON does, and encodes it again. ok is false when data
+// is not XML; the caller then redacts it as raw text.
+func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	var out bytes.Buffer
+	enc := xml.NewEncoder(&out)
+	for {
+		token, err := dec.RawToken()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, false
+		}
+		switch t := token.(type) {
+		case xml.StartElement:
+			t = t.Copy()
+			for i := range t.Attr {
+				t.Attr[i].Value = string(r.Redact([]byte(t.Attr[i].Value)))
+			}
+			token = t
+		case xml.CharData:
+			token = xml.CharData(r.Redact(t))
+		case xml.Comment:
+			token = xml.Comment(r.Redact(t))
+		}
+		if err := enc.EncodeToken(token); err != nil {
+			return nil, false
+		}
+	}
+	if err := enc.Close(); err != nil {
+		return nil, false
+	}
+	return out.Bytes(), true
+}
+
+// redactFile redacts the content of the file rel. A .json, .jsonl or .xml file
+// that holds what its name says is redacted a string at a time, so that it
+// stays decodable; anything else, a log above all, is redacted as raw text,
+// where a part of a private key takes the rest of the text with it.
+func (r *Redactor) redactFile(rel string, data []byte) []byte {
+	var clean []byte
+	ok := false
+	switch filepath.Ext(rel) {
+	case ".json", ".jsonl":
+		clean, ok = r.redactJSON(data)
+	case ".xml":
+		clean, ok = r.redactXML(data)
+	}
+	if !ok {
+		return r.Redact(data)
+	}
+	return clean
+}
+
 // WriteFile stores redacted data at the path rel below dir, creating the
 // directories on the way. A path that leaves dir is refused. The file is
 // replaced by a rename, so a process killed during the write leaves the
-// previous content or the new one, never a part of it.
+// previous content or the new one, never a part of it. A JSON or XML file is
+// redacted a string at a time (redactFile).
 func (r *Redactor) WriteFile(dir, rel string, data []byte) error {
 	if !filepath.IsLocal(rel) {
 		return fmt.Errorf("evidence path %q is outside the run directory", rel)
@@ -733,7 +870,7 @@ func (r *Redactor) WriteFile(dir, rel string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	_, err = tmp.Write(r.Redact(data))
+	_, err = tmp.Write(r.redactFile(rel, data))
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
