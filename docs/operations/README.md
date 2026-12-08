@@ -29,7 +29,8 @@ followed end to end on a cluster by a maintainer other than its author
 | Create a backup | [Create a backup](backup-restore.md#6-procedure-create-a-backup) | |
 | Restore into a new cluster | [Restore into a new cluster](backup-restore.md#7-procedure-restore-into-a-new-cluster) | No in-place restore exists |
 | Check a member that restarted on its own volume | [Check a member after its Pod restarted](#check-a-member-after-its-pod-restarted) | Read-only, plus one marker row |
-| Rebuild a member whose volume was lost | [Rebuilding a member](../observability.md#rebuilding-a-member) | Deletes the member's claim; UID-guarded |
+| Rebuild a member whose volume was lost | [Rebuilding a member](../observability.md#rebuilding-a-member) | Deletes the member's claim; UID-guarded. Needs a manual release of the write quarantine first; an Operator restart or leader change during the rebuild withdraws it (restore not started) or fails it (restore started) |
+| Upgrade or restart the Operator | [Upgrade note in ADR-0005 section 8](../adr/0005-failover-split-brain.md#8-write-path-quarantine-policy-113) | Read it first: writes through `-rw` can be refused, a manual release's exemption ends and a running rebuild can fail |
 | Release a write quarantine by hand | [Manual release](../observability.md#manual-release) | Accepts that acknowledged writes may be lost |
 | Recover data from retained volumes of a deleted HA cluster | [Retained-volume recovery](retained-volume-recovery.md) | |
 | Uninstall | [Uninstall](#uninstall) | Deleting the CRDs deletes every cluster and backup |
@@ -262,7 +263,8 @@ cluster the Kind HA bootstrap test creates (`test/e2e/ha_bootstrap_test.go`),
 without that test's single-node settings:
 
 - `highAvailability.enabled: true` requires `topology.promotableMembers: 3`,
-  and `readReplicas` must be `0`. Neither can be changed after creation.
+  and `readReplicas` must be `0`. `highAvailability.enabled` and
+  `topology.promotableMembers` cannot be changed after creation.
 - An HA cluster requires `spec.objectStorage` with a `bucket`: the first
   database is copied from the member that created it to the other two through
   that bucket. The bucket must already exist and the Secret's credentials must
@@ -311,8 +313,16 @@ kubectl -n "$NS" get cubridcluster "$CLUSTER" \
 The 30-minute wait is a choice for this procedure, not a bound the Operator
 enforces: the HA bootstrap creates the database on one member, backs it up to
 the bucket and restores it on each of the other two, and its duration depends
-on the store and the volume. `Ready` stays `False` with `MemberNotSeeded`
-until every member is recorded as seeded ([Conditions](../observability.md#conditions)).
+on the store and the volume. `Ready` stays `False` until every member is
+recorded as seeded ([Conditions](../observability.md#conditions)). Once one
+member is an active master and a member being seeded gives no role, its reason
+is the write quarantine's, `WriteQuarantinedMemberUnverified`; otherwise it is
+`InstancesNotReady` or `MemberNotSeeded`. Writes through `-rw` are refused
+until every member is verified. That quarantine releases automatically while
+the same member stays the only active master (seen in unit tests, not measured
+on a cluster); **do not release it by hand during the first start**. If its
+reason becomes `WriteQuarantinedMasterChanged`, it does not release itself:
+keep every volume and ask a maintainer.
 A timed-out wait is not a verdict: read `BootstrapReady` and its reason.
 
 Expected result:
@@ -336,15 +346,22 @@ Expected result:
   A standalone cluster's one member is `$CLUSTER-0`. On an HA cluster a write
   is accepted only on the master: with `PrimaryResolved=True`, use the member
   that `status.currentPrimary` names, which is an observation, and never
-  assume that ordinal 0 is the master:
+  assume that ordinal 0 is the master. Direct `csql` bypasses the write
+  quarantine, which closes only the `-rw` Brokers, so this and every later
+  direct write or `DROP TABLE` on this page first checks
+  `status.writeQuarantine` and runs nothing when it is set or unreadable:
 
   ```sh
   POD="$CLUSTER-0"     # HA: POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"
-  kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c '
+  if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ]; then
+    kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c '
     export PATH="$CUBRID/bin:$PATH"
     csql -u dba -c "CREATE TABLE install_check (id INT PRIMARY KEY, note VARCHAR(40));" "appdb@$(hostname)" &&
     csql -u dba -c "INSERT INTO install_check VALUES (1, '"'"'installed'"'"');" "appdb@$(hostname)" &&
     csql -u dba -c "SELECT id, note FROM install_check;" "appdb@$(hostname)"'
+  else
+    echo "STOP: nothing was run; a write quarantine is set or could not be read: $Q"
+  fi
   ```
 
   The last statement prints one row, `1` and `'installed'`. Keep any `-199` or
@@ -358,8 +375,17 @@ Expected result:
   [check access through the Broker Services](#check-access-through-the-broker-services).
   A Pod `Ready` or `RoutingReady=True` alone never proves SQL is writable.
 
-Drop the check table afterwards (`DROP TABLE install_check;`) unless you
-need it for the [restore procedure](backup-restore.md#7-procedure-restore-into-a-new-cluster).
+Drop the check table afterwards, unless you need it for the
+[restore procedure](backup-restore.md#7-procedure-restore-into-a-new-cluster):
+
+```sh
+if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ]; then
+  kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c \
+    'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "DROP TABLE install_check;" "$1@$(hostname)"' _ "<database>"
+else
+  echo "STOP: nothing was run; a write quarantine is set or could not be read: $Q"
+fi
+```
 
 ### If it fails
 
@@ -398,8 +424,9 @@ because its statements do not persist ([POC-8](../poc/RESULTS.md)).
 
 **Prerequisites.**
 
-- The cluster is `Ready`, and on HA `PrimaryResolved=True` with no
-  `status.writeQuarantine` ([section 3](#3-diagnose-access-and-native-ha-without-intervening-in-election)).
+- The cluster is `Ready` with `WriteEndpointReady=True`, and on HA
+  `PrimaryResolved=True` with no `status.writeQuarantine`
+  ([section 3](#3-diagnose-access-and-native-ha-without-intervening-in-election)).
 - The client Pod may reach the Broker ports. Unless
   `spec.networkPolicy.clients` is set, the `<cluster>-broker` NetworkPolicy
   admits every Pod of the cluster's namespace, so run the Pod there. When
@@ -518,8 +545,13 @@ writes (`$CLUSTER-0` for a standalone cluster, the member in
 
 ```sh
 kubectl -n "$CLIENT_NS" delete pod broker-client
-kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c \
-  'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "DROP TABLE broker_check;" "$1@$(hostname)"' _ "<database>"
+POD="$CLUSTER-0"     # HA: POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"
+if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ]; then
+  kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c \
+    'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "DROP TABLE broker_check;" "$1@$(hostname)"' _ "<database>"
+else
+  echo "STOP: nothing was run; a write quarantine is set or could not be read: $Q"
+fi
 ```
 
 **If it fails.**
@@ -679,7 +711,8 @@ flowchart TD
 - **Pod restart with retained PVC:** Kubernetes recreates the member;
   CUBRID handles its HA role. Observe role, replication/applier progress,
   original volume identity and SQL acknowledgements before treating the
-  cluster as recovered. No automatic role promotion by the Operator. Steps:
+  cluster as recovered. No automatic role promotion by the Operator. Writes
+  through `-rw` can be refused for a while after the restart. Steps:
   [check a member after its Pod restarted](#check-a-member-after-its-pod-restarted).
 - **Lost PVC or divergent former master:** stop and obtain an explicit
   authoritative-source and destructive-target decision. Do not assume
@@ -730,6 +763,18 @@ procedure reads its state and then checks one new row on every member. It
 deletes nothing. A member whose claim was replaced or lost is not covered:
 that is the [rebuild](../observability.md#rebuilding-a-member).
 
+**Writes through `-rw` can be refused for a while.** A member that gives no
+role beside an active master starts a write quarantine
+([availability cost](../adr/0005-failover-split-brain.md#8-write-path-quarantine-policy-113)).
+For a restarted slave: about 45 s after a container restart (an estimate, not
+measured); none after a Pod deletion whose end the kubelet confirmed to the
+Operator, if the member answers within 90 s and no role probe is missed; at
+once after a `--force` deletion, or after those 90 s. A
+`WriteQuarantinedMemberUnverified` quarantine that names only the restarted
+member releases automatically once that member is verified, while the recorded
+master stays the only active master. Wait for that. A manual release accepts
+that acknowledged writes may be lost.
+
 **Prerequisites.** `NS`, `CLUSTER`, `DB` and `MEMBER` (for example
 `<cluster>-1`) are set; you may commit one marker row to the database.
 
@@ -760,16 +805,20 @@ primary key, or it is not replicated):
 
 ```sh
 POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"
-kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c '
+if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ]; then
+  kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c '
   export PATH="$CUBRID/bin:$PATH"
   csql -u dba -c "CREATE TABLE restart_check (id INT PRIMARY KEY, note VARCHAR(40));" "$1@$(hostname)" &&
   csql -u dba -c "INSERT INTO restart_check VALUES (1, '"'"'after restart'"'"');" "$1@$(hostname)"' _ "$DB"
+else
+  echo "STOP: nothing was run; a write quarantine is set or could not be read: $Q"
+fi
 
 for ordinal in 0 1 2; do
   printf '%s\n' "$CLUSTER-$ordinal"
   kubectl -n "$NS" exec "$CLUSTER-$ordinal" -c cubrid -- bash -c \
     'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "SELECT id, note FROM restart_check;" "$1@$(hostname)"' \
-    _ "$DB" || break
+    _ "$DB" || echo "FAILED: could not read $CLUSTER-$ordinal"
 done
 ```
 
@@ -777,11 +826,21 @@ done
 CUBRID elected it), every member has a fresh `lastObservedTime`, `failCount`
 is empty or zero, and the marker row, `1` and `'after restart'`, is printed
 on all three members. A slave may need some seconds to apply it; repeat only
-the read, never the write. Drop the table on the master afterwards
-(`DROP TABLE restart_check;`). One new row reaching every member shows that
+the read, never the write. Drop the table on the master afterwards (command
+below). One new row reaching every member shows that
 replication runs now; it does not show that writes acknowledged before the
 restart are on every member (see [known limitations](#known-limitations)).
 To check those, compare the rows your application recorded as acknowledged.
+
+```sh
+POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"
+if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ]; then
+  kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c \
+    'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "DROP TABLE restart_check;" "$1@$(hostname)"' _ "$DB"
+else
+  echo "STOP: nothing was run; a write quarantine is set or could not be read: $Q"
+fi
+```
 
 **If it fails.**
 
@@ -789,7 +848,7 @@ To check those, compare the rows your application recorded as acknowledged.
 |---|---|
 | The claim UID or volume differs from `status.memberDataClaims` | The member runs on a replaced claim; this is not a restart. Stop and follow [rebuilding a member](../observability.md#rebuilding-a-member). |
 | The member has no entry in `status.memberDataClaims` | The Operator has not recorded which claim held its database, so the claim cannot be compared. Do not write; keep the claim and ask a maintainer. |
-| `status.writeQuarantine` is set | Read its `reason` and follow [the write quarantine](../observability.md#the-write-quarantine). Do not release it without its checks; a manual release accepts that acknowledged writes may be lost. |
+| `status.writeQuarantine` is set | Do not write. If it is `WriteQuarantinedMemberUnverified` and names only the restarted member, wait and read again: it releases automatically once the member is verified. Otherwise, or if it stays, read its `reason` and follow [the write quarantine](../observability.md#the-write-quarantine). Do not release it by hand just to end the wait; a manual release accepts that acknowledged writes may be lost. |
 | `ReplicationHealthy=False` (`ReplicationStalled`, `ApplyFailures`, `LogCopyStalled`) | Follow the reason in [Conditions](../observability.md#conditions) and, for `LogCopyStalled`, [its runbook](../observability.md#runbook-a-slave-whose-copy-of-the-masters-log-does-not-grow). The Operator changes nothing because of it. |
 | `PrimaryResolved` is not `True`, or two members report `master` | Do not write. Follow [section 3](#3-diagnose-access-and-native-ha-without-intervening-in-election); do not choose a master yourself. |
 | The marker row is missing on a member, or a read prints `-199`/`-111` | Record `fail` with the output and the member's server log. Keep every volume; do not delete the member's claim or Pod to make it rejoin. Ask a maintainer. |
