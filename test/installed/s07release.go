@@ -547,7 +547,7 @@ func (h *haRun) applyS07ReleaseToken(ctx context.Context, rec *s07Record, r *s07
 	}
 	r.Reason, r.Revision, r.TokenPrefix = string(q.Reason), q.Revision, s07TokenPrefix(q.ReleaseToken)
 	now := time.Now().UTC()
-	h.sweepS07(ctx, rec, now, false, false)
+	h.sweepS07(ctx, rec, now, false)
 	noteS07ActiveServers(rec)
 	sweep := rec.Sweeps[len(rec.Sweeps)-1]
 	r.MasterAtApply, r.StatesAtApply = s07SoleMaster(sweep, h.members), sweep.States
@@ -600,7 +600,7 @@ func (h *haRun) applyS07ReleaseToken(ctx context.Context, rec *s07Record, r *s07
 // observeS07Release makes one sweep and one observation of the path, as the
 // settle wait does.
 func (h *haRun) observeS07Release(ctx context.Context, rec *s07Record, now time.Time) {
-	h.sweepS07(ctx, rec, now, false, false)
+	h.sweepS07(ctx, rec, now, false)
 	noteS07ActiveServers(rec)
 	h.observeS07Path(ctx, rec, now, false, false)
 }

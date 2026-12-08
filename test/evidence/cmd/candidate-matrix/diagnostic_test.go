@@ -41,7 +41,7 @@ func TestVerifierNeverCountsADiagnosticRun(t *testing.T) {
 		key     string
 		change  func(*evidence.Scenario)
 	}{
-		{"a pass of the slave-isolated control", s07Slave, slaveIsolatedKey,
+		{"a pass of the slave-isolated cut", s07Slave, slaveIsolatedKey,
 			func(sc *evidence.Scenario) {}},
 		{"a fail of time limits alone", s07Slave, slaveIsolatedKey, func(sc *evidence.Scenario) {
 			sc.Result, sc.Reason = evidence.Fail, "quarantine_limit exceeded"

@@ -44,7 +44,7 @@ func TestVerifierDoesNotCountAOneWayNetworkCutAsTheRegisteredVariant(t *testing.
 			"a one-way network cut (partitionDirection inbound) is not the registered both-ways variant"},
 		{"outbound on the higher-rank cut", "S07/higher-rank-isolated", higherRankKey, "outbound",
 			"a one-way network cut (partitionDirection outbound) is not the registered both-ways variant"},
-		{"outbound on the slave-isolated control", "S07/slave-isolated", slaveIsolatedKey, "outbound",
+		{"outbound on the slave-isolated cut", "S07/slave-isolated", slaveIsolatedKey, "outbound",
 			"a one-way network cut (partitionDirection outbound) is not the registered both-ways variant"},
 		{"empty", s07MasterIsolated, masterIsolatedKey, "", notADirection},
 		{"a number", s07MasterIsolated, masterIsolatedKey, 2, notADirection},

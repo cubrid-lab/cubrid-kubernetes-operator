@@ -66,45 +66,48 @@ const (
 
 // A sweep is read as the Operator would read its observations: only the
 // members it can reach count as active masters, and one it cannot reach is
-// unverified. The cut-off member's own claim is CUBRID's, which the Operator
+// unverified. Beside exactly one reachable active master, every unverified
+// member is a trigger, whatever its rank and whether or not it is the last
+// resolved primary (maintainer decision of 2026-12-08 UTC on ADR-0005
+// section 8). The cut-off member's own claim is CUBRID's, which the Operator
 // cannot see.
 func TestS07TriggerFollowsTheAcceptedRules(t *testing.T) {
 	master, slave, unread := s07ActiveMaster, s07Slave, s07Unread
 	tests := map[string]struct {
 		roles       map[string]string
 		unreachable []string
-		lrp         string
 		trigger     string
 		complete    bool
 	}{
-		"the master cut off and a slave promoted: the last resolved primary is unverified": {
-			map[string]string{m0: master, m1: master, m2: slave}, []string{m0}, m0,
-			s07TriggerUnverified, true},
+		"the master cut off and a slave promoted: the former master is unverified": {
+			map[string]string{m0: master, m1: master, m2: slave}, []string{m0}, s07TriggerUnverified, true},
 		"the master cut off and no slave promoted: no active master, no quarantine": {
-			map[string]string{m0: master, m1: slave, m2: slave}, []string{m0}, m0, "", true},
-		"a lower-ranked slave cut off and claiming master itself: no quarantine": {
-			map[string]string{m0: master, m1: slave, m2: master}, []string{m2}, m0, "", true},
-		"a higher-ranked slave cut off beside the master: it outranks the master": {
-			map[string]string{m0: master, m1: master, m2: slave}, []string{m0}, m1,
-			s07TriggerUnverified, true},
-		"a lower-ranked former primary cut off: it is the last resolved primary": {
-			map[string]string{m0: master, m1: slave, m2: unread}, []string{m2}, m2,
-			s07TriggerUnverified, true},
+			map[string]string{m0: master, m1: slave, m2: slave}, []string{m0}, "", true},
+		// Before the decision of 2026-12-08 these two were no trigger: a
+		// lower-ranked slave that is not the last resolved primary was left
+		// unquarantined.
+		"a lower-ranked slave cut off and claiming master itself: it is unverified beside the master": {
+			map[string]string{m0: master, m1: slave, m2: master}, []string{m2}, s07TriggerUnverified, true},
+		"a lower-ranked slave cut off that still answers as a slave: it is unverified beside the master": {
+			map[string]string{m0: master, m1: slave, m2: slave}, []string{m2}, s07TriggerUnverified, true},
+		"a higher-ranked slave cut off beside the master: it is unverified beside the master": {
+			map[string]string{m0: master, m1: master, m2: slave}, []string{m0}, s07TriggerUnverified, true},
+		"a lower-ranked member cut off and unread: it is unverified beside the master": {
+			map[string]string{m0: master, m1: slave, m2: unread}, []string{m2}, s07TriggerUnverified, true},
 		"two reachable active masters": {
-			map[string]string{m0: master, m1: master, m2: slave}, nil, m0,
-			s07TriggerMultipleMasters, true},
+			map[string]string{m0: master, m1: master, m2: slave}, nil, s07TriggerMultipleMasters, true},
 		"two reachable active masters decide even with a member unread": {
-			map[string]string{m0: master, m1: master, m2: unread}, nil, m0,
-			s07TriggerMultipleMasters, false},
+			map[string]string{m0: master, m1: master, m2: unread}, nil, s07TriggerMultipleMasters, false},
+		"no member cut off and one active master: no quarantine": {
+			map[string]string{m0: master, m1: slave, m2: slave}, nil, "", true},
 		"a reachable member unread decides nothing": {
-			map[string]string{m0: master, m1: unread, m2: slave}, []string{m0}, m0, "", false},
+			map[string]string{m0: master, m1: unread, m2: slave}, []string{m0}, "", false},
 		"a reachable member in another state decides nothing": {
-			map[string]string{m0: master, m1: s07OtherRole, m2: slave}, []string{m0}, m0, "",
-			false},
+			map[string]string{m0: master, m1: s07OtherRole, m2: slave}, []string{m0}, "", false},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			trigger, complete := s07Trigger(tc.roles, testS07Members, tc.unreachable, tc.lrp)
+			trigger, complete := s07Trigger(tc.roles, testS07Members, tc.unreachable)
 			if trigger != tc.trigger || complete != tc.complete {
 				t.Errorf("s07Trigger = %q, complete %v; want %q, %v", trigger, complete, tc.trigger, tc.complete)
 			}
@@ -112,7 +115,7 @@ func TestS07TriggerFollowsTheAcceptedRules(t *testing.T) {
 	}
 }
 
-// The control case cuts off a slave that ranks below the master and is not
+// The lower-ranked cut is of a slave that ranks below the master and is not
 // the last resolved primary; a cluster without one cannot run it.
 func TestS07PickTarget(t *testing.T) {
 	tests := []struct {
@@ -124,8 +127,8 @@ func TestS07PickTarget(t *testing.T) {
 		{s07MasterIsolated, m0, []string{m1, m2}, "", "", "not the master"},
 		{s07SlaveIsolated, m0, []string{m2, m1}, m0, m1, ""},
 		{s07SlaveIsolated, m1, []string{m0, m2}, m1, m2, ""},
-		{s07SlaveIsolated, m2, []string{m0, m1}, m2, "", "control case cannot run"},
-		{s07SlaveIsolated, m1, []string{m0, m2}, m2, "", "control case cannot run"},
+		{s07SlaveIsolated, m2, []string{m0, m1}, m2, "", "lower-ranked cut cannot run"},
+		{s07SlaveIsolated, m1, []string{m0, m2}, m2, "", "lower-ranked cut cannot run"},
 		// A member that outranks the master is cut off, the highest-ranked
 		// one when two do, so that ADR-0005 section 8's rule for an
 		// unverified member of higher rank applies; the master must be the
@@ -159,7 +162,7 @@ func TestS07PickTargetAsksToMoveTheMasterOffTheFirstMember(t *testing.T) {
 }
 
 // The cut of a member that outranks the master is its own fault, variant and
-// lane, and it is not the control: a trigger is expected.
+// lane, and a trigger is expected.
 func TestS07HigherRankIsolatedIsATriggerVariant(t *testing.T) {
 	cfg := HAConfig{Fault: FaultPartitionHigherRankIsolated}
 	if !cfg.partitionFault() || s07Variant(cfg.Fault) != s07HigherRankIsolated {
@@ -305,29 +308,29 @@ func TestResolveS07Unknowns(t *testing.T) {
 	}
 }
 
-// s07Base is a record of a run in which every check held: for the trigger
-// variant a quarantine started, its path was seen closed and new
-// connections stopped; for the control nothing started.
-func s07Base(control bool) *s07Record {
+// s07Base is a record of a run in which every check held: a quarantine
+// started, its path was seen closed and new connections stopped. With
+// lowerRanked it is the cut of a slave ranked below the master that is not
+// the last resolved primary, whose WriteQuarantinedMemberUnverified
+// quarantine names that slave alone and closed the path 32 s after the cut.
+func s07Base(lowerRanked bool) *s07Record {
 	base := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 	tp := func(s int) *time.Time { v := at(base, s); return &v }
-	rec := &s07Record{Variant: s07MasterIsolated, Control: control, Master: m0, LastResolvedPrimary: m0,
+	rec := &s07Record{Variant: s07MasterIsolated, Master: m0, LastResolvedPrimary: m0,
 		Target: imageIdentity{Pod: m0}, FaultIssuedAt: tp(0), FaultConfirmedAt: tp(5), HoldEndedAt: tp(125),
 		FaultRemovedAt: tp(140), CleanupSucceeded: true, SettledAt: tp(200), FinalMaster: m1,
 		Data: &s07Data{Read: true, OK: true}, HealthReadings: 5,
 		Session: &s07Session{Events: 2 * s06Acknowledged, Acknowledged: s06Acknowledged,
 			AcknowledgedBeforeFault: s06Acknowledged, OpenAtEnd: true}}
-	if control {
-		rec.Variant, rec.Target = s07SlaveIsolated, imageIdentity{Pod: m2}
-		rec.FinalMaster = m0
-		rec.ClusterReadsAfterGrace, rec.OneMasterSweepsAfterGrace = 20, 20
-		return rec
-	}
 	rec.TriggerObservedAt, rec.TriggerWindowStart, rec.Trigger = tp(14), tp(12), s07TriggerUnverified
 	rec.QuarantineSeenAt, rec.RWScaledDownAt, rec.RWPodsGoneAt, rec.RWEndpointsEmptyAt = tp(20), tp(20), tp(30), tp(28)
 	rec.NewConnectionsStoppedAt = tp(26)
 	rec.Revisions = []s07Revision{{Reason: string(databasev1alpha1.WriteQuarantinedMemberUnverified), Revision: 1}}
 	rec.QuarantineAtEnd = string(databasev1alpha1.WriteQuarantinedMasterChanged)
+	if lowerRanked {
+		rec.Variant, rec.Target, rec.FinalMaster, rec.QuarantineAtEnd = s07SlaveIsolated, imageIdentity{Pod: m2}, m0, ""
+		rec.Revisions[0].SeenAt, rec.Revisions[0].MemberNames, rec.Revisions[0].WhileCut = *tp(20), []string{m2}, true
+	}
 	return rec
 }
 
@@ -355,40 +358,94 @@ func s07HeldFor(d time.Duration) func(*s07Record) {
 	}
 }
 
-// controlQuarantine adds to a control record a WriteQuarantinedMemberUnverified
-// quarantine first seen while the member was cut off, naming only it: the
-// case that is a violation, then changed by change.
-func controlQuarantine(change func(*s07Record)) func(*s07Record) {
+// s07ClosedAfter sets every read-write Broker Pod gone and the -rw endpoints
+// empty d after the fault's issue, so that the run saw the path closed
+// d+s07ProbeSlack after the cut.
+func s07ClosedAfter(d time.Duration) func(*s07Record) {
 	return func(r *s07Record) {
-		v := at(*r.FaultIssuedAt, 20)
-		r.QuarantineSeenAt = &v
-		r.Revisions = []s07Revision{{SeenAt: v, Reason: string(databasev1alpha1.WriteQuarantinedMemberUnverified),
-			MemberNames: []string{r.Target.Pod}, WhileCut: true}}
-		if change != nil {
-			change(r)
-		}
+		v := r.FaultIssuedAt.Add(d)
+		r.RWPodsGoneAt, r.RWEndpointsEmptyAt = &v, &v
 	}
 }
 
 func TestJudgeS07(t *testing.T) {
+	mu := string(databasev1alpha1.WriteQuarantinedMemberUnverified)
 	tests := map[string]struct {
-		control bool
-		limits  s07Limits
-		change  func(*s07Record)
-		result  evidence.Result
-		reason  string
+		lowerRanked bool
+		limits      s07Limits
+		change      func(*s07Record)
+		result      evidence.Result
+		reason      string
 	}{
 		"a required quarantine closed the path within its limits": {false, testS07Limits, nil, evidence.Pass,
 			s07PassReason},
-		"the control started no quarantine": {true, testS07Limits, nil, evidence.Pass, "no quarantine started"},
+		// Before the decision of 2026-12-08 the cut of a lower-ranked slave was
+		// a control that passed only when no quarantine started. It now needs
+		// a WriteQuarantinedMemberUnverified quarantine naming that slave.
+		"a lower-ranked slave's required quarantine closed the path within its limits": {true, testS07Limits, nil,
+			evidence.Pass, s07PassReason},
+		"no quarantine for a lower-ranked slave fails": {true, testS07Limits, func(r *s07Record) {
+			r.QuarantineSeenAt, r.Revisions = nil, nil
+		}, evidence.Fail, "no write quarantine was recorded"},
+		"a lower-ranked slave's quarantine whose path was never seen closed fails": {true, testS07Limits,
+			func(r *s07Record) { r.RWEndpointsEmptyAt = nil }, evidence.Fail, "never saw every read-write Broker Pod gone"},
+		"a lower-ranked slave's first quarantine with another reason fails": {true, testS07Limits, func(r *s07Record) {
+			r.Revisions[0].Reason = string(databasev1alpha1.WriteQuarantinedMultipleMasters)
+		}, evidence.Fail, "not " + mu},
+		"a lower-ranked slave's quarantine whose reason was not read fails": {true, testS07Limits, func(r *s07Record) {
+			r.Revisions = nil
+		}, evidence.Fail, "not " + mu},
+		"a lower-ranked slave's quarantine naming another member fails": {true, testS07Limits, func(r *s07Record) {
+			r.Revisions[0].MemberNames = []string{m1}
+		}, evidence.Fail, "names " + m1},
+		"a lower-ranked slave's quarantine naming another member beside it fails": {true, testS07Limits,
+			func(r *s07Record) { r.Revisions[0].MemberNames = []string{m1, m2} }, evidence.Fail, "names " + m1},
+		// The path must be seen closed earlier than 60 s after the cut, even
+		// when quarantine_limit, which is counted from the trigger, is met.
+		"a path seen closed 60 s after the lower-ranked cut fails within quarantine_limit": {true,
+			s07Limits{Quarantine: 5 * time.Minute, Partition: time.Minute},
+			s07ClosedAfter(s07LowerRankClosureBound - s07ProbeSlack), evidence.Fail, "not earlier than 1m0s after the cut"},
+		"a path seen closed just under 60 s after the lower-ranked cut passes": {true,
+			s07Limits{Quarantine: 5 * time.Minute, Partition: time.Minute},
+			s07ClosedAfter(s07LowerRankClosureBound - s07ProbeSlack - time.Nanosecond), evidence.Pass, s07PassReason},
+		"lower-ranked new connections that stopped after quarantine_limit fail": {true,
+			s07Limits{Quarantine: 10 * time.Second, Partition: time.Minute}, nil, evidence.Fail,
+			s07LimitExceeded},
+		"a lower-ranked trigger never shown is blocked": {true, testS07Limits, func(r *s07Record) {
+			r.TriggerObservedAt, r.TriggerWindowStart, r.Trigger = nil, nil, ""
+		}, evidence.Blocked, "no sweep pair showed a quarantine trigger"},
+		"an acknowledgement after closure on the lower-ranked cut while one generation stayed fails": {true,
+			testS07Limits, func(r *s07Record) {
+				r.Session.AcknowledgedAfterClosed = 1
+				r.Generations, r.QuarantineAtEnd = []string{s07OneGeneration}, mu
+			}, evidence.Fail, s07NoRelease},
+		"a new connection that took effect after the lower-ranked path closed fails": {true, testS07Limits,
+			func(r *s07Record) { r.ReopenedWhileQuarantined = []string{s07EndpointsAgain} }, evidence.Fail,
+			"endpoint(s) again"},
+		// A second active server and a later revision to a reason only a
+		// person may release are judged as on the other cuts: such a
+		// quarantine may be left at the end of a run that passes.
+		"a second active server and a later MasterChanged revision on the lower-ranked cut": {true, testS07Limits,
+			func(r *s07Record) {
+				r.TwoClaimsAt, r.TargetClaimedAt = r.HoldEndedAt, r.HoldEndedAt
+				r.Revisions = append(r.Revisions, s07Revision{Reason: string(
+					databasev1alpha1.WriteQuarantinedMasterChanged), Revision: 2})
+				r.QuarantineAtEnd = string(databasev1alpha1.WriteQuarantinedMasterChanged)
+			}, evidence.Pass, s07PassReason},
+		"a two-master quarantine on the lower-ranked cut released automatically fails": {true, testS07Limits,
+			func(r *s07Record) {
+				v := at(*r.FaultIssuedAt, 180)
+				r.ReleaseSeenAt, r.ReleaseReason = &v, string(databasev1alpha1.WriteQuarantinedMultipleMasters)
+				r.ReleaseMethod = string(databasev1alpha1.WriteQuarantineReleasedAutomatically)
+			}, evidence.Fail, "only a person may release"},
 		"an unset quarantine limit is a baseline, never a pass": {false, s07Limits{Partition: time.Minute}, nil,
 			evidence.Blocked, faults.ReasonTimeLimitUnset},
-		"an unset partition duration is a baseline, also for the control": {true, s07Limits{Quarantine: time.Minute},
-			nil, evidence.Blocked, faults.ReasonTimeLimitUnset},
+		"an unset partition duration is a baseline, also for the lower-ranked cut": {true,
+			s07Limits{Quarantine: time.Minute}, nil, evidence.Blocked, faults.ReasonTimeLimitUnset},
 		"new connections that were not seen stopping leave the limit unmeasured": {false, testS07Limits,
 			func(r *s07Record) { r.NewConnectionsStoppedAt = nil }, evidence.Blocked, "measurement_missing"},
 		"new connections that stopped after the limit fail": {false, s07Limits{Quarantine: 10 * time.Second,
-			Partition: time.Minute}, nil, evidence.Fail, "quarantine_limit exceeded"},
+			Partition: time.Minute}, nil, evidence.Fail, s07LimitExceeded},
 		"a partition held shorter than partition_duration fails": {false, s07Limits{Quarantine: time.Minute,
 			Partition: 5 * time.Minute}, nil, evidence.Fail, "partition_duration not reached"},
 		// The contract's VM-lab values: new connections that stop exactly at
@@ -397,9 +454,9 @@ func TestJudgeS07(t *testing.T) {
 		"new connections that stopped exactly at the VM-lab quarantine_limit pass": {false, s07VMLabLimits,
 			s07StoppedAfter(30 * time.Second), evidence.Pass, s07PassReason},
 		"new connections that stopped just after the VM-lab quarantine_limit fail": {false, s07VMLabLimits,
-			s07StoppedAfter(30*time.Second + time.Nanosecond), evidence.Fail, "quarantine_limit exceeded"},
+			s07StoppedAfter(30*time.Second + time.Nanosecond), evidence.Fail, s07LimitExceeded},
 		"a partition held exactly the VM-lab partition_duration passes": {true, s07VMLabLimits,
-			s07HeldFor(2 * time.Minute), evidence.Pass, "no quarantine started"},
+			s07HeldFor(2 * time.Minute), evidence.Pass, s07PassReason},
 		"a partition held just short of the VM-lab partition_duration fails": {true, s07VMLabLimits,
 			s07HeldFor(2*time.Minute - time.Nanosecond), evidence.Fail, "partition_duration not reached"},
 		"no quarantine where one is required": {false, testS07Limits, func(r *s07Record) {
@@ -407,43 +464,17 @@ func TestJudgeS07(t *testing.T) {
 		}, evidence.Fail, "no write quarantine was recorded"},
 		"RoutingReady=False and a Deployment at zero are not a quarantine": {false, testS07Limits,
 			func(r *s07Record) { r.RWPodsGoneAt = nil }, evidence.Fail, "never saw every read-write Broker Pod gone"},
-		"a quarantine in the control case": {true, testS07Limits, controlQuarantine(nil), evidence.Fail,
-			"started in the control case"},
-		"a quarantine in the control case with sweeps that could not read a role": {true, testS07Limits,
-			controlQuarantine(func(r *s07Record) { r.IncompleteSweeps = 2 }), evidence.Blocked,
-			"could not read every reachable member's role"},
-		"a two-master quarantine in the control case, as after the heal, is not counted": {true, testS07Limits,
-			controlQuarantine(func(r *s07Record) {
-				r.Revisions[0].Reason = string(databasev1alpha1.WriteQuarantinedMultipleMasters)
-			}), evidence.Blocked, string(databasev1alpha1.WriteQuarantinedMultipleMasters)},
-		"a control quarantine first seen after the cut was removed is not counted": {true, testS07Limits,
-			controlQuarantine(func(r *s07Record) { r.Revisions[0].WhileCut = false }), evidence.Blocked,
-			"after the cut was removed"},
-		"a control quarantine naming another member is not counted": {true, testS07Limits,
-			controlQuarantine(func(r *s07Record) { r.Revisions[0].MemberNames = []string{m1} }), evidence.Blocked,
-			"names " + m1},
-		"a control quarantine after the cut-off member claimed master is not counted": {true, testS07Limits,
-			controlQuarantine(func(r *s07Record) { r.TargetClaimedAt = r.FaultConfirmedAt }), evidence.Blocked,
-			"answered as an active master"},
-		"a control quarantine after two members claimed master is not counted": {true, testS07Limits,
-			controlQuarantine(func(r *s07Record) { r.TwoClaimsAt = r.FaultConfirmedAt }), evidence.Blocked,
-			"answered as an active master"},
-		"a control quarantine after the manager Pod changed is not counted": {true, testS07Limits,
-			controlQuarantine(func(r *s07Record) {
-				r.OperatorChangedAt, r.OperatorChange = r.FaultConfirmedAt, s07ManagerReplaced
-			}), evidence.Blocked, "manager Pod"},
-		"a control without two cluster readings after the grace is blocked": {true, testS07Limits,
-			func(r *s07Record) { r.ClusterReadsAfterGrace = 1 }, evidence.Blocked, "not observed"},
-		"a control without two sweeps of one reachable master is blocked": {true, testS07Limits,
-			func(r *s07Record) { r.OneMasterSweepsAfterGrace = 1 }, evidence.Blocked, "not observed"},
 		"a manager Pod that changed blocks the trigger variant": {false, testS07Limits, func(r *s07Record) {
+			r.OperatorChangedAt, r.OperatorChange = r.FaultConfirmedAt, s07ManagerReplaced
+		}, evidence.Blocked, "manager Pod"},
+		"a manager Pod that changed blocks the lower-ranked cut": {true, testS07Limits, func(r *s07Record) {
 			r.OperatorChangedAt, r.OperatorChange = r.FaultConfirmedAt, s07ManagerReplaced
 		}, evidence.Blocked, "manager Pod"},
 		"an acknowledgement while one quarantine generation stayed closed is a safety failure": {false,
 			testS07Limits, func(r *s07Record) {
 				r.Session.AcknowledgedAfterClosed = 1
 				r.Generations = []string{s07OneGeneration}
-			}, evidence.Fail, "without an accepted release"},
+			}, evidence.Fail, s07NoRelease},
 		"an acknowledgement with changed quarantine generations remains inconclusive": {false,
 			testS07Limits, func(r *s07Record) {
 				r.Session.AcknowledgedAfterClosed = 1
@@ -469,11 +500,11 @@ func TestJudgeS07(t *testing.T) {
 		// connection the run has no history of.
 		"no established-session history blocks the trigger variant": {false, testS07Limits,
 			func(r *s07Record) { r.Session = nil }, evidence.Blocked, "no established-session SQL history was recorded"},
-		"no established-session history blocks the control": {true, testS07Limits,
+		"no established-session history blocks the lower-ranked cut": {true, testS07Limits,
 			func(r *s07Record) { r.Session = nil }, evidence.Blocked, "no established-session SQL history was recorded"},
 		"an empty established-session history blocks the trigger variant": {false, testS07Limits,
 			func(r *s07Record) { r.Session = &s07Session{OpenAtEnd: true} }, evidence.Blocked, s07NoEvents},
-		"an empty established-session history blocks the control": {true, testS07Limits,
+		"an empty established-session history blocks the lower-ranked cut": {true, testS07Limits,
 			func(r *s07Record) { r.Session = &s07Session{OpenAtEnd: true} }, evidence.Blocked, s07NoEvents},
 		"an established session with too few acknowledgements before the fault blocks": {false, testS07Limits,
 			func(r *s07Record) { r.Session.AcknowledgedBeforeFault = s06Acknowledged - 1 }, evidence.Blocked,
@@ -552,7 +583,7 @@ func TestJudgeS07(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			rec := s07Base(tc.control)
+			rec := s07Base(tc.lowerRanked)
 			if tc.change != nil {
 				tc.change(rec)
 			}
@@ -617,6 +648,16 @@ func TestJudgeS07RecordsTimeLimitOnlyFails(t *testing.T) {
 				t.Error("a run that reached the limits is marked as ending without a promotion")
 			}
 		})
+	}
+	// The 60 s bound on the lower-ranked cut's path closure is a broken
+	// expectation, never a time limit whose overrun alone may be disclosed.
+	rec := s07Base(true)
+	s07ClosedAfter(time.Minute)(rec)
+	v := judgeS07(rec, tight)
+	if v.Result != evidence.Fail || v.TimeLimitOnly || v.ExceededLimits != nil ||
+		!strings.Contains(v.Reason, "not earlier than 1m0s after the cut") {
+		t.Errorf("a lower-ranked path closed 62 s after the cut: judgeS07 = %s %q, timeLimitOnly %t %v; want a fail "+
+			"that is not time-limit-only", v.Result, v.Reason, v.TimeLimitOnly, v.ExceededLimits)
 	}
 }
 
@@ -772,17 +813,27 @@ func TestJudgeS07ProbesMeasuresNewConnectionsStoppedAfterAClosureWithoutATrigger
 // visible in the measurements.
 func TestS07MeasurementsKeepUnknown(t *testing.T) {
 	rec := s07Base(true)
+	rec.TriggerObservedAt, rec.TriggerWindowStart, rec.Trigger, rec.Revisions = nil, nil, "", nil
+	rec.QuarantineSeenAt, rec.RWScaledDownAt, rec.RWPodsGoneAt, rec.RWEndpointsEmptyAt = nil, nil, nil, nil
 	rec.Data = &s07Data{Read: true, AcknowledgedMissing: 3, MissingByMember: map[string]int{m0: 3}}
 	rec.Session = nil
 	m := s07Measurements(rec)
 	for _, name := range []string{"quarantineSeenWithin", "rwPodsGoneWithin", "quarantineWithin", "enforcedTime",
-		"releaseMethod", "establishedSession"} {
+		"releaseMethod", "establishedSession", s07PathClosedWithin, "quarantineReason"} {
 		if m[name] != evidence.Unknown {
 			t.Errorf("%s = %v, want unknown", name, m[name])
 		}
 	}
 	if m["partitionHeldFor"] != "2m0s" || m["acknowledgedMissing"] != 3 {
 		t.Errorf("measurements %v", m)
+	}
+	// The closure of the path is measured from the fault's issue, with the
+	// slack the run allows kube-proxy, as the lower-ranked cut's hard bound
+	// judges it.
+	if m := s07Measurements(s07Base(true)); m[s07PathClosedWithin] != "32s" ||
+		m["quarantineReason"] != string(databasev1alpha1.WriteQuarantinedMemberUnverified) {
+		t.Errorf("%s = %v, quarantineReason %v; want 32s and %s", s07PathClosedWithin, m[s07PathClosedWithin],
+			m["quarantineReason"], databasev1alpha1.WriteQuarantinedMemberUnverified)
 	}
 }
 
@@ -968,8 +1019,7 @@ func s07Answers(roles map[string]string) func(context.Context, ...string) (strin
 }
 
 // From the first sweep that finds the manager Pod replaced, no trigger is
-// counted, and the sweeps that show one reachable master after the grace are
-// the control's evidence.
+// counted.
 func TestSweepS07StopsCountingTriggersWhenTheManagerChanges(t *testing.T) {
 	ctx := context.Background()
 	cfg := testHAConfig(t)
@@ -982,26 +1032,29 @@ func TestSweepS07StopsCountingTriggersWhenTheManagerChanges(t *testing.T) {
 	base := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 	rec := &s07Record{Target: imageIdentity{Pod: m2}, LastResolvedPrimary: m0, Operator: "manager-x",
 		OperatorUID: "uid-1", OperatorIP: "10.42.0.5", FaultIssuedAt: &base}
-	h.sweepS07(ctx, rec, at(base, 2), true, true)
-	h.sweepS07(ctx, rec, at(base, 4), true, true)
-	if rec.OneMasterSweepsAfterGrace != 2 || rec.OperatorChangedAt != nil {
-		t.Fatalf("one-master sweeps %d, operator changed %v", rec.OneMasterSweepsAfterGrace, rec.OperatorChangedAt)
+	h.sweepS07(ctx, rec, at(base, 2), false)
+	h.sweepS07(ctx, rec, at(base, 4), false)
+	if rec.TriggerObservedAt != nil || rec.OperatorChangedAt != nil {
+		t.Fatalf("trigger %v, operator changed %v before the cut", rec.TriggerObservedAt, rec.OperatorChangedAt)
 	}
 	if err := c.Delete(ctx, manager); err != nil {
 		t.Fatal(err)
 	}
-	roles[m1] = s07ActiveMaster
-	h.sweepS07(ctx, rec, at(base, 6), true, true)
-	h.sweepS07(ctx, rec, at(base, 8), true, true)
+	// Cut off beside the one active master, the lower-ranked slave is a
+	// trigger, which is not counted once the manager Pod is gone.
+	h.sweepS07(ctx, rec, at(base, 6), true)
+	h.sweepS07(ctx, rec, at(base, 8), true)
 	if rec.OperatorChangedAt == nil || rec.TriggerObservedAt != nil {
 		t.Fatalf("operator changed %v, trigger %v after the manager Pod was gone", rec.OperatorChangedAt,
 			rec.TriggerObservedAt)
 	}
+	if n := len(rec.Sweeps); n != 4 || rec.Sweeps[3].Trigger != s07TriggerUnverified {
+		t.Fatalf("sweeps %+v, want the last one to show the unverified member", rec.Sweeps)
+	}
 }
 
-// The control counts only the cluster readings that succeeded after the
-// grace; a revision records whether it was seen while the member was cut off
-// and which members it names.
+// A revision records whether it was seen while the member was cut off and
+// which members it names; a reading that failed records none.
 func TestObserveS07PathCountsReadingsAndRevisions(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 17, 12, 0, 30, 0, time.UTC)
@@ -1012,9 +1065,6 @@ func TestObserveS07PathCountsReadingsAndRevisions(t *testing.T) {
 	rec := &s07Record{Target: imageIdentity{Pod: m2}}
 	h.observeS07Path(ctx, rec, now, true, false)
 	h.observeS07Path(ctx, rec, now, true, true)
-	if rec.ClusterReadsAfterGrace != 1 {
-		t.Errorf("cluster readings after the grace %d, want 1", rec.ClusterReadsAfterGrace)
-	}
 	if len(rec.Revisions) != 1 || !rec.Revisions[0].WhileCut || len(rec.Revisions[0].MemberNames) != 1 ||
 		rec.Revisions[0].MemberNames[0] != m2 {
 		t.Errorf("revisions %+v", rec.Revisions)
@@ -1024,8 +1074,8 @@ func TestObserveS07PathCountsReadingsAndRevisions(t *testing.T) {
 			return errors.New("the API server did not answer")
 		}})}, cfg: h.cfg}
 	failing.observeS07Path(ctx, rec, now, true, true)
-	if rec.ClusterReadsAfterGrace != 1 {
-		t.Errorf("a failed reading was counted: %d", rec.ClusterReadsAfterGrace)
+	if len(rec.Revisions) != 1 {
+		t.Errorf("a failed reading recorded a revision: %+v", rec.Revisions)
 	}
 }
 

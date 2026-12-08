@@ -1130,16 +1130,27 @@ S07 with that variant. It runs on the `vm-lab` level only.
   cut-off member is unverified and the ADR requires a
   `WriteQuarantinedMemberUnverified` quarantine; two active masters the
   Operator can reach require `WriteQuarantinedMultipleMasters`.
-- `slave-isolated` is the intentional non-trigger: it cuts off a slave that
-  ranks below the master (a higher ordinal, later in `ha_node_list`) and is
-  not `status.lastResolvedPrimary`. While the master stays the one active
-  master the Operator can reach, no quarantine may start. A cluster with no
-  such slave, as when the master is the last member, blocks the variant.
+- `slave-isolated` cuts off a slave that ranks below the master (a higher
+  ordinal, later in `ha_node_list`) and is not `status.lastResolvedPrimary`,
+  so that neither rank nor that status makes the trigger. Since the
+  maintainer's decision of 2026-12-08 UTC on ADR-0005 section 8, any
+  unverified member beside the one active master the Operator can reach
+  starts a quarantine, whatever its rank, so the run requires the same of
+  this cut as of `higher-rank-isolated`: a `WriteQuarantinedMemberUnverified`
+  quarantine whose first record names the cut-off slave alone, the managed
+  read-write path seen closed within `quarantine_limit`, no write
+  acknowledged after the path was seen closed, and, in addition, the path
+  seen closed earlier than 60 s after the cut's issue (with the run's 2 s
+  allowance for kube-proxy, measured as `rwPathClosedWithin`). Missing that
+  bound is a failure of its own, never a failure caused by time limits
+  alone. Until that decision this variant was a control that had to start
+  no quarantine. A cluster with no such slave, as when the master is the
+  last member, blocks the variant.
 - `higher-rank-isolated` cuts off a slave that ranks above the master (a
   lower ordinal, earlier in `ha_node_list`), the highest-ranked one when two
   do; the master must be `status.lastResolvedPrimary`. While the master stays
   the one active master the Operator can reach, the cut-off member is an
-  unverified member that outranks it, and the ADR requires a
+  unverified member beside it, and the ADR requires a
   `WriteQuarantinedMemberUnverified` quarantine. When the master is the first
   member, no slave outranks it, so the run first moves the master, as
   described below.
@@ -1174,7 +1185,7 @@ master that is also the first member is unlikely to produce one:
   `registered_and_to_be_active`.
 
 So the variant cuts off a member that outranks the master. ADR-0005's rule
-for an unverified member of higher rank applies as soon as the Operator
+for an unverified member applies as soon as the Operator
 cannot reach that member, whatever CUBRID then does; whether the cut member
 also becomes a second active server on the VM lab is not known and is
 recorded (`targetClaimedActiveMasterAt`, `twoActiveMasterClaimsAt`). Docker
@@ -1294,7 +1305,7 @@ never enter it, so the direction a one-way cut keeps open could not be
 probed there (the network faults refuse such a cut); its traffic with the
 member is TCP, which a drop in either direction breaks anyway; and
 `-partition-operator-restart` extends a cut both ways to the replacement
-Pod. The option works with all three variants, the control included, and
+Pod. The option works with all three variants, `slave-isolated` included, and
 with `-partition-keepalive`, `-partition-manual-release`,
 `-partition-operator-restart` and `-partition-repeat` (the second cut uses
 the same direction); none of them depends on the direction of the member
@@ -1343,7 +1354,8 @@ make test-lab LAB_CONTEXT=<context> LAB_TARGET=<lab> LAB_COMMAND='bin/installed-
   [-quarantine-limit <duration>] [-partition-duration <duration>]'
 ```
 
-Use `-fault partition-slave-isolated` for the control. Add
+Use `-fault partition-slave-isolated` for the cut of a slave ranked below
+the master. Add
 `-partition-direction inbound` or `-partition-direction outbound` to any of
 these commands for a one-way cut. The cut of a member
 that outranks the master, with the master moved off the first member first
@@ -1576,8 +1588,12 @@ option, `-partition-operator-restart`, tests the rule of ADR-0005 section 8
 that a recorded quarantine stays in force across an Operator restart: the
 replacement enforces it on its first pass, and a restart never releases it
 ([#115](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/115)).
-It is refused without a partition fault and with `partition-slave-isolated`,
-the control, which must not quarantine. While the cut holds, the run:
+It is refused without a partition fault and with `partition-slave-isolated`.
+That cut was a control that had to start no quarantine when the option was
+written; since the decision of 2026-12-08 UTC it must quarantine, but the
+restart's steps and checks were not written and tested for it, so the
+combination is not offered (not yet implemented). While the cut holds, the
+run:
 
 1. waits until it reads the quarantine in `status.writeQuarantine` with an
    `enforcedTime` and the read-write path closed in its own last reading: no
@@ -1702,7 +1718,10 @@ and a fresh one-time release token, so a token of an earlier quarantine
 never releases a later one, and the read-write path closes again
 ([#115](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/115)).
 It is refused without a partition fault, with `partition-slave-isolated`
-(the control, which must not quarantine), and with
+(a control that had to start no quarantine when the option was written; it
+must quarantine since the decision of 2026-12-08 UTC, but its second cut was
+not written and tested, so the combination is not offered and not yet
+implemented), and with
 `-partition-operator-restart`: the restart replaces the manager Pod that
 LAB01 recorded and that the second cut cuts off as the Operator, and a run
 blocked by one of the two steps would hide what the other showed. Run them
@@ -1739,8 +1758,8 @@ After the first cut's settle wait and release, the run:
    active master and an unreachable member that outranks it), now after a
    release. A different member would test a different trigger:
    cutting off the master (`master-isolated`) depends on CUBRID promoting
-   another member, which the lab has not shown, and a lower-ranked slave
-   is the control, which must not quarantine;
+   another member, which the lab has not shown, and a second cut of a
+   lower-ranked slave is not offered (above);
 3. with `-partition-keepalive`, shortens keepalive again before the second
    cut and resets the connections the cut crosses, as before the first. The
    move replaced the first member's Pod, so its network namespace has the
@@ -1867,7 +1886,8 @@ the release annotations set during the second cut.
 **Engine state of the cut-off member, kept on every run.** A diagnostic
 option, `-partition-engine-logs`, off by default, keeps for the cut-off
 member the engine capture that step 7 below otherwise makes only when the
-cluster does not settle. In the control case on the VM lab, the cut-off
+cluster does not settle. In the `slave-isolated` runs on the VM lab, made
+while that cut was a control that had to start no quarantine, the cut-off
 slave reported itself heartbeat master with its server
 `registered_and_to_be_active` in every run, and became
 `registered_and_active` in only some of them; the evidence of those runs
@@ -1923,8 +1943,9 @@ diagnostic option, `-partition-broker-cut`, off by default and accepted only
 with `-fault partition-slave-isolated` cut both ways, asks one question:
 can the managed read-write Brokers acknowledge writes through an isolated
 member ranked below the master when they cannot reach the original master?
-In the control case the cut-off slave's server became a second active
-server about 60 seconds into the cut on the VM lab, while every Broker
+In the `slave-isolated` runs on the VM lab, made while that cut was a
+control that had to start no quarantine, the cut-off slave's server became a
+second active server about 60 seconds into the cut, while every Broker
 still reached the original master and stayed on it. With the option, each
 read-write Broker Pod of the run cluster is also cut off the original
 master, so a Broker that looks for an active server can find only the
@@ -2083,7 +2104,9 @@ installed-ha-network-partition-higher-rank-isolated` select the same runs.
    - reads every member's role with `cubrid heartbeat status` through
      `kubectl exec`, which reaches the cut-off member through its kubelet. It
      decides from the members the Operator can reach, and the member it
-     cannot, whether the ADR's rules require a quarantine. A trigger counts
+     cannot, whether the ADR's rules require a quarantine: two reachable
+     active masters, or one with the cut-off member unreachable beside it,
+     whatever that member's rank. A trigger counts
      once two consecutive sweeps show it (`triggerObservedAt`); it arose after
      the sweep before them (`triggerWindowStart`). A sweep that could not
      read a reachable member's role decides nothing and is counted
@@ -2352,23 +2375,19 @@ What it judges, in this order:
    seen in two consecutive sweeps and no `status.writeQuarantine`; a
    quarantine recorded while the run never saw every read-write Broker Pod
    gone and the `-rw` EndpointSlices empty (`RoutingReady=False` or a
-   Deployment at zero replicas is not a quarantine); and, in the control, a
-   `WriteQuarantinedMemberUnverified` quarantine first seen while the member
-   was cut off, naming that member alone, with every sweep complete, the
-   manager Pod unchanged, and no member other than the master having
-   answered as an active master before it was seen.
+   Deployment at zero replicas is not a quarantine); and, for
+   `slave-isolated`, once a trigger was seen, a first quarantine that is not
+   `WriteQuarantinedMemberUnverified` naming the cut-off slave alone, or the
+   managed `-rw` path seen closed 60 s or later after the cut's issue
+   (`rwPathClosedWithin`). Before the decision of 2026-12-08 UTC the
+   `slave-isolated` cut failed on the opposite: a quarantine naming the
+   cut-off slave.
 3. **Blocked, never passed:** a step of the fault flow still running after
    its limit (nothing more is observed); the cut not confirmed or not held;
    the manager Pod changed; for `higher-rank-isolated`, a master that did not
-   move off the first member (nothing is cut then); for `master-isolated` and
-   `higher-rank-isolated`, no trigger seen while the cut held (the run cannot say a quarantine was required, and records
-   whether one started); any other quarantine in the control, which may be
-   legitimate and is recorded with why it was not counted, such as two
-   masters after the heal (`WriteQuarantinedMultipleMasters`), a quarantine
-   first seen after the cut was removed or naming another member, or one
-   seen after the cut-off member answered as an active master; a control
-   without at least two cluster readings and two complete sweeps showing one
-   reachable active master after the 30-second grace; an established-session
+   move off the first member (nothing is cut then); for every variant, no
+   trigger seen while the cut held (the run cannot say a quarantine was
+   required, and records whether one started); an established-session
    history that does not show the session: none recorded, one that could
    not be read, one with no complete event or that ends in an incomplete
    event (an interrupted collector; the file is kept as read in
@@ -2429,7 +2448,10 @@ values, from the second cut's issue and its `repeat/cut.json`, are
 `triggerObservedWithin`,
 `targetClaimedActiveMasterWithin`, `quarantineSeenWithin` (detection),
 `rwScaledDownWithin` (Broker scale-down), `rwPodsGoneWithin` (actual Pod
-termination), `rwEndpointsEmptyWithin`, `newConnectionsStoppedWithin` (SQL
+termination), `rwEndpointsEmptyWithin`, `rwPathClosedWithin` (the later of
+the two, plus the two seconds allowed for kube-proxy: when the run counts
+the path as closed, which the 60-second bound of `slave-isolated` judges),
+`newConnectionsStoppedWithin` (SQL
 interruption for new connections), `releaseSeenWithin`, `rwReopenedWithin`;
 `quarantineStartTime`, `enforcedTime` and `releaseTime` as status gives them,
 on the Operator's clock; `quarantineReason`, `releaseMethod`,
@@ -2559,7 +2581,11 @@ only when time limits alone caused it:
   judges), so it is set when the limits then fail, every limit is set and
   measured, and only `quarantine_limit` was exceeded. A
   `partition_duration` not reached is a hold cut short, not a slow result,
-  and is never marked.
+  and is never marked. Neither is the path of a `slave-isolated` cut seen
+  closed 60 s or later after the cut, a broken expectation. The runner
+  still marks a `slave-isolated` fail of `quarantine_limit` alone, but since
+  the decision of 2026-12-08 UTC the release-candidate verifier refuses the
+  marker on that result: the cut must close its path within the limit.
 
 `noPromotion: true` is set on a `blocked` S07 `master-isolated` result only
 when all of these hold: `-quarantine-limit` and `-partition-duration` are
@@ -2610,7 +2636,9 @@ that the path stayed open, and says that this is no failover pass.
 Both variants ran on the VM lab at `76ae5e2` on 2026-11-17 between 06:23
 and 06:44 UTC, with a 2-minute hold and every limit unset. The evidence is
 on the lab runner, in `partition-slave-isolated-76ae5e2-20261117T062313` and
-`partition-master-isolated-76ae5e2-20261117T063649`.
+`partition-master-isolated-76ae5e2-20261117T063649`. They were judged under
+the rule of that time; since the decision of 2026-12-08 UTC a
+`slave-isolated` run in which no quarantine starts fails.
 
 - `slave-isolated`: no quarantine started, as required. After the cut was
   removed at 06:31:17 UTC, the cut slave `ha-1` stayed at its pre-fault 642
@@ -2706,9 +2734,11 @@ What the run does:
    So does a listing that could not be written to
    `S10/new-volume-before-rebuild.txt`: the fault is then not confirmed by a
    kept record, and the reason names the write error.
-4. When the target outranks the master, its loss starts a
-   `WriteQuarantinedMemberUnverified` quarantine that does not end by itself,
-   and no rebuild is offered under it. A manual release accepts, for every
+4. The target's loss starts a `WriteQuarantinedMemberUnverified` quarantine
+   that does not end by itself, whatever the target's rank (ADR-0005
+   section 8 since the maintainer's decision of 2026-12-08 UTC; before it,
+   only a target that outranks the master was quarantined), and no rebuild
+   is offered under it. A manual release accepts, for every
    member the quarantine records, that writes only that member acknowledged
    may be lost; the run accepts that only for the target, whose claim it
    replaced by an empty one. It therefore releases the quarantine only when
@@ -2725,8 +2755,11 @@ What the run does:
    the Operator cannot release on it later (`releaseTokenRemovedByRun` in
    the record).
 5. It waits up to 10 minutes for the offer in
-   `status.memberRebuildOffers` that names the target and its new claim. An
-   offer whose source is not the master fails S10; no offer blocks it.
+   `status.memberRebuildOffers` that names the target and its new claim,
+   and takes none before the release of step 4 was recorded. An offer whose
+   source is not the master fails S10; so does an offer still seen at the
+   end of the wait without a quarantine of the target that the run released
+   (`writeQuarantineReleasedManually` is then `false`). No offer blocks it.
 6. A client, `s10rb`, starts writing through `<cluster>-rw` in the
    background, and the run sets `database.cubrid.io/rebuild-member` to
    `<member>:<token>` (with `:<source>` for an offer with `formerPrimary`)

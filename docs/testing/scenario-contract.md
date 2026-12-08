@@ -283,7 +283,8 @@ not depend on it.
 decisions 2 and 3 on #126, 2026-11-23 UTC). The raw result keeps its
 meaning; only the candidate verifier's v0.1 disposition changes:
 
-- A raw `fail` of S04 `power-off`, an S07 variant or S03 `graceful` that its
+- A raw `fail` of S04 `power-off`, an S07 variant other than `slave-isolated`
+  or S03 `graceful` that its
   runner recorded as caused by time limits alone (`timeLimitOnly` and
   `exceededLimits` in [`summary.json`](#summaryjson)) is **measured and
   disclosed**, Go for the candidate, with each exceeded limit and its
@@ -417,9 +418,9 @@ lane's environment rules the scenario out; work that was skipped is
 | `lab-installed-ha-s15-drain-slave-node` | The installed-Operator HA command with `-fault drain-slave-node`, at the `vm-lab` level only ([details](installed-ha.md#s15-node-drain)) | LAB01, then S15 (`drain-slave-node`) on the same cluster, where every member's volume is bound to its node (the `no-spare-node` expectations): a slave's node is cordoned and the run's member and Broker Pods on it are evicted through the Eviction API, a second member's eviction must be refused by the PodDisruptionBudget, and the node is made schedulable again | none |
 | `lab-installed-ha-s15-drain-master-node` | The installed-Operator HA command with `-fault drain-master-node`, at the `vm-lab` level only ([details](installed-ha.md#s15-node-drain)) | LAB01, then S15 (`drain-master-node`) on the same cluster, as `drain-slave-node` with the master's node, which must also end as a graceful deletion of the master's Pod does | none |
 | `lab-installed-ha-s07-master-isolated` | The installed-Operator HA command with `-fault partition-master-isolated`, at the `vm-lab` level only, in a namespace that enforces Pod Security `privileged` ([details](installed-ha.md#s07-network-partition)) | LAB01, then S07 (`master-isolated`) on the same cluster: the master is cut off both ways from the other members and the manager Pod by network faults in the members' Pods, the write quarantine, SQL through new and already-open connections to the read-write Service, the release and every member's rows are recorded, and the fault is removed | none |
-| `lab-installed-ha-s07-slave-isolated` | The installed-Operator HA command with `-fault partition-slave-isolated`, at the `vm-lab` level only, in a namespace that enforces Pod Security `privileged` ([details](installed-ha.md#s07-network-partition)) | LAB01, then S07 (`slave-isolated`) on the same cluster, as `master-isolated` with a slave that ranks below the master and is not the last resolved primary: the intentional non-trigger, which must start no quarantine | none |
+| `lab-installed-ha-s07-slave-isolated` | The installed-Operator HA command with `-fault partition-slave-isolated`, at the `vm-lab` level only, in a namespace that enforces Pod Security `privileged` ([details](installed-ha.md#s07-network-partition)) | LAB01, then S07 (`slave-isolated`) on the same cluster, as `master-isolated` with a slave that ranks below the master and is not the last resolved primary, which must start a `WriteQuarantinedMemberUnverified` quarantine naming that slave and close the managed read-write path within `quarantine_limit` and earlier than 60 s after the cut, with no write acknowledged after the path was seen closed | none |
 | `lab-installed-ha-s07-higher-rank-isolated` | The installed-Operator HA command with `-fault partition-higher-rank-isolated`, at the `vm-lab` level only, in a namespace that enforces Pod Security `privileged` ([details](installed-ha.md#s07-network-partition)) | LAB01, then S07 (`higher-rank-isolated`) on the same cluster, as `master-isolated` with a slave that ranks above the master, the master being the last resolved primary; when the master is the first member, the run first moves it off by a graceful deletion of its Pod and lets CUBRID fail over | none |
-| `lab-installed-ha-s10` | The installed-Operator HA command with `-fault pvc-loss-rebuild`, at the `vm-lab` level only ([details](installed-ha.md#s10-rebuild-after-volume-loss)) | LAB01, then S10 on the same cluster: a slave, never the master, has its data claim and then its Pod deleted with their UIDs as preconditions; the fault is confirmed by a new claim UID on a new volume, a new Pod and a read-only listing of its database directory without the database; a write quarantine the loss starts is released manually only when the slave outranks the master and the quarantine records that slave alone; a step not seen within its wait is `blocked`; the offered rebuild is requested while a client writes through the read-write Service, must end `Completed` naming that slave, the master as source and the new claim, and the slave must answer as a slave again; the data rules on all three members and both Services, the rebuilt member's applier fail count `0`, and unchanged claim UIDs of the other members; judged by `rebuild_limit` | none |
+| `lab-installed-ha-s10` | The installed-Operator HA command with `-fault pvc-loss-rebuild`, at the `vm-lab` level only ([details](installed-ha.md#s10-rebuild-after-volume-loss)) | LAB01, then S10 on the same cluster: a slave, never the master, has its data claim and then its Pod deleted with their UIDs as preconditions; the fault is confirmed by a new claim UID on a new volume, a new Pod and a read-only listing of its database directory without the database; the write quarantine the loss starts, whatever the slave's rank, is released manually before the rebuild is requested, and only when it records that slave alone; an offer seen without that release fails the run; a step not seen within its wait is `blocked`; the offered rebuild is requested while a client writes through the read-write Service, must end `Completed` naming that slave, the master as source and the new claim, and the slave must answer as a slave again; the data rules on all three members and both Services, the rebuilt member's applier fail count `0`, and unchanged claim UIDs of the other members; judged by `rebuild_limit` | none |
 | `lab-installed-ha-s11` | The installed-Operator HA command with `-backup-bucket` | LAB01, then S11 (`complete`) on the same cluster: a full backup to object storage, its artifact downloaded and checked by the run | none |
 | `lab-installed-ha-s11-missing-destination` | The installed-Operator HA command with `-backup-bucket` and `-backup-missing-destination` | LAB01, S11 (`complete`), then S11 (`missing-destination`): a backup of the same cluster to a bucket the run found absent must end `Failed` for its upload, never `Completed` and without an artifact, with the bucket still absent at the end and the source unchanged; the target member's backup staging directory was read after the backup ended, and no staged file may be left unless a recorded process held it | none |
 | `lab-installed-ha-s11-denied-credentials` | The installed-Operator HA command with `-backup-bucket` and `-backup-denied-credentials` | LAB01, S11 (`complete`), then S11 (`denied-credentials`): a backup of a new standalone cluster whose object store Secret holds keys the run first saw the store refuse must end `Failed` for its upload, never `Completed` and without an artifact, with nothing under its prefix at the end and the source unchanged; the target member's backup staging directory was read after the backup ended, and no staged file may be left unless a recorded process held it | none |
@@ -3008,8 +3009,10 @@ flowchart TD
   and `RoutingReady=False` while current primary observations are incomplete
   or conflicting. It must not choose a winner or stop, delete or isolate a
   database member to resolve them. Quarantine eligibility is separate from primary
-  resolution: use the ADR's fresh active-master claims, member identities,
-  priority order and last resolved primary, not an unknown role alone.
+  resolution: use the ADR's fresh active-master claims and member
+  identities, not an unknown role alone. Since the decision of 2026-12-08
+  UTC, neither priority order nor the last resolved primary decides whether
+  an unverified member beside the one active master starts a quarantine.
 - **Trigger and control observations:** apply the ADR's verification
   predicates and any still-valid manual-release identity exemption. The first
   three rows describe observations with no quarantine already in force.
@@ -3017,8 +3020,8 @@ flowchart TD
   | Current observation | Managed write-path expectation |
   | --- | --- |
   | Two or more fresh active-master claims | Persist `WriteQuarantinedMultipleMasters` and stop RW Brokers. Later role convergence does not release it automatically. |
-  | Exactly one active master, with an unverified member not covered by that exemption that outranks it or is a different last resolved primary | Persist `WriteQuarantinedMemberUnverified`, recording that master and affected identities; apply the ADR's verification and confirmed-termination predicates. |
-  | No active master, or only unverified lower-ranked members that were not the last resolved primary, with no quarantine already in force | Start no new quarantine solely for this snapshot. Record whether native SQL succeeds or refuses writes; neither outcome makes incomplete primary/routing Conditions healthy. |
+  | Exactly one active master, with any unverified member not covered by that exemption, whatever its rank | Persist `WriteQuarantinedMemberUnverified`, recording that master and affected identities; apply the ADR's verification and confirmed-termination predicates. |
+  | No active master, with no quarantine already in force | Start no new quarantine solely for this snapshot. Record whether native SQL succeeds or refuses writes; neither outcome makes incomplete primary/routing Conditions healthy. |
   | A quarantine already in force under later observations | Keep it enforced until an accepted release. Apply only the ADR's revision, escalation and confirmed-termination/rebase transitions; never downgrade a manual-only quarantine to an automatically releasable one. A non-triggering snapshot is not a release. |
 
 - **Expected, new connections:** when a current observation triggers
@@ -3030,9 +3033,9 @@ flowchart TD
   **After closure is proven, no new or established managed `-rw` session
   may acknowledge another write until an accepted release.** Record the
   fault, detection, requested scale-down, actual Broker termination, empty
-  endpoints and SQL interruption separately. The non-triggering
-  controls do not require the Operator to stop new connections merely because
-  a primary observation is incomplete.
+  endpoints and SQL interruption separately. An observation that triggers
+  nothing does not require the Operator to stop new connections merely
+  because a primary observation is incomplete.
 - **Expected, already-open connections:** run independent SQL clients whose
   sessions were established before the fault. Record attempted, acknowledged,
   failed and outcome-unknown operations and each session's interruption.
@@ -3088,15 +3091,29 @@ flowchart TD
   Missing or unordered timing/evidence is `unknown` or `blocked`,
   never zero. Direct database connections and the period before
   managed-path closure retain ADR-0005's explicitly disclosed limits.
-- **VM-lab lane:** the installed HA command runs `master-isolated`, the
-  `slave-isolated` control and `higher-rank-isolated` on the lab
+- **VM-lab lane:** the installed HA command runs `master-isolated`,
+  `slave-isolated` and `higher-rank-isolated` on the lab
   (`lab-installed-ha-s07-master-isolated`,
   `lab-installed-ha-s07-slave-isolated` and
   `lab-installed-ha-s07-higher-rank-isolated`,
   [details](installed-ha.md#s07-network-partition)). `higher-rank-isolated`
-  cuts off a slave that outranks the master, the row "an unverified member
-  that outranks it" above; when the master is the first member, the run
-  first moves it by a graceful deletion of its Pod and lets CUBRID fail over.
+  cuts off a slave that outranks the master; when the master is the first
+  member, the run first moves it by a graceful deletion of its Pod and lets
+  CUBRID fail over. `slave-isolated` cuts off a slave that ranks below the
+  master and is not the last resolved primary. Both are the row "exactly one
+  active master, with any unverified member" above. Until the maintainer's
+  decision of 2026-12-08 UTC on ADR-0005 section 8, `slave-isolated` was a
+  control that had to start no quarantine. It must now start a
+  `WriteQuarantinedMemberUnverified` quarantine whose first record names the
+  cut-off slave alone, the managed `-rw` path must be seen closed within
+  `quarantine_limit` and earlier than 60 s after the cut (a hard bound from
+  the decision, never a time-limit-only failure), and no write may be
+  acknowledged after the path was seen closed; the lane fails a run that
+  misses any of them, and the release-candidate verifier refuses a result
+  that does not record them, including a `quarantine_limit` overrun
+  disclosed as caused by time limits alone. A second active server and a
+  later `WriteQuarantinedMultipleMasters` or `WriteQuarantinedMasterChanged`
+  revision are judged as on the other two variants.
   It cuts the member off
   with the faults of [network faults](network-faults.md), reads every
   member's role itself to decide whether the rows above require a
@@ -3108,7 +3125,8 @@ flowchart TD
   the member off the other members in one direction within one of the three
   variants ([one-way cuts](installed-ha.md#s07-network-partition)), and it
   covers none of the persistence, release-token and return checks above. A judged run passes the VM-lab values of the limits above; without
-  them it is a baseline. Its first lab runs, on 2026-11-17 UTC, are recorded
+  them it is a baseline. Its first lab runs, on 2026-11-17 UTC, under the
+  earlier rule, are recorded
   with the lane ([first lab runs](installed-ha.md#first-lab-runs)): the
   control started no quarantine, and a 2-minute symmetric cut of the master
   produced no second active master, so the quarantine triggers needed another
@@ -3326,9 +3344,11 @@ flowchart TD
   ([details](installed-ha.md#s10-rebuild-after-volume-loss)). It follows the
   Kind step's rules for the target, the fault confirmation, the client
   writing while the rebuild runs, the data check, the fail count and the
-  other members' claim UIDs, and it releases the write quarantine of a target
-  that outranks the master as the manual release documents, only when the
-  quarantine records that target alone. Of the
+  other members' claim UIDs, and it releases the write quarantine the
+  target's loss starts, whatever the target's rank, as the manual release
+  documents, only when the quarantine records that target alone, and before
+  it requests the rebuild; an offer it sees without that release fails the
+  run (decision of 2026-12-08 UTC on ADR-0005 section 8). Of the
   never-events it observes that the rebuild names the requested slave, not
   the master, that the master's and the other slave's claims keep their
   UIDs, and, by the same observation and rules as the Kind step, with a

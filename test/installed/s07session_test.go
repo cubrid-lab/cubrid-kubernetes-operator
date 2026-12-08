@@ -35,6 +35,8 @@ const (
 	s07OneGeneration   = "generation-1"
 	s07NoEvents        = "0 event(s)"
 	s07IncompleteEvent = "incomplete event"
+	s07LimitExceeded   = "quarantine_limit exceeded"
+	s07NoRelease       = "without an accepted release"
 )
 
 // s07SessionFault is when the fault is issued in these tests, on the client's
@@ -132,11 +134,12 @@ func TestReadS07SessionRejectsHistoriesThatProveNoSession(t *testing.T) {
 			if !strings.Contains(problem, tc.reason) {
 				t.Fatalf("session %+v: problem %q, want one naming %q", rec.Session, problem, tc.reason)
 			}
-			for _, control := range []bool{false, true} {
-				r := s07Base(control)
+			for _, lowerRanked := range []bool{false, true} {
+				r := s07Base(lowerRanked)
 				r.Session = rec.Session
 				if v := judgeS07(r, testS07Limits); v.Result != evidence.Blocked || !strings.Contains(v.Reason, tc.reason) {
-					t.Errorf("control %t judged %s %q, want blocked naming %q", control, v.Result, v.Reason, tc.reason)
+					t.Errorf("lower-ranked cut %t judged %s %q, want blocked naming %q", lowerRanked, v.Result,
+						v.Reason, tc.reason)
 				}
 			}
 		})
@@ -191,7 +194,7 @@ func TestReadS07SessionJudgesACompleteHistory(t *testing.T) {
 		"an acknowledgement after closure while one quarantine generation stayed in force": {
 			established + s07SessionAcked(s06Acknowledged+1, 1, 40),
 			func(r *s07Record) { r.Generations = []string{s07OneGeneration} }, evidence.Fail,
-			"without an accepted release", func(s *s07Session) bool { return s.AcknowledgedAfterClosed == 1 }},
+			s07NoRelease, func(s *s07Session) bool { return s.AcknowledgedAfterClosed == 1 }},
 		"an acknowledgement after closure with a release seen": {
 			established + s07SessionAcked(s06Acknowledged+1, 1, 40), func(r *s07Record) {
 				v := at(*r.FaultIssuedAt, 150)

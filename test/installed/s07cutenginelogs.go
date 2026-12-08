@@ -27,7 +27,8 @@ import (
 // -partition-engine-logs is a diagnostic, off by default: it keeps the
 // engine capture of captureS07EngineLogs for the cut-off member only, once
 // while the cut holds and the member's server is registered_and_to_be_active,
-// and again at the end when the cluster settled. In the control case the
+// and again at the end when the cluster settled. In the lower-ranked cut,
+// while it was a control that must not quarantine, the
 // cut-off slave became to-be-active in every VM-lab run and active in only
 // some, and the capture made only when the cluster does not settle could not
 // say why (#115, #126). Nothing here is judged: it changes no verdict, limit

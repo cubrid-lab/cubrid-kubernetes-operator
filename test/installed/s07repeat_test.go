@@ -87,7 +87,7 @@ func TestValidateS07PartitionRepeat(t *testing.T) {
 		"without a partition fault": func(c *HAConfig) {
 			c.Fault, c.PartitionKeepalive, c.PartitionManualRelease = "", 0, false
 		},
-		"the control":          func(c *HAConfig) { c.Fault = FaultPartitionSlaveIsolated },
+		"the lower-ranked cut": func(c *HAConfig) { c.Fault = FaultPartitionSlaveIsolated },
 		"the operator restart": func(c *HAConfig) { c.PartitionOperatorRestart = true },
 	} {
 		c := repeatConfig(t)

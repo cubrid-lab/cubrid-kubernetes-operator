@@ -36,7 +36,9 @@ import (
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/workload"
 )
 
-// -partition-broker-cut is a diagnostic of the control case, off by default.
+// -partition-broker-cut is a diagnostic of the lower-ranked cut, off by
+// default. It was made while that cut was a control that must not
+// quarantine; since the decision of 2026-12-08 UTC the cut must quarantine.
 // In the slave-isolated cut the lower-ranked slave is cut off the master,
 // the other slave and the manager Pod, while the Brokers still reach every
 // member; on the VM lab its server became a second active server about 60 s

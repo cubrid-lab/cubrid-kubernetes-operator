@@ -27,8 +27,9 @@ import (
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
 )
 
-// The tests in this file cover -partition-engine-logs, a diagnostic for the
-// control case of the network partition lane: on the VM lab the cut-off slave
+// The tests in this file cover -partition-engine-logs, a diagnostic first
+// made for the lower-ranked cut of the network partition lane, when that cut
+// was a control that must not quarantine: on the VM lab the cut-off slave
 // reported itself heartbeat master with its server
 // registered_and_to_be_active in every run, and became active in only some of
 // them. The engine's applier state, sockets and HA logs that could say why

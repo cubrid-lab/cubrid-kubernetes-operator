@@ -41,7 +41,7 @@ import (
 )
 
 // The tests in this file cover -partition-broker-cut, a diagnostic of the
-// network partition lane's control case: while a slave ranked below the
+// network partition lane's lower-ranked cut: while a slave ranked below the
 // master is cut off, each read-write Broker Pod is also cut off the original
 // master, both ways, and still reaches the isolated member and the other
 // slave. It asks whether the Brokers then acknowledge writes through the
@@ -158,7 +158,7 @@ func brokerCutRun(t *testing.T, extra ...client.Object) (*haRun, *s07Record, *ne
 			{Peer: netfault.Endpoint{Name: s07TestOperator, Namespace: "operator-system", Pod: testManagerPodName,
 				UID: testManagerPodName, IP: s07TestManagerIP, Port: s07OperatorPort, NoEnter: true},
 				Direction: netfault.Both}}}
-	rec := &s07Record{Variant: s07SlaveIsolated, Control: true, Master: m0, Target: imageIdentity{Pod: m2},
+	rec := &s07Record{Variant: s07SlaveIsolated, Master: m0, Target: imageIdentity{Pod: m2},
 		BrokerCut: &s07BrokerCut{}}
 	return h, rec, members, &ran
 }

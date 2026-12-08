@@ -235,7 +235,7 @@ var registry = scenarioRegistry{
 		labResult("installed-ha-network-partition-master-isolated", "S07/master-isolated",
 			partitionText+" - master cut off from the other members and the Operator"),
 		labResult("installed-ha-network-partition-slave-isolated", "S07/slave-isolated",
-			partitionText+" - lower-ranked slave cut off, a case that must not quarantine"),
+			partitionText+" - slave ranked below the master cut off from the other members and the Operator"),
 		labResult("installed-ha-network-partition-higher-rank-isolated", "S07/higher-rank-isolated",
 			partitionText+" - slave ranked above the master cut off from the other members and the Operator"),
 		labResult(rebuildKey, "S10", rebuildText+" - a slave's claim and Pod replaced on the installed Operator"),

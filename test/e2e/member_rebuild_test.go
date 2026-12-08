@@ -54,15 +54,15 @@ const rebuildMemberAnnotation = "database.cubrid.io/rebuild-member"
 const releaseWriteQuarantineAnnotation = "database.cubrid.io/release-write-quarantine"
 
 // rebuildTarget picks the slave whose storage the rebuild step empties.
-// members are the cluster's members in the order of their ordinals. A member
-// that gives no role while it outranks the only active master (has a lower
-// ordinal) is an unverified member, and the Operator quarantines the
-// read-write path for it (ADR-0005, section 8); a member with an empty data
-// volume never answers, so that quarantine is not released automatically. The
-// first slave ranked below the master is therefore preferred. When every
-// slave outranks the master, the first slave is returned with outranksMaster
-// set, and the step has to release the quarantine as an administrator would.
-// A master that is not among members counts as ranked below every slave.
+// members are the cluster's members in the order of their ordinals. The first
+// slave ranked below the master is preferred; when every slave outranks the
+// master, the first slave is returned with outranksMaster set. Either way the
+// emptied member gives no role, so the Operator quarantines the read-write
+// path for it (ADR-0005 section 8, for any unverified member since the
+// decision of 2026-12-08 UTC); a member with an empty data volume never
+// answers, so that quarantine is not released automatically, and the step
+// releases it as an administrator would. A master that is not among members
+// counts as ranked below every slave.
 func rebuildTarget(master string, slaves, members []string) (member string, outranksMaster bool) {
 	if at := slices.Index(members, master); at >= 0 {
 		for _, m := range members[at+1:] {
@@ -436,12 +436,12 @@ const memberRebuildLimit = 10 * time.Minute
 // cluster's NetworkPolicy admits one member's Instance Manager to another's
 // (#1045).
 //
-// The slave emptied is one ranked below the master when there is one. When
-// the earlier steps left the member with the highest ordinal as master, every
-// slave outranks it, and the emptied slave starts a write quarantine that
-// cannot end by itself (rebuildTarget). The step then releases it with the
-// documented manual release before it writes again; the output and
-// member-rebuild/result.txt say which of the two the run took (#1058).
+// The slave emptied is one ranked below the master when there is one, or
+// else one that outranks it (#1058). Either way the emptied slave starts a
+// write quarantine that cannot end by itself (rebuildTarget), and the step
+// releases it with the documented manual release before it writes again; the
+// output and member-rebuild/result.txt say which slave it emptied and whether
+// it outranks the master.
 //
 // The member's Pod and claim are replaced, and the step leaves the cluster
 // in the common starting state, which the next step verifies. It records the
@@ -482,8 +482,8 @@ func memberRebuildStep(r *haRun) {
 		// step.
 		member, outranksMaster := rebuildTarget(master, slaves, r.members)
 		claim := "data-" + member
-		_, _ = fmt.Fprintf(GinkgoWriter, "rebuilding %s; the master is %s; %s outranks the master and needs "+
-			"a manual release of the write quarantine: %t\n", member, master, member, outranksMaster)
+		_, _ = fmt.Fprintf(GinkgoWriter, "rebuilding %s; the master is %s; %s outranks the master: %t; its "+
+			"write quarantine needs a manual release either way\n", member, master, member, outranksMaster)
 		// readIdentity returns a member's Pod UID and the restart count of
 		// its database container; both empty when it has no Pod.
 		readIdentity := func(m string) (memberIdentity, error) {
@@ -769,102 +769,101 @@ func memberRebuildStep(r *haRun) {
 		}
 
 		releasedGeneration := ""
-		if outranksMaster {
-			// The member outranks the only active master and gives no role,
-			// so the Operator quarantined the read-write path for it
-			// (WriteQuarantinedMemberUnverified), and that quarantine never
-			// ends by itself because a member with an empty data volume never
-			// answers. No rebuild is offered while it is in force. Releasing
-			// it is the administrator's documented path (docs/observability.md,
-			// "Manual release"), and it is safe here: the member's data claim
-			// was replaced by an empty one, so the member holds no database
-			// and no acknowledged write can be lost by the release.
-			By("releasing the write quarantine " + member + " started, as an administrator who replaced its storage")
-			lastSet := ""
-			others := &otherMembersWait{member: member, grace: otherQuarantineGrace}
-			Eventually(func(g Gomega) {
-				c, err := readCluster()
-				g.Expect(err).NotTo(HaveOccurred())
-				if q := c.Status.WriteQuarantine; q != nil {
-					if q.Reason != databasev1alpha1.WriteQuarantinedMemberUnverified {
-						StopTrying(fmt.Sprintf("the write quarantine in force has the reason %s, not %s; "+
-							"this step releases only the quarantine of a member without storage: %s",
-							q.Reason, databasev1alpha1.WriteQuarantinedMemberUnverified, quarantineSummary(q))).Now()
-					}
-					// A manual release accepts, for every member the
-					// quarantine records, that writes only that member
-					// acknowledged may be lost. The step accepts that
-					// without further conditions only for the member whose
-					// storage it replaced, which holds no database. The
-					// master and a second slave answered when the member was
-					// chosen, so the member is never the last resolved
-					// primary. When the other slave missed a role probe while
-					// the member rejoined, the quarantine records it too, and
-					// the step releases it only under the conditions of
-					// waitOthers (#1139).
-					// Only a quarantine that records the member is this step's
-					// to release and to report as its release.
-					if slices.ContainsFunc(q.Members, func(m databasev1alpha1.WriteQuarantineMember) bool {
-						return m.Name == member
-					}) {
-						releasedGeneration = q.GenerationID
-					}
-					waitOthers(g, c, others, "")
-					g.Expect(q.Members).To(HaveLen(1), "the members of %s", quarantineSummary(q))
-					// The release covers the Pod the quarantine records; a
-					// record made before the new Pod existed is revised, with
-					// a new token, once the Operator sees the new Pod.
-					g.Expect(q.Members[0].PodUID).To(Equal(newPodUID), "the quarantine records the new Pod of %s", member)
-					g.Expect(q.ReleaseToken).NotTo(BeEmpty(), "status.writeQuarantine.releaseToken")
-					// The token is new at each revision of the quarantine, so
-					// the current one is read and set again on each attempt.
-					// It is redacted from the test output.
-					redactor.Add(q.ReleaseToken)
-					if q.ReleaseToken != lastSet {
-						_, err := r.kubectl(context.Background(), "annotate", "cubridcluster", r.cluster,
-							releaseWriteQuarantineAnnotation+"="+q.ReleaseToken, "--overwrite")
-						g.Expect(err).NotTo(HaveOccurred())
-						lastSet = q.ReleaseToken
-					}
-					releasedGeneration = q.GenerationID
-					// A refusal is not the end of the step: "no member is an
-					// active master in this observation" is recorded when the
-					// master's role probe also timed out in the Operator's
-					// pass (#1139), and the Operator decides the annotation,
-					// which stays set, again in its next pass. The step keeps
-					// reading until the release is accepted or the window ends.
-					g.Expect(q).To(BeNil(), "status.writeQuarantine: %s", quarantineSummary(q))
+		// The member gives no role beside the only active master, so the
+		// Operator quarantines the read-write path for it whatever its rank
+		// (WriteQuarantinedMemberUnverified, ADR-0005 section 8 since the
+		// decision of 2026-12-08 UTC), and that quarantine never
+		// ends by itself because a member with an empty data volume never
+		// answers. No rebuild is offered while it is in force. Releasing
+		// it is the administrator's documented path (docs/observability.md,
+		// "Manual release"), and it is safe here: the member's data claim
+		// was replaced by an empty one, so the member holds no database
+		// and no acknowledged write can be lost by the release.
+		By("releasing the write quarantine " + member + " started, as an administrator who replaced its storage")
+		lastSet := ""
+		others := &otherMembersWait{member: member, grace: otherQuarantineGrace}
+		Eventually(func(g Gomega) {
+			c, err := readCluster()
+			g.Expect(err).NotTo(HaveOccurred())
+			if q := c.Status.WriteQuarantine; q != nil {
+				if q.Reason != databasev1alpha1.WriteQuarantinedMemberUnverified {
+					StopTrying(fmt.Sprintf("the write quarantine in force has the reason %s, not %s; "+
+						"this step releases only the quarantine of a member without storage: %s",
+						q.Reason, databasev1alpha1.WriteQuarantinedMemberUnverified, quarantineSummary(q))).Now()
 				}
-				g.Expect(releasedGeneration).NotTo(BeEmpty(),
-					"a %s quarantine naming %s", databasev1alpha1.WriteQuarantinedMemberUnverified, member)
-				rel := c.Status.LastWriteQuarantineRelease
-				g.Expect(rel).NotTo(BeNil(), "status.lastWriteQuarantineRelease")
-				g.Expect(rel.GenerationID).To(Equal(releasedGeneration), "the release is of the quarantine for %s", member)
-				g.Expect(rel.Method).To(Equal(databasev1alpha1.WriteQuarantineReleasedManually))
-			}, 5*time.Minute, 3*time.Second).Should(Succeed())
+				// A manual release accepts, for every member the
+				// quarantine records, that writes only that member
+				// acknowledged may be lost. The step accepts that
+				// without further conditions only for the member whose
+				// storage it replaced, which holds no database. The
+				// master and a second slave answered when the member was
+				// chosen, so the member is never the last resolved
+				// primary. When the other slave missed a role probe while
+				// the member rejoined, the quarantine records it too, and
+				// the step releases it only under the conditions of
+				// waitOthers (#1139).
+				// Only a quarantine that records the member is this step's
+				// to release and to report as its release.
+				if slices.ContainsFunc(q.Members, func(m databasev1alpha1.WriteQuarantineMember) bool {
+					return m.Name == member
+				}) {
+					releasedGeneration = q.GenerationID
+				}
+				waitOthers(g, c, others, "")
+				g.Expect(q.Members).To(HaveLen(1), "the members of %s", quarantineSummary(q))
+				// The release covers the Pod the quarantine records; a
+				// record made before the new Pod existed is revised, with
+				// a new token, once the Operator sees the new Pod.
+				g.Expect(q.Members[0].PodUID).To(Equal(newPodUID), "the quarantine records the new Pod of %s", member)
+				g.Expect(q.ReleaseToken).NotTo(BeEmpty(), "status.writeQuarantine.releaseToken")
+				// The token is new at each revision of the quarantine, so
+				// the current one is read and set again on each attempt.
+				// It is redacted from the test output.
+				redactor.Add(q.ReleaseToken)
+				if q.ReleaseToken != lastSet {
+					_, err := r.kubectl(context.Background(), "annotate", "cubridcluster", r.cluster,
+						releaseWriteQuarantineAnnotation+"="+q.ReleaseToken, "--overwrite")
+					g.Expect(err).NotTo(HaveOccurred())
+					lastSet = q.ReleaseToken
+				}
+				releasedGeneration = q.GenerationID
+				// A refusal is not the end of the step: "no member is an
+				// active master in this observation" is recorded when the
+				// master's role probe also timed out in the Operator's
+				// pass (#1139), and the Operator decides the annotation,
+				// which stays set, again in its next pass. The step keeps
+				// reading until the release is accepted or the window ends.
+				g.Expect(q).To(BeNil(), "status.writeQuarantine: %s", quarantineSummary(q))
+			}
+			g.Expect(releasedGeneration).NotTo(BeEmpty(),
+				"a %s quarantine naming %s", databasev1alpha1.WriteQuarantinedMemberUnverified, member)
+			rel := c.Status.LastWriteQuarantineRelease
+			g.Expect(rel).NotTo(BeNil(), "status.lastWriteQuarantineRelease")
+			g.Expect(rel.GenerationID).To(Equal(releasedGeneration), "the release is of the quarantine for %s", member)
+			g.Expect(rel.Method).To(Equal(databasev1alpha1.WriteQuarantineReleasedManually))
+		}, 5*time.Minute, 3*time.Second).Should(Succeed())
 
-			By("waiting for the read-write Brokers to be available again")
-			// The other slave can miss a role probe after the release too,
-			// which starts a new quarantine that records it alone (#1139).
-			// The decision on #1139 does not cover releasing that one, so
-			// waitOthers refuses it and the step fails once it outlasts
-			// otherQuarantineGrace.
-			others = &otherMembersWait{member: member, grace: otherQuarantineGrace}
-			Eventually(func(g Gomega) {
-				c, err := readCluster()
-				g.Expect(err).NotTo(HaveOccurred())
-				waitOthers(g, c, others, "; it started after the release")
-				g.Expect(c.Status.WriteQuarantine).To(BeNil(), "status.writeQuarantine after the release: %s",
-					quarantineSummary(c.Status.WriteQuarantine))
-				out, err := r.kubectlQuiet(context.Background(), "get", "deployment", r.cluster+"-broker-rw",
-					"-o", "jsonpath={.spec.replicas} {.status.updatedReplicas} {.status.availableReplicas}")
-				g.Expect(err).NotTo(HaveOccurred())
-				f := strings.Fields(out)
-				g.Expect(f).To(HaveLen(3), "replicas, updated, available: %q", out)
-				g.Expect(f[0]).NotTo(Equal("0"), "the read-write Brokers are scaled back after the release")
-				g.Expect(f[1:]).To(HaveEach(f[0]), "replicas, updated, available: %q", out)
-			}, 5*time.Minute, 3*time.Second).Should(Succeed())
-		}
+		By("waiting for the read-write Brokers to be available again")
+		// The other slave can miss a role probe after the release too,
+		// which starts a new quarantine that records it alone (#1139).
+		// The decision on #1139 does not cover releasing that one, so
+		// waitOthers refuses it and the step fails once it outlasts
+		// otherQuarantineGrace.
+		others = &otherMembersWait{member: member, grace: otherQuarantineGrace}
+		Eventually(func(g Gomega) {
+			c, err := readCluster()
+			g.Expect(err).NotTo(HaveOccurred())
+			waitOthers(g, c, others, "; it started after the release")
+			g.Expect(c.Status.WriteQuarantine).To(BeNil(), "status.writeQuarantine after the release: %s",
+				quarantineSummary(c.Status.WriteQuarantine))
+			out, err := r.kubectlQuiet(context.Background(), "get", "deployment", r.cluster+"-broker-rw",
+				"-o", "jsonpath={.spec.replicas} {.status.updatedReplicas} {.status.availableReplicas}")
+			g.Expect(err).NotTo(HaveOccurred())
+			f := strings.Fields(out)
+			g.Expect(f).To(HaveLen(3), "replicas, updated, available: %q", out)
+			g.Expect(f[0]).NotTo(Equal("0"), "the read-write Brokers are scaled back after the release")
+			g.Expect(f[1:]).To(HaveEach(f[0]), "replicas, updated, available: %q", out)
+		}, 5*time.Minute, 3*time.Second).Should(Succeed())
 
 		By("writing rows while " + member + " has no database")
 		h, err = r.runWorkload(context.Background(), "CLIENT_ID="+clients+"-during OPS=10")
@@ -1114,10 +1113,8 @@ func memberRebuildStep(r *haRun) {
 		if healthFile != "" {
 			files = append(files, healthFile)
 		}
-		release := "not started, " + member + " is ranked below the master"
-		if outranksMaster {
-			release = "released manually, " + member + " outranks the master (quarantine " + releasedGeneration + ")"
-		}
+		release := fmt.Sprintf("released manually, %s outranks the master: %t (quarantine %s)", member,
+			outranksMaster, releasedGeneration)
 		if len(missedProbeReleases) > 0 {
 			release += "; release requested after a missed role probe: " + strings.Join(missedProbeReleases, "; ")
 		}
@@ -1140,7 +1137,7 @@ func memberRebuildStep(r *haRun) {
 				"offerPublishedAfterLoss":                     offeredAfter.Round(time.Millisecond).String(),
 				"rebuildRequestedToCompleted":                 rebuilt.Round(time.Millisecond).String(),
 				"rebuildRequestedToAllRowsChecked":            allRows.Round(time.Millisecond).String(),
-				"writeQuarantineReleasedManually":             outranksMaster,
+				"writeQuarantineReleasedManually":             releasedGeneration != "",
 				"writeQuarantineReleasesAfterMissedProbe":     missedProbeReleases,
 				"rebuiltMemberApplierFailCount":               failCount,
 				"rowsOnRebuiltMember":                         report.Members[member].Rows,
