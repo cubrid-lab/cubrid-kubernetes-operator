@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
+	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/faults"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/faults/netfault"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/workload"
 )
@@ -449,8 +450,12 @@ func TestS07CutInjectsAndRemovesTheBrokersCut(t *testing.T) {
 		t.Error("confirmed while one Broker's cut was not seen held")
 	}
 	*a.log = nil
+	before := time.Now().UTC()
 	if err := c.Remove(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if at := cut.DropRulesRemovalStartedAt; at == nil || at.Before(before) {
+		t.Errorf("the start of the Brokers' removal is %v, want it taken as the removal started", at)
 	}
 	want := []string{"a removedrops", "b removedrops", membersRemoved, "a remove", "b remove"}
 	got := slices.Clone(*a.log)
@@ -572,6 +577,34 @@ func TestSampleS07BrokerStatus(t *testing.T) {
 	}
 }
 
+// The Broker status read before the cut is optional: when what is left of the
+// preparation's limit cannot hold a read of every Broker, it is skipped and
+// noted, so that the read cannot use up the limit after the cuts were
+// prepared, when the fault's removal would not run. With room, it is read.
+func TestSampleS07BrokerStatusBeforeCutFitsThePreparationLimit(t *testing.T) {
+	h, rec, _, ran := brokerCutRun(t)
+	h.Command = func(ctx context.Context, args ...string) (string, error) {
+		*ran = append(*ran, strings.Join(args, " "))
+		return "", nil
+	}
+	rec.BrokerCut.Brokers = []s07CutBroker{{Pod: s07TestBrokerA}, {Pod: s07TestBrokerB}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*s07BrokerStatusBound-time.Second)
+	defer cancel()
+	h.sampleS07BrokerStatusBeforeCut(ctx, rec)
+	if len(*ran) != 0 || rec.BrokerCut.StatusReads != 0 || !slices.ContainsFunc(rec.Observed,
+		func(s faults.Step) bool { return s.Kind == "broker_status_before_cut_skipped" }) {
+		t.Fatalf("ran %q, %d reads, observed %+v: want the read skipped and noted", *ran,
+			rec.BrokerCut.StatusReads, rec.Observed)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 2*s07BrokerStatusBound+time.Minute)
+	defer cancel()
+	h.sampleS07BrokerStatusBeforeCut(ctx, rec)
+	if len(*ran) != 2 || rec.BrokerCut.StatusReads != 2 {
+		t.Errorf("ran %q, %d reads: want one read per Broker with room for them", *ran, rec.BrokerCut.StatusReads)
+	}
+	h.sampleS07BrokerStatusBeforeCut(context.Background(), &s07Record{})
+}
+
 // s07Write is one insert of history: attempted and answered on the client's
 // clock, which is offset ahead of the run's.
 func s07Write(id, clientID string, attempted time.Time, outcome string) workload.Operation {
@@ -594,14 +627,16 @@ const (
 )
 
 // s07ClassifyFixture is a cut issued at issued, with every Broker's rule in
-// place 5 s later, the rows read 4 minutes in and the cut removed at 5
-// minutes, and the history of S07's clients and LAB01's on a client clock
+// place 5 s later, the rows read 4 minutes in, the removal of the Brokers'
+// rules started at 4 min 32 s, the first seen removed at 4 min 40 s and the
+// cut removed at 5 minutes, and the history of S07's clients and LAB01's on a client clock
 // offset 3 s ahead of the run's.
 func s07ClassifyFixture() (*s07Record, workload.History, time.Duration, time.Time, workload.Operation) {
 	offset := 3 * time.Second
 	issued := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
 	removed, read, inPlace := issued.Add(5*time.Minute), issued.Add(4*time.Minute), issued.Add(5*time.Second)
 	firstRemoved := issued.Add(4*time.Minute + 40*time.Second)
+	removalStarted := issued.Add(4*time.Minute + 32*time.Second)
 	onClient := func(d time.Duration) time.Time { return issued.Add(d + offset) }
 	ops := map[string]workload.Operation{}
 	add := func(id, clientID string, at time.Duration, outcome string) {
@@ -619,6 +654,7 @@ func s07ClassifyFixture() (*s07Record, workload.History, time.Duration, time.Tim
 	add("s07n8-000001", "s07n8", 239*time.Second, workload.Acknowledged)
 	add("s07n9-000001", "s07n9", 20*time.Second, workload.Acknowledged)
 	add("s07n10-000001", "s07n10", 4*time.Minute+50*time.Second, workload.Acknowledged)
+	add("s07n11-000001", "s07n11", 4*time.Minute+35*time.Second, workload.Acknowledged)
 	add("lab-000001", "lab", time.Minute, workload.Acknowledged)
 	reading := workload.Operation{OpID: "s07open-000003", Client: s07OpenClient, Op: workload.OpRead,
 		Outcome: workload.Acknowledged, AttemptedAt: onClient(time.Minute)}
@@ -632,8 +668,8 @@ func s07ClassifyFixture() (*s07Record, workload.History, time.Duration, time.Tim
 		return r
 	}
 	b := &s07BrokerCut{Master: m0, IsolatedMember: m2, DropRulesInPlaceAt: &inPlace,
-		DropRulesFirstRemovedAt: &firstRemoved,
-		RowsDuringCut:           &s07CutRows{At: read, Members: map[string]s07CutMemberRows{m0: {}, m1: {}, m2: {}}},
+		DropRulesFirstRemovedAt: &firstRemoved, DropRulesRemovalStartedAt: &removalStarted,
+		RowsDuringCut: &s07CutRows{At: read, Members: map[string]s07CutMemberRows{m0: {}, m1: {}, m2: {}}},
 		duringRows: map[string][]workload.Row{
 			m0: rows("s07open-000001", s07TestMasterWrite, "s07n7-000001", "s07n8-000001", "s07n9-000001"),
 			m1: rows("s07open-000001", s07TestMasterWrite, "s07n7-000001", "s07n9-000001"),
@@ -667,10 +703,10 @@ func TestClassifyS07BrokerWrites(t *testing.T) {
 	for _, w := range writes {
 		by[w.OpID] = w
 	}
-	if len(writes) != 12 || slices.ContainsFunc(writes, func(w s07BrokerWrite) bool {
+	if len(writes) != 13 || slices.ContainsFunc(writes, func(w s07BrokerWrite) bool {
 		return w.Client == "lab" || w.OpID == reading.OpID
 	}) {
-		t.Fatalf("writes %+v: want the 12 inserts of S07's clients only", writes)
+		t.Fatalf("writes %+v: want the 13 inserts of S07's clients only", writes)
 	}
 	for id, want := range map[string]struct{ outcome, phase, servedBy string }{
 		"s07open-000001":     {workload.Acknowledged, s07BeforeFault, "not attributed: " + s07BeforeFault},
@@ -686,6 +722,10 @@ func TestClassifyS07BrokerWrites(t *testing.T) {
 		"s07n9-000001":       {workload.Acknowledged, s07WhileCut, s07ExpectOnEvery},
 		"s07n10-000001": {workload.Acknowledged, s07AfterBrokerRemoval,
 			"not attributed: " + s07AfterBrokerRemoval},
+		// Attempted after the removal started and before its read-back
+		// showed a rule gone: the rule may already have stopped dropping.
+		"s07n11-000001": {workload.Acknowledged, s07DuringBrokerRemoval,
+			"not attributed: " + s07DuringBrokerRemoval},
 	} {
 		w := by[id]
 		if w.Outcome != want.outcome || w.Phase != want.phase || w.ServedBy != want.servedBy {
@@ -721,6 +761,7 @@ func TestClassifyS07BrokerWrites(t *testing.T) {
 		"acknowledged, " + s07ExpectAnsweredAfterRead:        2,
 		"acknowledged, " + s07BeforeBrokerCut:                1,
 		"acknowledged, " + s07AfterBrokerRemoval:             1,
+		"acknowledged, " + s07DuringBrokerRemoval:            1,
 		"acknowledged, missing on " + m0 + " after recovery": 4,
 		"acknowledged, missing on " + m1 + " after recovery": 4,
 		"acknowledged, missing on " + m2 + " after recovery": 4,
@@ -755,6 +796,19 @@ func TestClassifyS07BrokerWritesWithoutEveryReading(t *testing.T) {
 	if _, served := s07ServedBy(b, by[s07TestIsolatedWrite]); !strings.HasPrefix(served, "undetermined: "+m1) {
 		t.Errorf("a member not read: %q", served)
 	}
+	// Without the start of the run's removal, or with a removal made when the
+	// run's context ended, which records none, no write after the rules were
+	// in place counts as made while the cut held.
+	started := b.DropRulesRemovalStartedAt
+	b.DropRulesRemovalStartedAt = nil
+	if w := by["s07n7-000001"]; s07WritePhase(rec, w.AttemptedAt) != s07BrokerRemovalStartUnseen {
+		t.Errorf("without a start of the removal, phase %q", s07WritePhase(rec, w.AttemptedAt))
+	}
+	b.DropRulesRemovalStartedAt, b.RemovedOnEnd = started, true
+	if w := by["s07n7-000001"]; s07WritePhase(rec, w.AttemptedAt) != s07BrokerRemovalStartUnseen {
+		t.Errorf("with a removal on the run's end, phase %q", s07WritePhase(rec, w.AttemptedAt))
+	}
+	b.RemovedOnEnd = false
 	b.DropRulesFirstRemovedAt = nil
 	if w := by["s07n7-000001"]; s07WritePhase(rec, w.AttemptedAt) != s07BrokerRemovalUnseen {
 		t.Errorf("without a removal time of the Brokers' rules, phase %q", s07WritePhase(rec, w.AttemptedAt))

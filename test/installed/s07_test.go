@@ -368,6 +368,57 @@ func s07ClosedAfter(d time.Duration) func(*s07Record) {
 	}
 }
 
+// The 60-second bound of the lower-ranked cut judges the closure from when
+// the reads that saw the path closed returned, not from when the observation
+// that made them began: an observation that began 50 s after the cut, whose
+// Pod read returned later than 58 s after it, proves no closure earlier than
+// 60 s with the 2 s allowance for kube-proxy. Reads that return well within
+// the bound still pass it.
+func TestS07LowerRankClosureCountsFromTheReadsThatSawIt(t *testing.T) {
+	for name, tc := range map[string]struct {
+		podRead, sinceCut time.Duration
+		broken            string
+	}{
+		"reads that returned after the bound fail": {200 * time.Millisecond,
+			s07LowerRankClosureBound - s07ProbeSlack - 100*time.Millisecond, "not earlier than 1m0s after the cut"},
+		"reads that returned within the bound pass": {0, 50 * time.Second, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := restartConfig(t)
+			slow := interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
+				opts ...client.ListOption) error {
+				if _, pods := list.(*corev1.PodList); pods {
+					time.Sleep(tc.podRead)
+				}
+				return c.List(ctx, list, opts...)
+			}}
+			c := testClient(t, cfg.Config, slow, &databasev1alpha1.CubridCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: haClusterName, Namespace: cfg.Namespace}})
+			h := &haRun{Runner: &Runner{Client: c}, cfg: cfg, redactor: evidence.NewRedactor()}
+			rec := s07Base(true)
+			rec.Path, rec.RWPodsGoneAt, rec.RWEndpointsEmptyAt = nil, nil, nil
+			issued := time.Now().UTC().Add(-tc.sinceCut)
+			rec.FaultIssuedAt = &issued
+			h.observeS07Path(t.Context(), rec, issued.Add(50*time.Second), true, true)
+			if rec.RWPodsGoneAt == nil || rec.RWEndpointsEmptyAt == nil {
+				t.Fatal("the path was not seen closed")
+			}
+			if broken := s07LowerRankBroken(rec); tc.broken == "" && broken != "" ||
+				!strings.Contains(broken, tc.broken) {
+				t.Errorf("s07LowerRankBroken() = %q, want %q", broken, tc.broken)
+			}
+			within, err := time.ParseDuration(s07Measurements(rec)[s07PathClosedWithin].(string))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if late := within >= s07LowerRankClosureBound; late != (tc.broken != "") {
+				t.Errorf("%s = %s, want it to show the closure %s the bound", s07PathClosedWithin, within,
+					map[bool]string{true: "beyond", false: "within"}[tc.broken != ""])
+			}
+		})
+	}
+}
+
 func TestJudgeS07(t *testing.T) {
 	mu := string(databasev1alpha1.WriteQuarantinedMemberUnverified)
 	tests := map[string]struct {

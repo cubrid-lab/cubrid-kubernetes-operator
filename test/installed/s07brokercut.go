@@ -169,8 +169,27 @@ func (h *haRun) beforeS07Cut(ctx context.Context, rec *s07Record, cut *s07Cut) e
 	if err := rec.BrokerCut.prepare(ctx, rec, cut.dropper()); err != nil {
 		return err
 	}
-	h.sampleS07BrokerStatus(ctx, rec, time.Now().UTC())
+	h.sampleS07BrokerStatusBeforeCut(ctx, rec)
 	return nil
+}
+
+// sampleS07BrokerStatusBeforeCut reads Broker status once before the fault,
+// only when every Broker's read fits in what is left of ctx: the reading is
+// optional, and a step that ran out its limit after the cuts were prepared
+// would leave them in place without the fault's removal (faults.Run removes
+// nothing when its Before step fails). A skipped reading is noted.
+func (h *haRun) sampleS07BrokerStatusBeforeCut(ctx context.Context, rec *s07Record) {
+	b := rec.BrokerCut
+	if b == nil {
+		return
+	}
+	need := time.Duration(len(b.Brokers)) * s07BrokerStatusBound
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= need {
+		rec.note("broker_status_before_cut_skipped", fmt.Sprintf("%s left of the preparation's limit, "+
+			"%s needed", time.Until(deadline).Round(time.Millisecond), need))
+		return
+	}
+	h.sampleS07BrokerStatus(ctx, rec, time.Now().UTC())
 }
 
 // s07CutBroker is a read-write Broker Pod the run cut off the original
@@ -230,11 +249,12 @@ type s07BrokerWrite struct {
 	// Phase places the attempt, on the run's clock: before the fault was
 	// issued (faultIssuedAt); after it but before every Broker's drop rule was
 	// in place (DropRulesInPlaceAt), or with no such time recorded; while the
-	// cut held, until the first Broker's drop rule was removed
-	// (DropRulesFirstRemovedAt); after that removal, or with no removal time
-	// recorded; or after the whole removal was seen complete (faultRemovedAt).
-	// Outside "while the cut held" a Broker may have reached the original
-	// master.
+	// cut held, until the run started removing the Brokers' drop rules
+	// (DropRulesRemovalStartedAt); during that removal, until the first
+	// Broker's drop rule was seen removed (DropRulesFirstRemovedAt); after
+	// that, or with no removal or removal start time recorded; or after the
+	// whole removal was seen complete (faultRemovedAt). Outside "while the
+	// cut held" a Broker may have reached the original master.
 	Phase               string `json:"phase"`
 	AfterPathSeenClosed bool   `json:"afterPathSeenClosed,omitempty"`
 	// OnMembersDuringCut is nil when the rows were not read while the cut
@@ -259,6 +279,14 @@ const (
 	s07AfterBrokerRemoval  = "after the first Broker's drop rule was removed"
 	s07BrokerRemovalUnseen = "after every Broker's drop rule was in place, with no time at which the first was removed"
 	s07BrokerCutUnseen     = "after the fault was issued, with no time at which every Broker's drop rule was in place"
+	// A removal command returns, and its rules are read back, after the rule
+	// stopped dropping: from the start of the removal until the first rule
+	// was seen removed, whether a Broker could reach the original master is
+	// not known.
+	s07DuringBrokerRemoval = "after the removal of the Brokers' drop rules started, before the first was seen " +
+		"removed"
+	s07BrokerRemovalStartUnseen = "after every Broker's drop rule was in place, with no time at which the run " +
+		"started removing them"
 )
 
 // s07BrokerCut is, with -partition-broker-cut, the cut of each read-write
@@ -292,8 +320,14 @@ type s07BrokerCut struct {
 	// drop rule, until which a write counts as made while the cut held; nil
 	// when a rule recorded no removal.
 	DropRulesFirstRemovedAt *time.Time `json:"dropRulesFirstRemovedAt,omitempty"`
-	RemoveError             string     `json:"removeError,omitempty"`
-	GoneAtRemoval           []string   `json:"brokerPodsGoneAtRemoval,omitempty"`
+	// DropRulesRemovalStartedAt is when the run's removal of the fault
+	// started to take the Brokers' drop rules away, before the first removal
+	// command: a write from then on no longer counts as made while the cut
+	// held. nil when that removal did not start; the removal when the run's
+	// context ended (RemovedOnEnd) records no start.
+	DropRulesRemovalStartedAt *time.Time `json:"dropRulesRemovalStartedAt,omitempty"`
+	RemoveError               string     `json:"removeError,omitempty"`
+	GoneAtRemoval             []string   `json:"brokerPodsGoneAtRemoval,omitempty"`
 	// HeldAtHoldEnd is what the confirmation of the Brokers' cut at the end
 	// of the hold found; it never ends the hold.
 	HeldAtHoldEnd string `json:"heldAtHoldEnd,omitempty"`
@@ -790,7 +824,8 @@ func classifyS07BrokerWrites(rec *s07Record, history workload.History, offset ti
 		w.OnMembersDuringCut, w.ServedBy = s07ServedBy(b, w)
 		s07AfterRecovery(b, &w)
 		if w.Phase == s07BeforeBrokerCut || w.Phase == s07BrokerCutUnseen || w.Phase == s07AfterBrokerRemoval ||
-			w.Phase == s07BrokerRemovalUnseen {
+			w.Phase == s07BrokerRemovalUnseen || w.Phase == s07DuringBrokerRemoval ||
+			w.Phase == s07BrokerRemovalStartUnseen {
 			summary[w.Outcome+", "+w.Phase]++
 		}
 		if w.Phase == s07WhileCut {
@@ -811,12 +846,17 @@ func classifyS07BrokerWrites(rec *s07Record, history workload.History, offset ti
 
 // s07WritePhase places an attempt, on the run's clock, against the fault.
 // The cut holds, for a write, only from the moment every Broker's drop rule
-// was in place until the first was removed: outside that a Broker may have
-// reached the original master. The end of the whole removal (faultRemovedAt)
-// comes after the probes that follow the rules' removal, so it is no end of
-// the cut.
+// was in place until the run started removing them: outside that a Broker
+// may have reached the original master. A rule's removal time is taken once
+// the rules were read back, after it stopped dropping, so it is no end of the
+// cut; nor is the end of the whole removal (faultRemovedAt), which comes
+// after the probes that follow the rules' removal. A removal made when the
+// run's context ended has no start time, so then no write counts as made
+// while the cut held after the rules were in place.
 func s07WritePhase(rec *s07Record, at time.Time) string {
-	inPlace, firstRemoved := rec.BrokerCut.DropRulesInPlaceAt, rec.BrokerCut.DropRulesFirstRemovedAt
+	b := rec.BrokerCut
+	inPlace, firstRemoved, started := b.DropRulesInPlaceAt, b.DropRulesFirstRemovedAt, b.DropRulesRemovalStartedAt
+	onEnd := b.RemovedOnEnd || len(b.RemoveOnEndErrors) > 0 || len(b.GoneAtRunEnd) > 0
 	switch {
 	case rec.FaultIssuedAt == nil || at.Before(*rec.FaultIssuedAt):
 		return s07BeforeFault
@@ -830,6 +870,10 @@ func s07WritePhase(rec *s07Record, at time.Time) string {
 		return s07BrokerRemovalUnseen
 	case !at.Before(*firstRemoved):
 		return s07AfterBrokerRemoval
+	case started == nil || onEnd:
+		return s07BrokerRemovalStartUnseen
+	case !at.Before(*started):
+		return s07DuringBrokerRemoval
 	}
 	return s07WhileCut
 }

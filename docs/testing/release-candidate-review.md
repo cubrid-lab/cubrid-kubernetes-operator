@@ -334,8 +334,9 @@ into the bundles. The rules, failing closed:
   record written before S03 stopped being judged by it; `failover_limit`
   for S04, `quarantine_limit` for S07 `master-isolated` and
   `higher-rank-isolated`; none for S07 `slave-isolated`, which since the
-  decision of 2026-12-08 UTC on ADR-0005 section 8 must close its path
-  within `quarantine_limit`, so the marker on it is No-Go) and reads
+  decision of 2026-12-08 UTC on ADR-0005 section 8 must stop new-connection
+  writes within `quarantine_limit` and have its path seen closed earlier than
+  60 s after the cut, so the marker on it is No-Go) and reads
   `<measured> > <limit>`
   with the recorded limit and a measured value over it, that measured
   value equals, to the millisecond the runners round to, the measurement

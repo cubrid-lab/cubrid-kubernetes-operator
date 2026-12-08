@@ -19,6 +19,7 @@ package installed
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -77,7 +78,7 @@ func (c *s07CutEngineLogs) start() {
 	sweep := c.rec.Sweeps[len(c.rec.Sweeps)-1]
 	pod := c.rec.Target.Pod
 	state := sweep.States[pod]
-	if !strings.Contains(state, "registered_and_to_be_active") {
+	if !s07ServerToBeActive(state) {
 		return
 	}
 	reason := fmt.Sprintf("the sweep at %s, while the cut held, read the cut-off member %s as %s",
@@ -113,11 +114,45 @@ func (c *s07CutEngineLogs) wait() {
 		return
 	}
 	if logs == nil {
-		c.rec.CutEngineLogsNotTaken = "no sweep while the cut held read the cut-off member " + c.rec.Target.Pod +
+		pod := c.rec.Target.Pod
+		if i := slices.IndexFunc(c.rec.Sweeps, func(s s07Sweep) bool {
+			return slices.Contains(s.Unreachable, pod) && s07ServerToBeActive(s.States[pod])
+		}); i >= 0 {
+			// The check that made the sweep ended before it could start the
+			// capture, as when its limit passed during the later reads.
+			c.rec.CutEngineLogsNotTaken = fmt.Sprintf("the sweep at %s, while the cut held, read the cut-off "+
+				"member %s as %s, but the check that made it ended before the capture could start",
+				c.rec.Sweeps[i].T.Format(time.RFC3339), pod, c.rec.Sweeps[i].States[pod])
+			return
+		}
+		c.rec.CutEngineLogsNotTaken = "no sweep while the cut held read the cut-off member " + pod +
 			" with its server registered_and_to_be_active"
 		return
 	}
 	c.rec.CutEngineLogs = logs
+	if end := c.rec.HoldEndedAt; end != nil && !logs.At.Before(*end) {
+		// Started by the check that ended the hold, the capture may have read
+		// nothing before the cut was removed.
+		c.rec.CutEngineLogsAfterHold = fmt.Sprintf("the capture started at %s, after the hold ended at %s: "+
+			"the cut may have been removed before any of its readings, which then show no state during the cut",
+			logs.At.Format(time.RFC3339Nano), end.Format(time.RFC3339Nano))
+	}
+}
+
+// s07ServerToBeActive reports whether a member's state, as heartbeatState
+// gives it, names the member's own node state with a server
+// registered_and_to_be_active among its servers. An answer without the
+// member's node line, or one that could not be read, does not count, whatever
+// its text quotes.
+func s07ServerToBeActive(state string) bool {
+	if strings.HasPrefix(state, "no node state: ") || strings.HasPrefix(state, "unread: ") {
+		return false
+	}
+	_, servers, ok := strings.Cut(state, " (server ")
+	if !ok {
+		return false
+	}
+	return slices.Contains(strings.Split(strings.TrimSuffix(servers, ")"), ", "), "registered_and_to_be_active")
 }
 
 // captureS07SettledEngineLogs keeps, with -partition-engine-logs, the

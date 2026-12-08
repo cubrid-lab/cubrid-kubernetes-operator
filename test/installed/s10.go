@@ -98,9 +98,13 @@ var (
 	// wait, so that the wait never ends before the limit could judge it.
 	s10RebuildMargin = 5 * time.Minute
 	// s10OtherMembersGrace is how long, without a break, the run waits while
-	// the write quarantine records a member beside the target, as after a
-	// missed role probe of the other slave, before S10 is blocked. It is the
-	// grace the Kind rebuild step gives (otherQuarantineGrace).
+	// the write quarantine in force records a member beside the target, as
+	// after a missed role probe of the other slave, before S10 is blocked. It
+	// is the grace the Kind rebuild step gives (otherQuarantineGrace). The
+	// Operator keeps a recorded member until the quarantine is released, even
+	// after that member answers again, so the wait ends blocked unless the
+	// quarantine in force comes to record the target alone, as a new
+	// quarantine after another party's release would.
 	s10OtherMembersGrace = 90 * time.Second
 )
 
@@ -205,8 +209,11 @@ type s10Record struct {
 	// ListingNotKept is why the listing of the new volume could not be
 	// written to the evidence, when it could not.
 	ListingNotKept string `json:"newVolumeListingNotKept,omitempty"`
-	// ReleasedQuarantine is the generation of the write quarantine the run
-	// released manually, when it released one.
+	// ReleaseRequested is the generation of the write quarantine whose
+	// release token the run set, and ReleasedQuarantine that generation once
+	// status.lastWriteQuarantineRelease recorded the run's own manual release
+	// of it (s10Released); a release the Operator refused leaves it empty.
+	ReleaseRequested   string      `json:"releaseRequested,omitempty"`
 	ReleasedQuarantine string      `json:"releasedQuarantine,omitempty"`
 	Offer              *s10Offer   `json:"offer,omitempty"`
 	OfferedAt          *time.Time  `json:"offeredAt,omitempty"`
@@ -787,9 +794,10 @@ func (h *haRun) s10ListNewVolume(ctx context.Context, member string) (verdict, n
 // target alone: its claim was replaced by an empty one, so it holds no write
 // to lose. A quarantine is therefore released only when it records exactly
 // one member, the target, with the target's new Pod UID; a quarantine that
-// records any other member is not released: the run waits, as after a missed
-// role probe the next probe may answer, and S10 is blocked once it has recorded
-// another member for s10OtherMembersGrace without a break. A quarantine with
+// records any other member, as after a missed role probe of the other slave,
+// is not released: the Operator keeps that member recorded until a release,
+// and S10 is blocked once a quarantine recording another member has been in
+// force for s10OtherMembersGrace without a break. A quarantine with
 // another reason is not released and S10 is blocked at once. s10Start needs one master and two answering slaves, so the
 // target is never the last resolved primary. An offer whose source is not the
 // master is an s10Wrong.
@@ -815,15 +823,18 @@ func (h *haRun) s10WaitOffer(ctx context.Context, rec *s10Record) (string, error
 			if err != nil {
 				return "", err
 			}
-		case rec.ReleasedQuarantine != "" && !s10Released(cluster, rec.ReleasedQuarantine):
-			unmet = "status.lastWriteQuarantineRelease does not record the manual release of " +
-				rec.ReleasedQuarantine
+		case rec.ReleaseRequested != "" && !s10Released(cluster, rec):
+			unmet = "status.lastWriteQuarantineRelease does not record the run's manual release of " +
+				rec.ReleaseRequested + " naming " + rec.Member + " alone"
 		default:
+			rec.ReleasedQuarantine = rec.ReleaseRequested
 			i := slices.IndexFunc(cluster.Status.MemberRebuildOffers, func(o databasev1alpha1.MemberRebuildOffer) bool {
 				return o.Member == rec.Member && o.ClaimUID == rec.NewClaim.UID && o.Token != ""
 			})
 			if rec.ReleasedQuarantine == "" {
-				offeredUnreleased = i >= 0
+				// An offer seen once stays seen until a quarantine of the
+				// target withdraws it, also across reads without one.
+				offeredUnreleased = offeredUnreleased || i >= 0
 				unmet = "no write quarantine of " + rec.Member + " was released yet, and no rebuild is requested " +
 					"before that release"
 				break
@@ -871,9 +882,9 @@ func (h *haRun) s10WaitOffer(ctx context.Context, rec *s10Record) (string, error
 // for s10WaitOffer: it releases q when it records the target alone with its
 // new Pod and a release token, setting the annotation again only for a new
 // token. It returns what does not hold yet, and whether q records a member
-// beside the target. A member beside the target may be recorded for a missed
-// role probe that the next probe answers, so the run then waits, releases
-// nothing, and returns an error once q has recorded another member for
+// beside the target. A member beside the target, recorded after a missed role
+// probe, stays recorded until a release, so the run then releases nothing and
+// returns an error once a quarantine has recorded another member for
 // s10OtherMembersGrace since *othersSince without a break. Another reason is
 // an error at once.
 func (h *haRun) s10ReleaseQuarantine(ctx context.Context, rec *s10Record, q *databasev1alpha1.WriteQuarantine,
@@ -912,7 +923,7 @@ func (h *haRun) s10ReleaseQuarantine(ctx context.Context, rec *s10Record, q *dat
 		}
 		rec.releaseToken = q.ReleaseToken
 	}
-	rec.ReleasedQuarantine = q.GenerationID
+	rec.ReleaseRequested = q.GenerationID
 	return unmet, false, nil
 }
 
@@ -961,11 +972,17 @@ func (h *haRun) removeS10ReleaseToken(ctx context.Context, rec *s10Record) {
 	rec.ReleaseTokenRemovedAt = &now
 }
 
-// s10Released reports whether the cluster records the manual release of the
-// quarantine generation.
-func s10Released(cluster *databasev1alpha1.CubridCluster, generation string) bool {
+// s10Released reports whether the cluster records the run's own manual
+// release of rec.ReleaseRequested: under the last token the run set, and
+// recording the target alone with its new Pod. A release under another token
+// of the same generation, as an administrator's after the Operator recorded
+// another member beside the target, is not the run's.
+func s10Released(cluster *databasev1alpha1.CubridCluster, rec *s10Record) bool {
 	rel := cluster.Status.LastWriteQuarantineRelease
-	return rel != nil && rel.GenerationID == generation && rel.Method == databasev1alpha1.WriteQuarantineReleasedManually
+	return rel != nil && rel.GenerationID == rec.ReleaseRequested &&
+		rel.Method == databasev1alpha1.WriteQuarantineReleasedManually && rec.releaseToken != "" &&
+		rel.ReleaseToken == rec.releaseToken && len(rel.Members) == 1 && rel.Members[0].Name == rec.Member &&
+		rel.Members[0].PodUID == rec.NewPodUID
 }
 
 // s10BrokersBack reports whether the read-write Brokers are scaled back and

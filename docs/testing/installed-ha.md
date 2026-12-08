@@ -1917,8 +1917,12 @@ With the option, the run:
    reading records when it started; compare with `faultRemovedAt`). The
    files are under `S07/<variant>/engine-logs-during-cut/<member>/`, the
    record under `cutEngineLogs` with `reason` naming the sweep that started
-   it. When no sweep during the cut read the member that way,
-   `cutEngineLogsNotTaken` says so;
+   it. A capture that began after the hold ended (`cutEngineLogsAfterHold`)
+   may hold no reading made during the cut. When no sweep during the cut
+   read the member's own server `registered_and_to_be_active` (a server
+   line without the member's node state does not count),
+   `cutEngineLogsNotTaken` says so, and it names the sweep when one did but
+   its check ended before the capture could start;
 2. when the cluster settled, reads the same capture of the cut-off member
    again after the data check and the health window, under
    `S07/<variant>/engine-logs/<member>/`, recorded as `settledEngineLogs`.
@@ -2023,13 +2027,21 @@ What the run records, beside the variant's own evidence:
   but before every Broker's drop rule was in place (`dropRulesInPlaceAt`,
   the latest install time of any Broker's rule), when a Broker may still
   have reached the original master; while the cut held, from that time
-  until the first Broker's drop rule was removed (`dropRulesFirstRemovedAt`,
-  the earliest removal time of any Broker's rule); after that removal, when
-  a Broker may have reached the original master again, although the rest of
-  the removal (its probes and counting rules) was still running; or after
-  the whole removal was seen complete. When a rule recorded no install or no
-  removal time, the writes after the fault's issue get a phase that says so,
-  never "while the cut held". It also says whether it was
+  until the removal of the Brokers' drop rules started
+  (`dropRulesRemovalStartedAt`, taken before the first removal command);
+  during that removal, until the first Broker's drop rule was seen removed
+  (`dropRulesFirstRemovedAt`, the earliest removal time of any Broker's
+  rule, taken only after the rules were read back), when whether a Broker
+  still could not reach the original master is not known; after that
+  removal, when a Broker may have reached the original master again,
+  although the rest of the removal (its probes and counting rules) was
+  still running; or after the whole removal was seen complete. When a rule
+  recorded no install or no removal time, or the removal started when the
+  run ended without a start time, the writes after the fault's issue get a
+  phase that says so, never "while the cut held". A Broker Pod deleted
+  during the hold, as by the quarantine, takes its rules with it and
+  records no removal time, so then no write is attributed, including those
+  of the interval before it was gone. It also says whether it was
   attempted after the run saw the `-rw` path closed by a quarantine
   (`pathSeenClosedAt`), the members its row was on while the cut held, and,
   when the data check ran, the members its row is on after recovery, the
@@ -2051,7 +2063,11 @@ What the run records, beside the variant's own evidence:
   acknowledged ones missing or diverged after recovery. The measurement
   `brokerCutWrites` repeats `summary`.
 
-What it cannot answer: the rows are read once, at the end of the hold, so a
+What it cannot answer: each status reading runs between the run's
+observations of the `-rw` path, one Broker after the other within 10 seconds
+each, so it can delay the observation that sees the path closed and the
+closure it reports (`rwPathClosedWithin`) can come later than the actual
+closure; the rows are read once, at the end of the hold, so a
 write attempted after that read has no serving member; which CAS process
 served a given session is not recorded, only each Broker's status output;
 the Brokers run with the Operator's configuration and the engine's
@@ -2454,8 +2470,11 @@ values, from the second cut's issue and its `repeat/cut.json`, are
 `targetClaimedActiveMasterWithin`, `quarantineSeenWithin` (detection),
 `rwScaledDownWithin` (Broker scale-down), `rwPodsGoneWithin` (actual Pod
 termination), `rwEndpointsEmptyWithin`, `rwPathClosedWithin` (the later of
-the two, plus the two seconds allowed for kube-proxy: when the run counts
-the path as closed, which the 60-second bound of `slave-isolated` judges),
+the two, each taken when the read that saw it returned, recorded as
+`rwPodsGoneReadAt` and `rwEndpointsEmptyReadAt`, not when the observation
+that made it began, plus the two seconds allowed for kube-proxy: when the
+run counts the path as proven closed, which the 60-second bound of
+`slave-isolated` judges),
 `newConnectionsStoppedWithin` (SQL
 interruption for new connections), `releaseSeenWithin`, `rwReopenedWithin`;
 `quarantineStartTime`, `enforcedTime` and `releaseTime` as status gives them,
@@ -2754,10 +2773,12 @@ What the run does:
    then needs `status.lastWriteQuarantineRelease` to record that generation
    as released manually, and the read-write Brokers available again. A
    quarantine that records any other member is not released: as the Kind
-   rebuild step does, the run waits in case the other member was recorded
-   for a missed role probe that the next probe answers, and S10 is blocked
-   once the quarantine has recorded another member for 90 seconds without a
-   break. A quarantine with another reason is not released, and S10 is
+   rebuild step does, the run waits 90 seconds without a break while a
+   quarantine records another member, as after a missed role probe of the
+   other slave, and S10 is then blocked. The Operator keeps a recorded
+   member until the quarantine is released, even once that member answers
+   again, so the wait ends blocked unless a quarantine recording the target
+   alone takes its place. A quarantine with another reason is not released, and S10 is
    blocked at once. When S10 ends with a token the run set
    still in the release annotation, unconsumed, the run removes it with a
    JSON patch that tests the cluster's UID and the value, as S07 does, so
@@ -2770,7 +2791,15 @@ What the run does:
    end of the wait without a quarantine of the target that the run released
    (`writeQuarantineReleasedManually` is then `false`). An offer seen before
    a quarantine of the target started does not count: that quarantine
-   withdrew it. No offer blocks it.
+   withdrew it; an offer seen once stays counted when later reads show
+   neither the offer nor a quarantine. No offer blocks it. The release of
+   step 4 counts only when `status.lastWriteQuarantineRelease` records it
+   under the token the run set and names the target alone with its new Pod;
+   a release under another token of the same quarantine, such as an
+   administrator's release of a revision that records another member, is
+   not the run's, and S10 is then blocked. `releaseRequested` in the record
+   names the quarantine whose token the run set, and `releasedQuarantine`
+   only one whose release the Operator recorded that way.
 6. A client, `s10rb`, starts writing through `<cluster>-rw` in the
    background, and the run sets `database.cubrid.io/rebuild-member` to
    `<member>:<token>` (with `:<source>` for an offer with `formerPrimary`)

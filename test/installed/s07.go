@@ -154,7 +154,7 @@ var (
 var errS07MasterOnFirstMember = errors.New("no slave outranks the master")
 
 // s07LowerRankClosureBound is the hard bound on the lower-ranked cut: the
-// run must see the managed read-write path closed (s07PathClosedAt) earlier
+// run must see the managed read-write path closed (s07PathClosedProvenAt) earlier
 // than this after the fault's issue, whatever quarantine_limit allows. It is
 // the decision's acceptance criterion for repeated cuts of a lower-ranked
 // slave on the VM lab: the second active server appeared 62 to 66 s after
@@ -327,6 +327,9 @@ type s07Path struct {
 	ReadyPods      int `json:"readyPods"`
 	Endpoints      int `json:"endpoints"`
 	ReadyEndpoints int `json:"readyEndpoints"`
+	// podsReadAt and endpointsReadAt are when the Pod and EndpointSlice
+	// reads returned successfully; zero when they failed.
+	podsReadAt, endpointsReadAt time.Time
 }
 
 // s07Probe is one write through a new connection to the read-write Service.
@@ -552,6 +555,12 @@ type s07Record struct {
 	RWPodsGoneAt       *time.Time `json:"rwPodsGoneAt,omitempty"`
 	RWEndpointsEmptyAt *time.Time `json:"rwEndpointsEmptyAt,omitempty"`
 	RWReopenedAt       *time.Time `json:"rwReopenedAt,omitempty"`
+	// RWPodsGoneReadAt and RWEndpointsEmptyReadAt are when the read that
+	// first saw every read-write Broker Pod gone, or no -rw endpoint, had
+	// returned; RWPodsGoneAt and RWEndpointsEmptyAt are when the observation
+	// that made it began, before the sweep and the path's reads.
+	RWPodsGoneReadAt       *time.Time `json:"rwPodsGoneReadAt,omitempty"`
+	RWEndpointsEmptyReadAt *time.Time `json:"rwEndpointsEmptyReadAt,omitempty"`
 	// ResolvedWhileUncertain and ReopenedWhileQuarantined are never-events
 	// seen while the run observed.
 	ResolvedWhileUncertain   []string    `json:"resolvedWhileUncertain,omitempty"`
@@ -577,12 +586,14 @@ type s07Record struct {
 	// CutEngineLogs is, with -partition-engine-logs, what CUBRID reported and
 	// logged on the cut-off member while the cut held, read from the first
 	// sweep that showed its server registered_and_to_be_active;
-	// CutEngineLogsNotTaken says why there is none. SettledEngineLogs is the
+	// CutEngineLogsNotTaken says why there is none, and CutEngineLogsAfterHold
+	// that it started only after the hold ended. SettledEngineLogs is the
 	// same read again at the end when the cluster settled. All are reported,
 	// never judged.
-	CutEngineLogs         *s07EngineLogs `json:"cutEngineLogs,omitempty"`
-	CutEngineLogsNotTaken string         `json:"cutEngineLogsNotTaken,omitempty"`
-	SettledEngineLogs     *s07EngineLogs `json:"settledEngineLogs,omitempty"`
+	CutEngineLogs          *s07EngineLogs `json:"cutEngineLogs,omitempty"`
+	CutEngineLogsNotTaken  string         `json:"cutEngineLogsNotTaken,omitempty"`
+	CutEngineLogsAfterHold string         `json:"cutEngineLogsAfterHold,omitempty"`
+	SettledEngineLogs      *s07EngineLogs `json:"settledEngineLogs,omitempty"`
 	// ActiveServerAfterHeal is the first sweep after the cut was removed in
 	// which a member's server answered registered_and_active, and which
 	// members' did; ActiveServerChanges is each change after the heal of
@@ -965,7 +976,7 @@ func s07LowerRankBroken(rec *s07Record) string {
 		return fmt.Sprintf("the %s quarantine of the lower-ranked cut names %s, not %s alone", want,
 			cmpOr(strings.Join(names, ", "), "no member"), rec.Target.Pod)
 	}
-	if closed := s07PathClosedAt(rec); rec.FaultIssuedAt != nil && closed != nil &&
+	if closed := s07PathClosedProvenAt(rec); rec.FaultIssuedAt != nil && closed != nil &&
 		closed.Sub(*rec.FaultIssuedAt) >= s07LowerRankClosureBound {
 		return fmt.Sprintf("the managed -rw path was seen closed %s after the cut of the lower-ranked slave %s, "+
 			"not earlier than %s after the cut", closed.Sub(*rec.FaultIssuedAt).Round(time.Millisecond),
@@ -1386,7 +1397,7 @@ func s07Measurements(rec *s07Record) map[string]any {
 	since("rwPodsGoneWithin", issued, rec.RWPodsGoneAt)
 	since("rwEndpointsEmptyWithin", issued, rec.RWEndpointsEmptyAt)
 	// The closure the lower-ranked cut's hard bound judges (s07LowerRankBroken).
-	since(s07PathClosedWithin, issued, s07PathClosedAt(rec))
+	since(s07PathClosedWithin, issued, s07PathClosedProvenAt(rec))
 	since("newConnectionsStoppedWithin", issued, rec.NewConnectionsStoppedAt)
 	since("quarantineWithin", rec.TriggerWindowStart, rec.NewConnectionsStoppedAt)
 	since("releaseSeenWithin", issued, rec.ReleaseSeenAt)
@@ -1701,11 +1712,11 @@ func (h *haRun) observeS07Path(ctx context.Context, rec *s07Record, now time.Tim
 		rec.note("rw_scaled_down", "")
 	}
 	if path.Pods == 0 && rec.RWPodsGoneAt == nil {
-		rec.RWPodsGoneAt = &now
+		rec.RWPodsGoneAt, rec.RWPodsGoneReadAt = &now, &path.podsReadAt
 		rec.note("rw_pods_gone", "")
 	}
 	if path.Endpoints == 0 && rec.RWEndpointsEmptyAt == nil {
-		rec.RWEndpointsEmptyAt = &now
+		rec.RWEndpointsEmptyAt, rec.RWEndpointsEmptyReadAt = &now, &path.endpointsReadAt
 		rec.note("rw_endpoints_empty", "")
 	}
 	if rec.RWEndpointsEmptyAt != nil && path.Endpoints > 0 {
@@ -1819,6 +1830,7 @@ func (h *haRun) readS07Path(ctx context.Context) s07Path {
 	if err := h.Client.List(ctx, pods, client.InNamespace(h.cfg.Namespace),
 		client.MatchingLabels{instanceLabel: haClusterName, componentLabel: brokerComponent,
 			"database.cubrid.io/broker-access-mode": s07ReadWrite}); err == nil {
+		path.podsReadAt = time.Now().UTC()
 		path.Pods, path.ActivePods, path.ReadyPods = len(pods.Items), 0, 0
 		for i := range pods.Items {
 			if pods.Items[i].DeletionTimestamp == nil {
@@ -1832,6 +1844,7 @@ func (h *haRun) readS07Path(ctx context.Context) s07Path {
 	endpointSlices := &discoveryv1.EndpointSliceList{}
 	if err := h.Client.List(ctx, endpointSlices, client.InNamespace(h.cfg.Namespace),
 		client.MatchingLabels{discoveryv1.LabelServiceName: haClusterName + "-" + s07ReadWrite}); err == nil {
+		path.endpointsReadAt = time.Now().UTC()
 		path.Endpoints, path.ReadyEndpoints = 0, 0
 		for _, s := range endpointSlices.Items {
 			for _, e := range s.Endpoints {
@@ -2243,10 +2256,12 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 		Before: func(ctx context.Context) error { return h.beforeS07Cut(ctx, rec, cut) },
 		Check: func(ctx context.Context) (bool, error) {
 			done, err := h.whileCut(ctx, rec, p)
+			// The sweep is checked also when the check's limit passed during
+			// the reads after it: the capture runs under the scenario's ctx.
+			cutLogs.start()
 			if ctx.Err() != nil {
 				return false, nil
 			}
-			cutLogs.start()
 			return done, err
 		},
 	})
@@ -2486,6 +2501,27 @@ func s07PathClosedAt(rec *s07Record) *time.Time {
 	}
 	at = at.Add(s07ProbeSlack)
 	return &at
+}
+
+// s07PathClosedProvenAt is s07PathClosedAt taken from when the reads that saw
+// the path closed had returned, not from when the observation that made them
+// began: a closure is not proven before its read returned. It is what
+// s07LowerRankClosureBound judges and rwPathClosedWithin measures. The
+// earlier s07PathClosedAt stays the start of "after the path was seen closed"
+// for the writes, which it makes no shorter. A record without the read times
+// falls back to s07PathClosedAt.
+func s07PathClosedProvenAt(rec *s07Record) *time.Time {
+	at := s07PathClosedAt(rec)
+	if at == nil {
+		return nil
+	}
+	for _, read := range []*time.Time{rec.RWPodsGoneReadAt, rec.RWEndpointsEmptyReadAt} {
+		if read != nil && read.Add(s07ProbeSlack).After(*at) {
+			v := read.Add(s07ProbeSlack)
+			at = &v
+		}
+	}
+	return at
 }
 
 // checkS07Data applies the data rules of the run's whole history to every
@@ -2823,6 +2859,12 @@ func (c *s07Cut) Inject(ctx context.Context) error {
 func (c *s07Cut) Remove(ctx context.Context) error {
 	var brokers error
 	if c.brokers != nil {
+		started := time.Now().UTC()
+		c.rec.mu.Lock()
+		if c.brokers.DropRulesRemovalStartedAt == nil {
+			c.brokers.DropRulesRemovalStartedAt = &started
+		}
+		c.rec.mu.Unlock()
 		brokers = c.brokers.removeDrops(ctx)
 	}
 	err := c.dropper().Remove(ctx)

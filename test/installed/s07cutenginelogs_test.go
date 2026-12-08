@@ -151,6 +151,59 @@ func TestS07CutEngineLogsTakenOnceWhileTheMemberIsToBeActive(t *testing.T) {
 	}
 }
 
+// Only the member's own server state starts the capture: an answer without
+// the member's node line, whose first line quotes a server
+// registered_and_to_be_active, does not, and a member whose node lists that
+// server among others does. A sweep that qualified but whose check ended
+// before the capture could start is named, not reported as never seen.
+func TestS07CutEngineLogsStartOnTheMembersOwnServerState(t *testing.T) {
+	for name, tc := range map[string]struct {
+		state   string
+		started bool
+	}{
+		"no node line": {"no node state: Server appdb (pid 72, state " + testToBeActive + ")", false},
+		"unread":       {"unread: Server appdb (pid 72, state " + testToBeActive + ") exit status 1", false},
+		"two servers":  {"to-be-master (server " + testStandby + ", " + testToBeActive + ")", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := s07EngineRun(t, s07EngineFake{files: map[string][][2]string{m1: s07AllHALogs(m1)}})
+			h.cfg.PartitionEngineLogs = true
+			rec := s07CutLogsRecord(tc.state)
+			logs := h.s07CutEngineLogs(context.Background(), rec)
+			logs.start()
+			logs.wait()
+			if started := rec.CutEngineLogs != nil; started != tc.started {
+				t.Errorf("capture started %t, want %t (not taken %q)", started, tc.started,
+					rec.CutEngineLogsNotTaken)
+			}
+		})
+	}
+	h := s07EngineRun(t, s07EngineFake{})
+	h.cfg.PartitionEngineLogs = true
+	rec := s07CutLogsRecord("to-be-master (server " + testToBeActive + ")")
+	rec.Sweeps[0].Unreachable = []string{m1}
+	h.s07CutEngineLogs(context.Background(), rec).wait()
+	if !strings.Contains(rec.CutEngineLogsNotTaken, "ended before the capture could start") {
+		t.Errorf("not taken %q, want the qualifying sweep named", rec.CutEngineLogsNotTaken)
+	}
+}
+
+// A capture started only after the hold ended may hold no reading made during
+// the cut, and the record says so.
+func TestS07CutEngineLogsStartedAfterTheHoldAreMarked(t *testing.T) {
+	h := s07EngineRun(t, s07EngineFake{files: map[string][][2]string{m1: s07AllHALogs(m1)}})
+	h.cfg.PartitionEngineLogs = true
+	rec := s07CutLogsRecord("to-be-master (server " + testToBeActive + ")")
+	ended := time.Now().UTC().Add(-time.Second)
+	rec.HoldEndedAt = &ended
+	logs := h.s07CutEngineLogs(context.Background(), rec)
+	logs.start()
+	logs.wait()
+	if rec.CutEngineLogs == nil || !strings.Contains(rec.CutEngineLogsAfterHold, "after the hold ended") {
+		t.Errorf("capture %v, after hold %q", rec.CutEngineLogs != nil, rec.CutEngineLogsAfterHold)
+	}
+}
+
 // A cut during which the cut-off member was never read to-be-active records
 // why nothing was taken, rather than leaving the capture silently absent.
 func TestS07CutEngineLogsRecordsWhyNothingWasTaken(t *testing.T) {
