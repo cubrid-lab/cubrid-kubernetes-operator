@@ -406,9 +406,28 @@ The records are in `docs/poc/RESULTS.md`.
   - Writes through the read-write Brokers continued while both servers were
     active. The data checks of the three diagnostic runs found no
     acknowledged write missing from the final master and no diverged row.
-    Which server served each write is not recorded (#1177), and the Brokers
-    could still reach the master, so these runs do not show what happens to
-    writes of a client that reaches only the cut-off member.
+    Which server served each write is not recorded (#1177), and in those runs
+    the Brokers could still reach the master.
+- **With the read-write Brokers also cut off from the master, they
+  acknowledged writes through the cut-off lower-ranked member.** Three
+  diagnostic VM-lab runs on 2026-12-08 UTC (#126), with the same member cut
+  and rules in the run cluster's read-write Broker Pods dropping traffic to
+  and from the master:
+  - In the two runs in which the cut-off member's server became active, 80 and
+    78 writes acknowledged during the cut were on that member and not on the
+    master when both were read while still separated, and the Brokers' status
+    showed connections to it. The first came 61 and 62 s after the cut. The
+    other slave could not be read during the cut.
+  - No quarantine started while the cut held; rule 1 started one when the cut
+    was removed.
+  - Afterwards the master and the cut-off member held every acknowledged
+    write. The other slave lacked 114 and 111 of them at the last read and the
+    cluster was not healthy. Whether they would have arrived later is not
+    known.
+  - In the third run the member's server did not become active, and no write
+    was found acknowledged through it.
+  - The Broker cut was injected in the Broker Pods; it was not a real node or
+    zone partition.
 - **Writes acknowledged on one side during a cut were lost when it
   healed.** Where both sides took writes, one side's acknowledged writes
   were missing from the final master:
@@ -683,8 +702,10 @@ the master; none of these is refused today unless stated):
 - Clients that connect to a member directly, and unmanaged Brokers.
 - No quarantine starts while the Operator is down or cut off, or when it
   sees no active master.
-- Whether a managed Broker that cannot reach the master acknowledges writes
-  through the cut-off member has not been tested.
+- A managed Broker that cannot reach the master has acknowledged writes
+  through the cut-off member (above). Whether this rule closes the path before
+  that happens has not been tested, and it cannot if the Broker's node does
+  not receive the scale-down.
 
 *Acceptance criteria before any claim.*
 
@@ -1117,9 +1138,9 @@ Retained-data rejoin/rebuild remain explicit recovery procedures (#116/#117).
 - **A cut-off lower-ranked slave is not covered while it is cut off.** It can
   become a second active server about a minute into a cut. While the
   Operator cannot read it, the read-write Brokers stay up. Their host list
-  holds every member, so nothing stops a Broker or another client that
-  reaches that member but not the master from writing to it. Writes
-  acknowledged on one side of a cut have been lost at the heal in other
+  holds every member, so a Broker that reaches that member but not the master
+  can acknowledge writes through it, as observed on the VM lab (section 8).
+  Writes acknowledged on one side of a cut have been lost at the heal in other
   states (section 8).
 - **A cut of a slave of about a minute or more can stop writes until a person
   acts.** When the Operator then reads two active masters, the rule 1
