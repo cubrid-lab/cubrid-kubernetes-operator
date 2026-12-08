@@ -860,7 +860,7 @@ stated; an estimate is not a measurement):
 |---|---|---|
 | Slave cut off for the 2-minute hold, no second active server | about 195 to 210 s | estimate |
 | Slave cut off, second active server | about 150 s more than before the decision, then until a person releases it, as before | estimate |
-| Slave node drained and back within 90 s of the Pod's end | none | the 90 s cover; drain runs rejoined in about 34 s |
+| Slave node drained and back within 90 s of the Pod's end | none, unless a role probe of the slave is missed before the Pod's end is confirmed (then as a missed probe below) | the 90 s cover; drain runs rejoined in about 34 s |
 | Slave node in maintenance longer than that, with no node to move to | the maintenance, less 90 s, plus about 17 s | estimate |
 | Rebuild of any slave | from 90 s after the old Pod's end until a person releases it | from the rules |
 | Slave container restart, which is no confirmed Pod end | about 45 s | estimate, not measured |
@@ -869,7 +869,27 @@ stated; an estimate is not a measurement):
 | CUBRID moves the master during any such quarantine | until a person releases it, unless the old master's end is confirmed | from the rules |
 | First start of an HA cluster, or a new cluster restored from a backup | until every slave has been seeded and answers, which grows with the database | from the rules; not measured |
 | Backup from a slave, rolling update, Operator restart | unknown | not measured |
-| Master cut off from the slaves while the Operator still reaches it, no other server active (POC-40 case 2) | the whole cut, released automatically once the other member answers as a slave again; in POC-40 every write the master took during such a cut was kept | found while implementing the rule on 2026-12-08 UTC by replaying the POC-40 timelines (`TestQuarantineReplayOfPOC40Partitions`); not in the list the maintainer accepted, and awaiting the maintainer's review; not measured |
+| Master cut off from the slaves while the Operator still reaches it, no other server active (POC-40 case 2): another member does not answer as a slave or replica, including one CUBRID made heartbeat master whose server is only to be active | the whole cut. It is released automatically only while the same master, in the same Pod and container start, stays the only active master and every other member is verified again; if another member becomes an active master, or the master is verified as no active master, the quarantine becomes `WriteQuarantinedMasterChanged` and stays until a person releases it, unless the kubelet confirmed the end of the old master's Pod. In POC-40 every write the master took during such a cut was kept | found while implementing the rule on 2026-12-08 UTC by replaying the POC-40 timelines (`TestQuarantineReplayOfPOC40Partitions`); not in the list the maintainer accepted, and awaiting the maintainer's review; not measured |
+| Member of a rebuild that failed after its restore started, held stopped by the Operator | the stopped member gives no role, so writes are refused whenever no manual release exempts it: from the failure when a quarantine failed the rebuild, otherwise from the end of the exemption (an Operator restart, a leader change or a container restart of that member), each time until a person releases the quarantine; the refusals end for good only once its data claim is replaced and it is rebuilt | from the rules (`holdFailedRebuild` in `internal/controller/memberrebuild_copy.go`); found in review after the decision, awaiting the maintainer's review; not measured |
+| Operator upgraded to this rule while a slave ranked below the master is already unverified | from the new Operator's first pass until the slave is verified or a person releases the quarantine; the rollout is also a restart, which ends the exemption of an earlier manual release | from the rules; found in review after the decision, awaiting the maintainer's review; not measured |
+| Crash-looping slave | for as long as it restarts: each container start ends the exemption of a manual release and makes the member unverified again, so writes stay refused until it stays up long enough to be verified or a person releases the quarantine again | from the rules (`releaseExemption` in `internal/controller/quarantine.go`); found in review after the decision, awaiting the maintainer's review; not measured |
+
+*Upgrade note.* Before rolling out an Operator with this rule, let every
+member rebuild finish and every slave answer as a slave again, or be ready to
+release the quarantine the new Operator starts on its first pass. The rollout
+restarts the Operator: only the process that accepted a manual release keeps
+its exemption, so a released member that is still unverified is named again,
+and a rebuild whose restore has started fails (below).
+
+*Rebuild limits found in review after the decision, awaiting the maintainer's
+review.* An Operator restart or leader change while a rebuild's restore runs
+ends the exemption of the release that preceded it; the member, which gives
+no role during the restore, is named, and the quarantine that starts fails
+the rebuild, as described under *Effect on rebuilding a slave*. Separately,
+`status.formerDataClaims` holds at most 64 records; once it is full, a later
+claim cannot be recorded, so no replacement can be shown never to have held
+the database, and every rebuild is refused (`rebuildRefusal` in
+`internal/controller/memberrebuild.go`).
 
 *Risks the decision does not remove.*
 

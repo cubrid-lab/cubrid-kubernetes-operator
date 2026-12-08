@@ -102,7 +102,7 @@ The repeated power-off and partition runs are also how the replication-lag
 scenario (S08) is covered (maintainer decision of 2026-11-23 on #126); S08 is
 not a separate required result.
 
-### Availability costs a release states: NOT YET IMPLEMENTED
+### Availability costs a release states
 
 Since the maintainer's decision of 2026-12-08 UTC on ADR-0005 section 8, a
 write quarantine starts for any unverified member beside the one active
@@ -112,7 +112,9 @@ before, most of them estimates. Its acceptance criteria require that **each
 availability cost a release states is measured**, including a drain held
 longer than 90 seconds and the first start of an HA cluster.
 
-No run in this campaign measures them yet, and this is not yet implemented:
+These measurements are missing from the lanes of this campaign; the work to
+add them is tracked on
+[#126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126):
 
 - the drain lane has no option to hold a slave's node drained for longer
   than 90 seconds after the member's Pod ended, and does not record how long
@@ -125,7 +127,7 @@ No run in this campaign measures them yet, and this is not yet implemented:
   refused before it;
 - the cut of a slave ranked below the master records when the path was
   seen closed and reopened (`rwPathClosedWithin`, `rwReopenedWithin`), the
-  only one of these costs a run records today.
+  only one of these costs a run records.
 
 Until a lane measures a cost, a release must not state it as measured; the
 estimates stay estimates.
