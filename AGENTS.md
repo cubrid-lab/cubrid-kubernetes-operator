@@ -141,7 +141,7 @@ This section standardizes review **outcomes**, not branch protection, required r
 
 ## Organization PR review standard
 
-This repository follows the CUBRID Lab [PR review standard](https://github.com/cubrid-lab/.github/blob/main/docs/PR_REVIEW_STANDARD.md): check the automated review results (CodeRabbit, Greptile, CodeQL) and reply to every review comment, including late ones, before merging; get an independent (agent or human) review for library code, public API, CI/publish workflows and release notes; the author does not approve their own PR. Stricter rules in this repository still apply.
+This repository follows the CUBRID Lab [PR review standard](https://github.com/cubrid-lab/.github/blob/main/docs/PR_REVIEW_STANDARD.md): check the automated review results (CodeRabbit, Greptile and, where enabled, CodeQL) and reply to every review comment, including late ones, before merging; get an independent (agent or human) review for library code, public API, CI/publish workflows and release notes; the author does not approve their own PR. AI and bot findings stay advisory, but each one still gets a reply. The other review rules in this file apply in addition; where one of them asks for less, the standard applies.
 
 ## Unified PR Review Policy
 
@@ -164,7 +164,10 @@ mandatory. Optional AI reviews are **advisory**.
    maintainer merge authority. CI and AI summaries never grant automatic
    approval. Under the [temporary pre-v0.1 exception](CONTRIBUTING.md#until-v01-is-released),
    a PR may merge without a submitted reviewer approval, with the maintainer
-   direction recorded on the PR.
+   direction recorded on the PR. The exception waives only a submitted human
+   approval: the independent (agent or human) review and the reply to every
+   review comment that the organization PR review standard requires still
+   apply.
 
 Before an agent opens or revises a PR, compare its final code diff with the
 human-readable title, summary, linked issue's acceptance criteria, changed

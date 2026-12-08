@@ -484,7 +484,7 @@ Use the same decision labels for every PR, whether human-authored or AI-assisted
 
 See [AGENTS.md — PR review outcomes](AGENTS.md#pr-review-outcomes-common-decision-rules). Existing repository-specific branch, release, security and required-review safeguards continue to apply.
 
-This repository also follows the CUBRID Lab [PR review standard](https://github.com/cubrid-lab/.github/blob/main/docs/PR_REVIEW_STANDARD.md): check automated review results and reply to every review comment before merging, get an independent review for library code, public API, CI/publish workflows and release notes, and never approve your own PR.
+This repository also follows the CUBRID Lab [PR review standard](https://github.com/cubrid-lab/.github/blob/main/docs/PR_REVIEW_STANDARD.md): check automated review results and reply to every review comment before merging, get an independent review for library code, public API, CI/publish workflows and release notes, and never approve your own PR. Where another rule in this guide asks for less, the standard applies.
 
 ## Unified PR Review Policy
 
@@ -519,6 +519,10 @@ Everything else stays as written here:
   declined with a reason on the PR;
 - if merged without a submitted human review, the PR records the explicit
   maintainer direction and that the pre-v0.1 exception was used;
+- the independent review that the organization
+  [PR review standard](https://github.com/cubrid-lab/.github/blob/main/docs/PR_REVIEW_STANDARD.md)
+  requires is still recorded on the PR; an agent review that ran separately
+  from the session that wrote the change satisfies it when no human reviews;
 - changes to the safety contract still need ADR-0005 amended first, and
   maintainer decisions on scope, safety policy and release candidates stay
   with the maintainers.
