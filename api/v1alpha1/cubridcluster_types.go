@@ -1042,8 +1042,8 @@ const (
 	// masters in one observation. Only a manual release ends it.
 	WriteQuarantinedMultipleMasters WriteQuarantineReason = "WriteQuarantinedMultipleMasters"
 	// WriteQuarantinedMemberUnverified: exactly one active master was
-	// observed, and a member that outranks it or was the last resolved
-	// primary was not verified to be no active master. It is released
+	// observed, and another member, whatever its rank, was not verified to
+	// be no active master. It is released
 	// automatically once every other member is verified again.
 	WriteQuarantinedMemberUnverified WriteQuarantineReason = "WriteQuarantinedMemberUnverified"
 	// WriteQuarantinedMasterChanged: during a WriteQuarantinedMemberUnverified

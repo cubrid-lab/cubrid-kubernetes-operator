@@ -812,8 +812,13 @@ order on every pass:
      names none either). Before the decision of 2026-12-08 UTC this case also
      held an unverified member ranked below the active master that was not
      the last resolved primary; such a member now starts a quarantine;
-   - no active master at all. POC-40's isolated master is here: its promoted
-     slave never went active, so the Brokers had only one writable server.
+   - no active master at all. POC-40's isolated master is here when the
+     Operator cannot reach it: its promoted slave never went active, so the
+     Brokers had only one writable server. When the Operator still reaches
+     that master as the only active master (POC-40 case 2), the member CUBRID
+     made heartbeat master gives no role or a master role whose server is not
+     active, so it is unverified, and since the decision of 2026-12-08 UTC
+     rule 2 quarantines beside the isolated master (cost below).
      Every member running with none accepting writes is here too (#716).
 
 A quarantine already in force is ended only by a release, never by rule 3.
@@ -864,6 +869,7 @@ stated; an estimate is not a measurement):
 | CUBRID moves the master during any such quarantine | until a person releases it, unless the old master's end is confirmed | from the rules |
 | First start of an HA cluster, or a new cluster restored from a backup | until every slave has been seeded and answers, which grows with the database | from the rules; not measured |
 | Backup from a slave, rolling update, Operator restart | unknown | not measured |
+| Master cut off from the slaves while the Operator still reaches it, no other server active (POC-40 case 2) | the whole cut, released automatically once the other member answers as a slave again; in POC-40 every write the master took during such a cut was kept | found while implementing the rule on 2026-12-08 UTC by replaying the POC-40 timelines (`TestQuarantineReplayOfPOC40Partitions`); not in the list the maintainer accepted, and awaiting the maintainer's review; not measured |
 
 *Risks the decision does not remove.*
 
@@ -1266,7 +1272,9 @@ Retained-data rejoin/rebuild remain explicit recovery procedures (#116/#117).
     - **Rule 1.** Two active masters, including two that see each other.
       The quarantine stays until the annotation names it.
     - **No quarantine:** an isolated master with no replacement, as in
-      POC-40.
+      POC-40, while the Operator reaches no active master. When it reaches
+      the isolated master, rule 2 quarantines beside it and releases by
+      itself after the cut.
     - **Timing against the limits:** measure a master Pod deletion (S03)
       and a rolling update or drain against `failover_limit`, and record a
       master VM power-off (S04) under the decision section 8 asks for.
@@ -1287,7 +1295,7 @@ Retained-data rejoin/rebuild remain explicit recovery procedures (#116/#117).
 | Two active masters, including conflicting peer lists | RW endpoints and **new and existing** managed SQL sessions are blocked, without automatic winner selection |
 | Former master unreachable or any other member unverified, whatever its rank | Quarantine persists even if TCP Broker probes and Pods appear Ready |
 | Slave ranked below the master cut off, Brokers unable to reach the master | Path seen closed earlier than 60 s after the cut; the serving member of each acknowledged write is recorded, and none is acknowledged through the cut-off member after the path is seen closed |
-| One isolated master, no active replacement (POC-40) | Preserve deliberate non-quarantine case, disclose durability exposure |
+| One isolated master, no active replacement (POC-40) | With no active master observed, preserve the deliberate non-quarantine case and disclose durability exposure; with the isolated master observed as the only active master, rule 2 quarantines and the quarantine is released automatically after the cut |
 | Non-master response then Pod UID change, token rejection or role promotion | Stale evidence never releases quarantine |
 | Fresh Node Lease, stale Pod status, live process | No invented fencing proof, quarantine stays |
 | Verified VM off, out-of-service taint, Pod force-delete and node-local PVC | With one stable active master and authorized taint present through both release passes, prove **automatic fence-assisted release**, no invented role/health, post-fence SQL success, and preserved PVC data |
