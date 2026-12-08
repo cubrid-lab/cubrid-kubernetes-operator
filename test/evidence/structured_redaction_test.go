@@ -283,3 +283,103 @@ func TestWriteFileRedactsCredentialMembersOfJSON(t *testing.T) {
 		t.Errorf("x.json = %s", data)
 	}
 }
+
+// splitSecret is a synthetic credential that a string after its prefix holds.
+const splitSecret = "SYNTHETICSPLITKEYLINE1"
+
+// splitKeyLines is a synthetic private key laid out one line per string or
+// element, as a structured log or a list of lines may hold it.
+var splitKeyLines = []string{"-----BEGIN PRIVATE KEY-----", "SYNTHETICSPLITKEYLINE1aaaaaaaaaaaaaaaaaaaa",
+	"SYNTHETICSPLITKEYLINE2bbbbbbbbbbbbbbbbbbbb", "SYNTHETICSPLITKEYLINE3", "-----END PRIVATE KEY-----"}
+
+// A private key split over sibling strings or elements loses every line
+// between its markers, also when one marker was cut off, as the redaction of
+// the raw text did. A credential whose name or prefix ends one string and
+// whose value is the next string loses that value. The document still
+// decodes, and the failed verdict and the facts beside the key stay.
+func TestWriteFileRedactsACredentialSplitOverSiblingStrings(t *testing.T) {
+	const verdict, fact = "fail", "row count of table t1 is 3 on the slave, 4 on the master"
+	layouts := map[string][]string{
+		"a whole key":                      splitKeyLines,
+		"a key whose end marker was cut":   splitKeyLines[:4],
+		"a key whose begin marker was cut": splitKeyLines[1:],
+		"a key with its first line beside its begin marker": {
+			"-----BEGIN PRIVATE KEY-----\nSYNTHETICSPLITKEYLINE1aaaaaaaaaaaaaaaaaaaa",
+			"SYNTHETICSPLITKEYLINE2bbbbbbbbbbbbbbbbbbbb", "SYNTHETICSPLITKEYLINE3\n-----END PRIVATE KEY-----"},
+		"a curl command whose password is the next string": {"curl -sf -u admin:", splitSecret},
+		"a JDBC URL whose password is the next string": {
+			"jdbc:cubrid:db-host:33000:demodb:dba:", splitSecret},
+		"a bearer header whose token is the next string": {"Authorization: Bearer ", splitSecret},
+	}
+	for name, lines := range layouts {
+		t.Run(name+" in JSON", func(t *testing.T) {
+			lineJSON, err := json.Marshal(lines)
+			if err != nil {
+				t.Fatal(err)
+			}
+			objects := make([]string, len(lines))
+			for i, l := range lines {
+				quoted, _ := json.Marshal(l)
+				objects[i] = `{"line":` + string(quoted) + `}`
+			}
+			in := `{"result":"` + verdict + `","lines":` + string(lineJSON) + `,"objects":[` +
+				strings.Join(objects, ",") + `],"fact":"` + fact + `"}` + "\n"
+			dir := t.TempDir()
+			if err := NewRedactor().WriteFile(dir, "x.json", []byte(in)); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "x.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Result  string              `json:"result"`
+				Lines   []string            `json:"lines"`
+				Objects []map[string]string `json:"objects"`
+				Fact    string              `json:"fact"`
+			}
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("x.json does not decode: %v\n%s", err, data)
+			}
+			if got.Result != verdict || got.Fact != fact || len(got.Lines) != len(lines) ||
+				len(got.Objects) != len(lines) {
+				t.Errorf("x.json lost the verdict, a fact or an element:\n%s", data)
+			}
+			if strings.Contains(string(data), "SYNTHETICSPLIT") {
+				t.Errorf("x.json keeps a part of the credential:\n%s", data)
+			}
+		})
+		t.Run(name+" in XML", func(t *testing.T) {
+			var b strings.Builder
+			b.WriteString(xml.Header + `<run result="` + verdict + `">` + "\n")
+			for _, l := range lines {
+				b.WriteString("  <line>")
+				_ = xml.EscapeText(&b, []byte(l))
+				b.WriteString("</line>\n")
+			}
+			b.WriteString("  <fact>" + fact + "</fact>\n</run>\n")
+			dir := t.TempDir()
+			if err := NewRedactor().WriteFile(dir, "x.xml", []byte(b.String())); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "x.xml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Result string   `xml:"result,attr"`
+				Lines  []string `xml:"line"`
+				Fact   string   `xml:"fact"`
+			}
+			if err := xml.Unmarshal(data, &got); err != nil {
+				t.Fatalf("x.xml does not decode: %v\n%s", err, data)
+			}
+			if got.Result != verdict || got.Fact != fact || len(got.Lines) != len(lines) {
+				t.Errorf("x.xml lost the verdict, a fact or an element:\n%s", data)
+			}
+			if strings.Contains(string(data), "SYNTHETICSPLIT") {
+				t.Errorf("x.xml keeps a part of the credential:\n%s", data)
+			}
+		})
+	}
+}
