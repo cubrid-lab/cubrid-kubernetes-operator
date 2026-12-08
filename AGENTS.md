@@ -179,8 +179,8 @@ For required scenario limits, test zero/unset, unmeasured, boundary and
 exceeded values against the same gate semantics as other scenarios. Do not
 introduce an exception merely to keep CI green. After v0.1, leave approval pending if a required reviewer is unavailable;
 never fabricate a human approval or substitute an AI review. Before v0.1,
-explicit maintainer authorization permits an unreviewed merge **only when**
-all required final-head CI and applicable real SQL/VM/safety evidence gates
+explicit maintainer authorization permits a merge without a submitted human
+approval **only when** all required final-head CI and applicable real SQL/VM/safety evidence gates
 have passed. State the exception on the PR.
 
 ## PR overlap, priority, and readiness
@@ -260,7 +260,7 @@ independently reviewable does not make it v0.1 work.
   Keep confirmed safety failures visible, preserve raw evidence and request
   a maintainer decision when scope is disputed.
 - Keep required VM/SQL validation, final-head CI and acknowledged-data
-  safety checks unchanged. PR review is optional before v0.1 only under
+  safety checks unchanged. Submitted human PR review is optional before v0.1 only under
   explicit maintainer direction; missing acceptance still means No-Go.
 
 ### Issue lifecycle during v0.1
