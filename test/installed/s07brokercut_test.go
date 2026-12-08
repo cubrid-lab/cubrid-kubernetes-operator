@@ -601,6 +601,7 @@ func s07ClassifyFixture() (*s07Record, workload.History, time.Duration, time.Tim
 	offset := 3 * time.Second
 	issued := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
 	removed, read, inPlace := issued.Add(5*time.Minute), issued.Add(4*time.Minute), issued.Add(5*time.Second)
+	firstRemoved := issued.Add(4*time.Minute + 40*time.Second)
 	onClient := func(d time.Duration) time.Time { return issued.Add(d + offset) }
 	ops := map[string]workload.Operation{}
 	add := func(id, clientID string, at time.Duration, outcome string) {
@@ -617,6 +618,7 @@ func s07ClassifyFixture() (*s07Record, workload.History, time.Duration, time.Tim
 	add("s07n7-000001", "s07n7", 30*time.Second, workload.Acknowledged)
 	add("s07n8-000001", "s07n8", 239*time.Second, workload.Acknowledged)
 	add("s07n9-000001", "s07n9", 20*time.Second, workload.Acknowledged)
+	add("s07n10-000001", "s07n10", 4*time.Minute+50*time.Second, workload.Acknowledged)
 	add("lab-000001", "lab", time.Minute, workload.Acknowledged)
 	reading := workload.Operation{OpID: "s07open-000003", Client: s07OpenClient, Op: workload.OpRead,
 		Outcome: workload.Acknowledged, AttemptedAt: onClient(time.Minute)}
@@ -630,7 +632,8 @@ func s07ClassifyFixture() (*s07Record, workload.History, time.Duration, time.Tim
 		return r
 	}
 	b := &s07BrokerCut{Master: m0, IsolatedMember: m2, DropRulesInPlaceAt: &inPlace,
-		RowsDuringCut: &s07CutRows{At: read, Members: map[string]s07CutMemberRows{m0: {}, m1: {}, m2: {}}},
+		DropRulesFirstRemovedAt: &firstRemoved,
+		RowsDuringCut:           &s07CutRows{At: read, Members: map[string]s07CutMemberRows{m0: {}, m1: {}, m2: {}}},
 		duringRows: map[string][]workload.Row{
 			m0: rows("s07open-000001", s07TestMasterWrite, "s07n7-000001", "s07n8-000001", "s07n9-000001"),
 			m1: rows("s07open-000001", s07TestMasterWrite, "s07n7-000001", "s07n9-000001"),
@@ -664,10 +667,10 @@ func TestClassifyS07BrokerWrites(t *testing.T) {
 	for _, w := range writes {
 		by[w.OpID] = w
 	}
-	if len(writes) != 11 || slices.ContainsFunc(writes, func(w s07BrokerWrite) bool {
+	if len(writes) != 12 || slices.ContainsFunc(writes, func(w s07BrokerWrite) bool {
 		return w.Client == "lab" || w.OpID == reading.OpID
 	}) {
-		t.Fatalf("writes %+v: want the 11 inserts of S07's clients only", writes)
+		t.Fatalf("writes %+v: want the 12 inserts of S07's clients only", writes)
 	}
 	for id, want := range map[string]struct{ outcome, phase, servedBy string }{
 		"s07open-000001":     {workload.Acknowledged, s07BeforeFault, "not attributed: " + s07BeforeFault},
@@ -681,6 +684,8 @@ func TestClassifyS07BrokerWrites(t *testing.T) {
 		"s07n7-000001":       {workload.Acknowledged, s07WhileCut, "the original master " + m0},
 		"s07n8-000001":       {workload.Acknowledged, s07WhileCut, s07ExpectAnsweredAfterRead},
 		"s07n9-000001":       {workload.Acknowledged, s07WhileCut, s07ExpectOnEvery},
+		"s07n10-000001": {workload.Acknowledged, s07AfterBrokerRemoval,
+			"not attributed: " + s07AfterBrokerRemoval},
 	} {
 		w := by[id]
 		if w.Outcome != want.outcome || w.Phase != want.phase || w.ServedBy != want.servedBy {
@@ -715,6 +720,7 @@ func TestClassifyS07BrokerWrites(t *testing.T) {
 		"no answer, " + s07ExpectNoAnswer:                    1,
 		"acknowledged, " + s07ExpectAnsweredAfterRead:        2,
 		"acknowledged, " + s07BeforeBrokerCut:                1,
+		"acknowledged, " + s07AfterBrokerRemoval:             1,
 		"acknowledged, missing on " + m0 + " after recovery": 4,
 		"acknowledged, missing on " + m1 + " after recovery": 4,
 		"acknowledged, missing on " + m2 + " after recovery": 4,
@@ -749,6 +755,10 @@ func TestClassifyS07BrokerWritesWithoutEveryReading(t *testing.T) {
 	if _, served := s07ServedBy(b, by[s07TestIsolatedWrite]); !strings.HasPrefix(served, "undetermined: "+m1) {
 		t.Errorf("a member not read: %q", served)
 	}
+	b.DropRulesFirstRemovedAt = nil
+	if w := by["s07n7-000001"]; s07WritePhase(rec, w.AttemptedAt) != s07BrokerRemovalUnseen {
+		t.Errorf("without a removal time of the Brokers' rules, phase %q", s07WritePhase(rec, w.AttemptedAt))
+	}
 	b.DropRulesInPlaceAt = nil
 	if w := by["s07n7-000001"]; s07WritePhase(rec, w.AttemptedAt) != s07BrokerCutUnseen {
 		t.Errorf("without every Broker's rule seen in place, phase %q", s07WritePhase(rec, w.AttemptedAt))
@@ -764,6 +774,27 @@ func TestClassifyS07BrokerWritesWithoutEveryReading(t *testing.T) {
 
 // The Brokers' cut is in place from the latest install time of any Broker's
 // drop rule, and only when every Broker's partition recorded one.
+// The Brokers' cut ends at the earliest removal time of any Broker's drop
+// rule, and is unknown while a rule recorded no removal: a write after that
+// time could reach the original master again, whatever the end of the whole
+// removal says (on the VM lab, 31 acknowledged writes attempted after the
+// Brokers' rules were removed were counted as made while the cut held).
+func TestS07BrokerRulesFirstRemoved(t *testing.T) {
+	a, b := newFakes()
+	cut, _ := fakeBrokerCut(a, b)
+	t0 := time.Date(2026, 12, 8, 8, 35, 57, 0, time.UTC)
+	later, earlier := t0.Add(2*time.Millisecond), t0
+	a.rules = []netfault.RuleTime{{Endpoint: s07TestBrokerA, InstalledAt: t0.Add(-3 * time.Minute), RemovedAt: &later}}
+	b.rules = []netfault.RuleTime{{Endpoint: s07TestBrokerB, InstalledAt: t0.Add(-3 * time.Minute)}}
+	if at := s07BrokerRulesFirstRemoved(cut); at != nil {
+		t.Errorf("first removed at %v while a rule recorded no removal", at)
+	}
+	b.rules[0].RemovedAt = &earlier
+	if at := s07BrokerRulesFirstRemoved(cut); at == nil || !at.Equal(earlier) {
+		t.Errorf("first removed at %v, want the earliest removal %v", at, earlier)
+	}
+}
+
 func TestS07BrokerRulesInPlace(t *testing.T) {
 	a, b := newFakes()
 	cut, _ := fakeBrokerCut(a, b)

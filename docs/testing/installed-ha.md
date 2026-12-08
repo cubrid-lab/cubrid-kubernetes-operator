@@ -1996,8 +1996,14 @@ What the run records, beside the variant's own evidence:
   run's clock, and its phase: before the fault; after the fault was issued
   but before every Broker's drop rule was in place (`dropRulesInPlaceAt`,
   the latest install time of any Broker's rule), when a Broker may still
-  have reached the original master; while the cut held, from that time on;
-  or after the removal was seen complete. It also says whether it was
+  have reached the original master; while the cut held, from that time
+  until the first Broker's drop rule was removed (`dropRulesFirstRemovedAt`,
+  the earliest removal time of any Broker's rule); after that removal, when
+  a Broker may have reached the original master again, although the rest of
+  the removal (its probes and counting rules) was still running; or after
+  the whole removal was seen complete. When a rule recorded no install or no
+  removal time, the writes after the fault's issue get a phase that says so,
+  never "while the cut held". It also says whether it was
   attempted after the run saw the `-rw` path closed by a quarantine
   (`pathSeenClosedAt`), the members its row was on while the cut held, and,
   when the data check ran, the members its row is on after recovery, the
@@ -2024,7 +2030,12 @@ write attempted after that read has no serving member; which CAS process
 served a given session is not recorded, only each Broker's status output;
 the Brokers run with the Operator's configuration and the engine's
 defaults for reconnecting; and one run is an observation of one build on
-one lab, not a CUBRID guarantee.
+one lab, not a CUBRID guarantee. On the VM lab, in all three runs, the read
+of the other slave (a standby) during the cut printed rows and then ended
+with `-581` (`Attempted to update the database when updates are disabled`)
+from its server, while the same command read it after recovery. The cause
+is not known; its rows during the cut are then recorded as not read, and
+writes are `undetermined` rather than attributed.
 
 The result is diagnostic only: the run records the measurement
 `diagnosticOnly`, a run that would have passed is `blocked` with that reason

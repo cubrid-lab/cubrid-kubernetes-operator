@@ -227,10 +227,12 @@ type s07BrokerWrite struct {
 	Error       string     `json:"error,omitempty"`
 	// Phase places the attempt, on the run's clock: before the fault was
 	// issued (faultIssuedAt); after it but before every Broker's drop rule was
-	// in place (DropRulesInPlaceAt), or with no such time recorded, when a
-	// Broker may still have reached the original master; while the cut held;
-	// or after the whole removal was seen complete (faultRemovedAt). The drop
-	// rules themselves were taken away shortly before faultRemovedAt.
+	// in place (DropRulesInPlaceAt), or with no such time recorded; while the
+	// cut held, until the first Broker's drop rule was removed
+	// (DropRulesFirstRemovedAt); after that removal, or with no removal time
+	// recorded; or after the whole removal was seen complete (faultRemovedAt).
+	// Outside "while the cut held" a Broker may have reached the original
+	// master.
 	Phase               string `json:"phase"`
 	AfterPathSeenClosed bool   `json:"afterPathSeenClosed,omitempty"`
 	// OnMembersDuringCut is nil when the rows were not read while the cut
@@ -248,11 +250,13 @@ type s07BrokerWrite struct {
 
 // Phases of a write.
 const (
-	s07BeforeFault     = "before the fault"
-	s07WhileCut        = "while the cut held"
-	s07AfterRemoval    = "after the removal"
-	s07BeforeBrokerCut = "after the fault was issued, before every Broker's drop rule was in place"
-	s07BrokerCutUnseen = "after the fault was issued, with no time at which every Broker's drop rule was in place"
+	s07BeforeFault         = "before the fault"
+	s07WhileCut            = "while the cut held"
+	s07AfterRemoval        = "after the removal"
+	s07BeforeBrokerCut     = "after the fault was issued, before every Broker's drop rule was in place"
+	s07AfterBrokerRemoval  = "after the first Broker's drop rule was removed"
+	s07BrokerRemovalUnseen = "after every Broker's drop rule was in place, with no time at which the first was removed"
+	s07BrokerCutUnseen     = "after the fault was issued, with no time at which every Broker's drop rule was in place"
 )
 
 // s07BrokerCut is, with -partition-broker-cut, the cut of each read-write
@@ -282,8 +286,12 @@ type s07BrokerCut struct {
 	// rule, from which a write counts as made while the cut held; nil when a
 	// Broker's partition recorded no rule.
 	DropRulesInPlaceAt *time.Time `json:"dropRulesInPlaceAt,omitempty"`
-	RemoveError        string     `json:"removeError,omitempty"`
-	GoneAtRemoval      []string   `json:"brokerPodsGoneAtRemoval,omitempty"`
+	// DropRulesFirstRemovedAt is the earliest removal time of any Broker's
+	// drop rule, until which a write counts as made while the cut held; nil
+	// when a rule recorded no removal.
+	DropRulesFirstRemovedAt *time.Time `json:"dropRulesFirstRemovedAt,omitempty"`
+	RemoveError             string     `json:"removeError,omitempty"`
+	GoneAtRemoval           []string   `json:"brokerPodsGoneAtRemoval,omitempty"`
 	// HeldAtHoldEnd is what the confirmation of the Brokers' cut at the end
 	// of the hold found; it never ends the hold.
 	HeldAtHoldEnd string `json:"heldAtHoldEnd,omitempty"`
@@ -738,6 +746,7 @@ func (h *haRun) finishS07BrokerCut(rec *s07Record, offset time.Duration) {
 	}
 	b.PathSeenClosedAt = s07PathClosedAt(rec)
 	b.DropRulesInPlaceAt = s07BrokerRulesInPlace(b)
+	b.DropRulesFirstRemovedAt = s07BrokerRulesFirstRemoved(b)
 	history, err := workload.ReadHistory(strings.NewReader(h.history.String()))
 	if err != nil {
 		b.WritesError = "read the run's history: " + err.Error()
@@ -778,7 +787,8 @@ func classifyS07BrokerWrites(rec *s07Record, history workload.History, offset ti
 		w.AfterPathSeenClosed = b.PathSeenClosedAt != nil && w.AttemptedAt.After(*b.PathSeenClosedAt)
 		w.OnMembersDuringCut, w.ServedBy = s07ServedBy(b, w)
 		s07AfterRecovery(b, &w)
-		if w.Phase == s07BeforeBrokerCut || w.Phase == s07BrokerCutUnseen {
+		if w.Phase == s07BeforeBrokerCut || w.Phase == s07BrokerCutUnseen || w.Phase == s07AfterBrokerRemoval ||
+			w.Phase == s07BrokerRemovalUnseen {
 			summary[w.Outcome+", "+w.Phase]++
 		}
 		if w.Phase == s07WhileCut {
@@ -799,10 +809,12 @@ func classifyS07BrokerWrites(rec *s07Record, history workload.History, offset ti
 
 // s07WritePhase places an attempt, on the run's clock, against the fault.
 // The cut holds, for a write, only from the moment every Broker's drop rule
-// was in place: before that a Broker may still have reached the original
-// master.
+// was in place until the first was removed: outside that a Broker may have
+// reached the original master. The end of the whole removal (faultRemovedAt)
+// comes after the probes that follow the rules' removal, so it is no end of
+// the cut.
 func s07WritePhase(rec *s07Record, at time.Time) string {
-	inPlace := rec.BrokerCut.DropRulesInPlaceAt
+	inPlace, firstRemoved := rec.BrokerCut.DropRulesInPlaceAt, rec.BrokerCut.DropRulesFirstRemovedAt
 	switch {
 	case rec.FaultIssuedAt == nil || at.Before(*rec.FaultIssuedAt):
 		return s07BeforeFault
@@ -812,6 +824,10 @@ func s07WritePhase(rec *s07Record, at time.Time) string {
 		return s07BrokerCutUnseen
 	case at.Before(*inPlace):
 		return s07BeforeBrokerCut
+	case firstRemoved == nil:
+		return s07BrokerRemovalUnseen
+	case !at.Before(*firstRemoved):
+		return s07AfterBrokerRemoval
 	}
 	return s07WhileCut
 }
@@ -929,4 +945,27 @@ type s07BrokerCutFile struct {
 	Master   string         `json:"originalMaster"`
 	MasterIP string         `json:"originalMasterIP"`
 	Brokers  []s07CutBroker `json:"brokers"`
+}
+
+// s07BrokerRulesFirstRemoved is when the Brokers' cut ended: the earliest
+// removal time of any Broker's drop rule, or nil when a partition recorded
+// no rule or a rule recorded no removal, so that the earliest is not known.
+func s07BrokerRulesFirstRemoved(b *s07BrokerCut) *time.Time {
+	var first *time.Time
+	for _, p := range b.partitions {
+		rules := p.Record().RuleTimes
+		if len(rules) == 0 {
+			return nil
+		}
+		for _, r := range rules {
+			if r.RemovedAt == nil {
+				return nil
+			}
+			if first == nil || r.RemovedAt.Before(*first) {
+				at := *r.RemovedAt
+				first = &at
+			}
+		}
+	}
+	return first
 }
