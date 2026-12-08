@@ -351,6 +351,47 @@ func TestPartitionSilentOperatorIsNotConfirmed(t *testing.T) {
 	requireClean(t, n)
 }
 
+// A sender that is not entered and sends nothing on its own, as the master
+// to a Broker Pod with no request to answer, is decided when Provoke makes it
+// send before each passive probe: open before and after the fault, cut while
+// it holds, by the receiver's own counters. Provoke is asked only for the
+// passive path. An error of Provoke leaves the path undecided, never cut.
+func TestPartitionProvokesASilentSender(t *testing.T) {
+	n := newFakeNet(testPods)
+	var provoked []string
+	p := &Partition{Env: testEnv(t, n), Target: member("ha-0"), Cuts: []Cut{{operator(), Both}},
+		Provoke: func(_ context.Context, path Path) error {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			provoked = append(provoked, path.String())
+			n.packet(nil, path.From.IP, n.ns[path.To.IP])
+			return nil
+		}}
+	o := run(p, p.Prepare)
+	if o.Result != evidence.Pass || !o.FaultConfirmed || !o.CleanupSucceeded {
+		t.Fatalf("outcome %s %q confirmed=%v cleanup=%v", o.Result, o.Reason, o.FaultConfirmed, o.CleanupSucceeded)
+	}
+	r := p.Record()
+	requireSeen(t, r, PhaseBefore, "operator -> ha-0", SeenOpen, MethodPassive)
+	requireSeen(t, r, PhaseFault, "operator -> ha-0", SeenCut, MethodPassive)
+	requireSeen(t, r, PhaseRemoved, "operator -> ha-0", SeenOpen, MethodPassive)
+	requireSeen(t, r, PhaseFault, "ha-0 -> operator", SeenCut, MethodConnect)
+	if len(provoked) == 0 || slices.ContainsFunc(provoked, func(s string) bool { return s != "operator -> ha-0" }) {
+		t.Errorf("provoked %v, want only the passive path", provoked)
+	}
+	requireClean(t, n)
+
+	n = newFakeNet(testPods)
+	p = &Partition{Env: testEnv(t, n), Target: member("ha-0"), Cuts: []Cut{{operator(), Both}},
+		Provoke: func(context.Context, Path) error { return errors.New("exec into the sender failed") }}
+	o = run(p, p.Prepare)
+	if o.Result != evidence.Blocked || !strings.Contains(o.Reason, "exec into the sender failed") {
+		t.Fatalf("outcome %s %q, want blocked with Provoke's error", o.Result, o.Reason)
+	}
+	requireSeen(t, p.Record(), PhaseBefore, "operator -> ha-0", SeenUndecided, MethodPassive)
+	requireClean(t, n)
+}
+
 // A path that was seen undecided stays undecided in the reason when the
 // wait's deadline cuts the next observation of it: the time-out of that
 // observation is not what the path showed (#630).

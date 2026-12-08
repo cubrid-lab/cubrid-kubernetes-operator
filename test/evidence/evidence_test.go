@@ -213,6 +213,24 @@ func TestJudge(t *testing.T) {
 			want:       Fail,
 			wantReason: `"passed"`,
 		},
+		"pass of a diagnostic run": {
+			in: Scenario{Result: Pass, FaultConfirmed: new(true), Evidence: []string{s03History},
+				Measurements: map[string]any{DiagnosticOnly: "the Brokers were also cut"}},
+			want:       Blocked,
+			wantReason: "diagnostic only, never a qualifying result: the Brokers were also cut",
+		},
+		"pass of a diagnostic run whose marker is not a reason": {
+			in: Scenario{Result: Pass, FaultConfirmed: new(true), Evidence: []string{s03History},
+				Measurements: map[string]any{DiagnosticOnly: false}},
+			want:       Blocked,
+			wantReason: "diagnostic only",
+		},
+		"fail of a diagnostic run keeps its fail": {
+			in: Scenario{Result: Fail, Reason: "an acknowledged write is missing",
+				Measurements: map[string]any{DiagnosticOnly: "the Brokers were also cut"}},
+			want:       Fail,
+			wantReason: "an acknowledged write is missing",
+		},
 		"blocked keeps its reason": {
 			in:         Scenario{Result: Blocked, Reason: notProven},
 			want:       Blocked,

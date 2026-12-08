@@ -1908,6 +1908,120 @@ make test-lab LAB_CONTEXT=<context> LAB_TARGET=<lab> LAB_COMMAND='bin/installed-
 
 It needs no permission beyond the variant's own.
 
+**Read-write Brokers also cut off the original master (diagnostic).** A
+diagnostic option, `-partition-broker-cut`, off by default and accepted only
+with `-fault partition-slave-isolated` cut both ways, asks one question:
+can the managed read-write Brokers acknowledge writes through an isolated
+member ranked below the master when they cannot reach the original master?
+In the control case the cut-off slave's server became a second active
+server about 60 seconds into the cut on the VM lab, while every Broker
+still reached the original master and stayed on it. With the option, each
+read-write Broker Pod of the run cluster is also cut off the original
+master, so a Broker that looks for an active server can find only the
+isolated member.
+
+The cut, beside the unchanged member cut (`cut.json`):
+
+- for each read-write Broker Pod of the run cluster (labels
+  `app.kubernetes.io/instance=ha`, `app.kubernetes.io/component=broker`,
+  `database.cubrid.io/broker-access-mode=rw`, running with an IP when the
+  run prepares the cut), two drop rules in **that Broker Pod's own network
+  namespace**: packets from the original master's Pod IP are dropped in its
+  `INPUT`, and packets to the original master's Pod IP in its `OUTPUT`.
+  Nothing else is dropped: the Broker still reaches the isolated member and
+  the other slave, and the read-only Brokers, the client and the members are
+  not touched by this cut;
+- the rules are installed through the same `netfault` container, added to
+  each read-write Broker Pod, as the member cut's. They are made in the
+  Broker Pod rather than in the master because the member cut already keeps
+  its own rules in the master's namespace, and only one cut may own a
+  namespace's rules;
+- the cut is installed right after the member cut was installed (never when
+  that failed), and must be confirmed with it before the hold starts: from
+  each Broker, TCP connects to the original master's port 1523 must time out
+  while the Broker's own drop counter grows; the master's traffic to the
+  Broker must be dropped where it arrives; and TCP connects from the Broker
+  to the isolated member's and the other slave's port 1523 must still be
+  answered. The master sends nothing to a Broker while no request waits, so
+  before each check of that direction the run has the master open one TCP
+  connection to the Broker's port 7 (`kubectl exec` into the master's
+  CUBRID container). The Broker NetworkPolicy admits that port from the
+  members, for CUBRID's own check that a CAS host is alive, and nothing
+  listens on it. The check reads only the Broker's counters. An earlier,
+  uncounted attempt at a similar cut (POC-40, run p115-10) was never
+  confirmed because that direction had nothing to count;
+- it holds as long as the member cut. At the removal, every Broker's drop
+  rules are taken away first, at once, then the member cut is removed as
+  before, then each Broker's cut is removed fully: the paths seen open again
+  and the counting rules taken away. When the run's context ends, on a
+  signal, the run's timeout or a lost Lease, the Brokers' drop rules are
+  taken away at once by the same watch as the member cut's. When a Broker's
+  preparation fails, the run removes every cut it prepared before the fault
+  starts. A Broker Pod gone or replaced at the removal (as when a quarantine
+  scaled the Brokers down) took its network namespace and rules with it; the
+  record names it. A Broker Pod started during the cut is not cut.
+
+What the run records, beside the variant's own evidence:
+
+- `cubrid broker status -f` in each cut Broker Pod's `broker` container,
+  once before the cut and then at most every 5 seconds while it holds
+  (POC-40 used the same command to name each CAS process's database host).
+  The output is kept whole in `broker-cut/broker-status.json`; for each
+  reading, `memberLines` counts the output lines that name a member's host,
+  without reading which column names it;
+- at the end of the hold, while the members are still separated, every
+  member's rows read directly on the member, as the data check reads them
+  (`broker-cut/rows-during-cut.json`, with each member's read time), and the
+  Brokers' cut confirmed again (`heldAtHoldEnd`, recorded, never ending the
+  hold);
+- in `broker-cut/writes.json`, every insert of the established session and
+  of the new-connection clients: the client's own outcome (`acknowledged`,
+  `failed`, `unknown` or `no answer`), its attempt and answer times on the
+  run's clock, whether it was attempted before the fault, while the cut held
+  or after the removal, whether after the run saw the `-rw` path closed by a
+  quarantine (`pathSeenClosedAt`), the members its row was on while the cut
+  held, which member that shows served it, and, when the data check ran,
+  the members its row is on after recovery, the members that lack it when
+  it was acknowledged, and whether members hold it with different values.
+  A row on the isolated member alone was written there; a row on the
+  original master, alone or with the other slave it still replicates to,
+  and not on the isolated member, was written on the original master. An
+  `unknown` outcome stays unknown wherever its row is: it is never counted
+  as acknowledged;
+- `brokerCut` in `record.json`, with the Brokers and the master they were
+  cut off, every Broker's partition with its probes and rule times, what
+  each removal left, and `summary`, which counts the writes attempted while
+  the cut held by outcome and by the member that served them, and the
+  acknowledged ones missing or diverged after recovery. The measurement
+  `brokerCutWrites` repeats `summary`.
+
+What it cannot answer: the rows are read once, at the end of the hold, so a
+write attempted after that read has no serving member; which CAS process
+served a given session is not recorded, only each Broker's status output;
+the Brokers run with the Operator's configuration and the engine's
+defaults for reconnecting; and one run is an observation of one build on
+one lab, not a CUBRID guarantee.
+
+The result is diagnostic only: the run records the measurement
+`diagnosticOnly`, a run that would have passed is `blocked` with that reason
+first, the evidence reader judges any recorded pass that carries the
+measurement as `blocked`, and the release-candidate verifier makes any
+result carrying it No-Go. The `-timeout` check counts 7 more minutes:
+2 minutes to prepare the Brokers' cut, 2 to read the rows and 1 to confirm
+the cut at the end of the hold, and 2 to remove it. For `slave-isolated`
+with the other defaults, the variant's own bounds are 26 minutes and
+20 seconds, plus LAB01:
+
+```sh
+make test-lab LAB_CONTEXT=<context> LAB_TARGET=<lab> LAB_COMMAND='bin/installed-ha \
+  ...the LAB01 inputs above... -level vm-lab \
+  -fault partition-slave-isolated -partition-broker-cut -timeout 45m'
+```
+
+It needs no permission beyond the variant's own: the read-write Broker Pods
+are Pods of the run namespace, where the variant already adds the fault
+container and runs `kubectl exec`.
+
 `-check installed-ha-network-partition-master-isolated`, `-check
 installed-ha-network-partition-slave-isolated` and `-check
 installed-ha-network-partition-higher-rank-isolated` select the same runs.
@@ -2365,6 +2479,8 @@ Evidence, under `S07/<variant>/`:
   cut-off member of the first cut, and `engine-logs/<member>/` for the
   cut-off member of the last cut (under `repeat/` for a second cut) when
   the cluster settled after it;
+- with `-partition-broker-cut`, `broker-cut/broker-status.json`,
+  `broker-cut/rows-during-cut.json` and `broker-cut/writes.json`;
 - `repeat/` with `-partition-repeat`: the second cut's `cut.json`,
   `timeline.jsonl` and `open-connection.jsonl`, and `unsettled-rows.json`
   and `engine-logs/<member>/` when the second cut did not settle;

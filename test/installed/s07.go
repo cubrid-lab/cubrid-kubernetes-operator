@@ -185,6 +185,9 @@ func (c HAConfig) validateS07() error {
 	if err := c.validateS07Direction(); err != nil {
 		return err
 	}
+	if err := c.validateS07BrokerCut(); err != nil {
+		return err
+	}
 	if !c.partitionFault() {
 		// -partition-settle, like -partition-hold, has no effect without a
 		// partition fault; a release asked for with none is refused.
@@ -206,12 +209,14 @@ func (c HAConfig) validateS07() error {
 		return errors.New("S07 needs a positive partition hold, at least partition_duration")
 	}
 	checked := c.Fault == FaultPartitionHigherRankIsolated || c.PartitionSettle > 0 || c.PartitionManualRelease ||
-		c.PartitionKeepalive > 0 || c.PartitionOperatorRestart || c.PartitionRepeat || c.PartitionEngineLogs
+		c.PartitionKeepalive > 0 || c.PartitionOperatorRestart || c.PartitionRepeat || c.PartitionEngineLogs ||
+		c.PartitionBrokerCut
 	if least := c.s07StepBounds(); checked && c.Timeout <= least {
 		return fmt.Errorf("S07 %s needs a -timeout longer than %s, the bounds of its own steps "+
 			"(moving the master for higher-rank-isolated, shortening TCP keepalive when asked for, preparing, "+
 			"holding, removing and settling the cut, the Operator restart when asked for, "+
-			"the manual release when asked for, the second cut when asked for, and the data check or, when the "+
+			"the manual release when asked for, the second cut when asked for, the Brokers' cut when asked for, and "+
+			"the data check or, when the "+
 			"cluster does not settle, the rows and engine logs read before cleanup), plus the time LAB01 takes",
 			s07Variant(c.Fault), least)
 	}
@@ -240,7 +245,7 @@ func (c HAConfig) s07StepBounds() time.Duration {
 		// ends, and the one at the end follows the data check.
 		bounds += 2 * s07EngineLogCaptureBound()
 	}
-	return bounds + c.s07RestartHold() + c.s07RepeatBounds()
+	return bounds + c.s07RestartHold() + c.s07RepeatBounds() + c.s07BrokerCutBounds()
 }
 
 // s07Settle bounds the wait for the cluster to settle after the cut was
@@ -624,6 +629,9 @@ type s07Record struct {
 	// second cut did and saw, with that cut's own record.
 	RepeatAsked bool       `json:"repeatAsked,omitempty"`
 	Repeat      *s07Repeat `json:"repeat,omitempty"`
+	// BrokerCut is, with -partition-broker-cut, the read-write Brokers' cut
+	// off the original master and where each write went (a diagnostic).
+	BrokerCut *s07BrokerCut `json:"brokerCut,omitempty"`
 	// mu serializes the observations and the record's writes, which the run's
 	// end can make while a step of the fault is still running; cut is the
 	// state in cut.json. tokens are the release tokens of the run's
@@ -1409,6 +1417,10 @@ func s07Measurements(rec *s07Record) map[string]any {
 	m["newConnectionWrites"] = classes
 	m["operatorChange"] = cmpOr(rec.OperatorChange, "none seen")
 	m["partitionDirection"] = rec.direction()
+	if b := rec.BrokerCut; b != nil {
+		m[evidence.DiagnosticOnly] = s07BrokerCutDiagnostic
+		m["brokerCutWrites"] = b.Summary
+	}
 	m["establishedSession"] = evidence.Unknown
 	m["establishedAcknowledgedAfterFault"] = evidence.Unknown
 	m["establishedAcknowledgedAfterPathClosed"] = evidence.Unknown
@@ -2062,6 +2074,7 @@ func (h *haRun) whileCut(ctx context.Context, rec *s07Record, p *netfault.Partit
 	}
 	h.sweepS07(ctx, rec, now, true, now.Sub(*rec.FaultConfirmedAt) >= primaryResolvedGrace)
 	h.observeS07Path(ctx, rec, now, true, now.Sub(*rec.FaultConfirmedAt) >= primaryResolvedGrace)
+	h.sampleS07BrokerStatus(ctx, rec, now)
 	if rec.OperatorRestartAsked {
 		h.stepS07Restart(ctx, rec, p, now)
 	}
@@ -2075,6 +2088,9 @@ func (h *haRun) whileCut(ctx context.Context, rec *s07Record, p *netfault.Partit
 		!s07OldTokenSettled(rec) {
 		return false, nil
 	}
+	// With -partition-broker-cut, the members' rows are read while they are
+	// still separated, before the hold ends.
+	h.endS07BrokerCutHold(ctx, rec)
 	held, err := p.Confirm(ctx)
 	if undecided := (*netfault.UndecidedError)(nil); errors.As(err, &undecided) {
 		rec.NotHeld = err.Error()
@@ -2160,6 +2176,7 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 	rec.OperatorRestartAsked = h.cfg.PartitionOperatorRestart
 	rec.RepeatAsked = h.cfg.PartitionRepeat
 	rec.PartitionDirection = h.cfg.s07Direction()
+	rec.BrokerCut = h.cfg.s07BrokerCutRecord()
 	clientsStarted := false
 	var p *netfault.Partition
 	defer func() {
@@ -2181,6 +2198,7 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 			r := p.Record()
 			rec.Partition = &r
 		}
+		h.keepS07BrokerCut(rec)
 		if result.Measurements == nil || result.Limits == nil {
 			v := judgeS07(rec, h.s07Limits())
 			result.Measurements, result.Limits = v.Measurements, v.Limits
@@ -2200,7 +2218,7 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 		return result
 	}
 	var err error
-	if p, err = h.prepareS07(ctx, rec); err != nil {
+	if p, err = h.prepareS07WithBrokers(ctx, rec); err != nil {
 		if len(rec.ForeignTargets) > 0 {
 			result.NeverEvents = s07NeverEvents(rec)
 			return end(evidence.Fail, "%v", err)
@@ -2236,11 +2254,13 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 	defer cutLogs.wait()
 	stopWatch := h.removeOnEnd(ctx, rec, p)
 	defer stopWatch()
+	stopBrokersWatch := rec.BrokerCut.removeOnEnd(ctx, rec)
+	defer stopBrokersWatch()
+	cut := &s07Cut{Partition: p, h: h, rec: rec, brokers: rec.BrokerCut}
 	outcome := faults.Run(ctx, faults.Scenario{
-		Fault: &s07Cut{Partition: p, h: h, rec: rec},
-		Limits: faults.Limits{Confirm: s07PrepareBound, Outcome: h.cfg.PartitionHold + s07ConfirmSlack +
-			h.cfg.s07RestartHold(), Cleanup: s07CleanupBound, Poll: h.cfg.Poll},
-		Before: func(ctx context.Context) error { return h.beforeS07(ctx, rec, p) },
+		Fault:  cut,
+		Limits: h.s07FaultLimits(rec),
+		Before: func(ctx context.Context) error { return h.beforeS07Cut(ctx, rec, cut) },
 		Check: func(ctx context.Context) (bool, error) {
 			done, err := h.whileCut(ctx, rec, p)
 			if ctx.Err() != nil {
@@ -2251,6 +2271,7 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 		},
 	})
 	stopWatch()
+	stopBrokersWatch()
 	h.recordS07Outcome(rec, outcome)
 	if err := h.writeTimeline(s07File(variant, "timeline.jsonl"), outcome.Timeline); err != nil {
 		return end(evidence.Fail, "write the timeline: %v", err)
@@ -2433,7 +2454,8 @@ func (h *haRun) finishS07(ctx context.Context, rec *s07Record, result *evidence.
 		h.judgeS07Probes(second, s07PathClosedAt(second))
 	}
 	noteS07RestartWrites(rec, offset)
-	v := judgeS07(rec, h.s07Limits())
+	h.finishS07BrokerCut(rec, offset)
+	v := s07BrokerCutVerdict(rec, judgeS07(rec, h.s07Limits()))
 	result.Measurements, result.Limits, result.NeverEvents = v.Measurements, v.Limits, v.NeverEvents
 	result.TimeLimitOnly, result.ExceededLimits, result.NoPromotion = v.TimeLimitOnly, v.ExceededLimits, v.NoPromotion
 	result.NoTriggerMasterKept = v.NoTriggerMasterKept
@@ -2528,6 +2550,9 @@ func (h *haRun) checkS07Data(ctx context.Context, rec *s07Record) {
 		rec.note("unknown_outcomes_unresolved", err.Error())
 	} else {
 		d.LaggingByMember, d.ConflictingByMember = classifyS07Rows(master, rows)
+		if rec.BrokerCut != nil {
+			rec.BrokerCut.afterRows = rows
+		}
 		// Counted whenever the run set a current token: a release on it may
 		// still be read after the data check (noteS07RunRelease), and the
 		// counts are applied only once one was.
@@ -2749,6 +2774,28 @@ type s07Cut struct {
 	// is the partition itself. Tests set it to make an injection fail after
 	// some members' rules were installed.
 	drops s07Drops
+	// brokers is, with -partition-broker-cut, the read-write Brokers' cut off
+	// the original master, injected after the member cut and removed with
+	// it; nil otherwise.
+	brokers *s07BrokerCut
+}
+
+// Name says what the cut drops.
+func (c *s07Cut) Name() string {
+	if c.brokers == nil {
+		return c.Partition.Name()
+	}
+	return c.Partition.Name() + "; " + c.brokers.name()
+}
+
+// Confirm confirms the member cut and then, with -partition-broker-cut, the
+// Brokers' cut.
+func (c *s07Cut) Confirm(ctx context.Context) (bool, error) {
+	held, err := c.Partition.Confirm(ctx)
+	if err != nil || !held || c.brokers == nil {
+		return held, err
+	}
+	return c.brokers.confirm(ctx)
 }
 
 // s07Drops is what installs and removes a cut's drop rules.
@@ -2775,12 +2822,23 @@ func (c *s07Cut) Inject(ctx context.Context) error {
 	err := c.dropper().Inject(ctx)
 	rules := c.dropper().Record().RuleTimes
 	c.writeState(func(f *s07CutFile) { f.DropRules, f.DropRulesComplete = rules, err == nil })
+	if err == nil && c.brokers != nil {
+		err = c.brokers.inject(ctx)
+	}
 	return err
 }
 
 // Remove removes the cut and writes how that went, with when each drop rule
 // was taken away.
+//
+// With -partition-broker-cut, the Brokers' drop rules are taken away first,
+// at once, and their full removal, with its probes, follows the member
+// cut's; every failure is returned.
 func (c *s07Cut) Remove(ctx context.Context) error {
+	var brokers error
+	if c.brokers != nil {
+		brokers = c.brokers.removeDrops(ctx)
+	}
 	err := c.dropper().Remove(ctx)
 	now := time.Now().UTC()
 	rules := c.dropper().Record().RuleTimes
@@ -2792,6 +2850,14 @@ func (c *s07Cut) Remove(ctx context.Context) error {
 		}
 		f.RemovedAt, f.RemoveError = &now, ""
 	})
+	// The full removal takes the drop rules away again and reads them back,
+	// so a first removal that failed and was then completed is no failure.
+	if c.brokers != nil {
+		if left := c.brokers.remove(ctx, c.h, c.rec); left != nil {
+			err = errors.Join(err, fmt.Errorf("remove the read-write Brokers' cut off %s: %w", c.brokers.Master,
+				errors.Join(brokers, left)))
+		}
+	}
 	return err
 }
 

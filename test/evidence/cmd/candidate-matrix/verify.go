@@ -629,6 +629,8 @@ func judgeV01(result evidence.RecordedResult, problem string) (v01Scope, release
 		return scope, verdictNotCounted, "not claimed for v0.1: not required and not counted"
 	case scope == scopeUnmapped || result.Key == "":
 		return scopeUnmapped, verdictReview, "the registry or the v0.1 scope does not map this result"
+	case diagnosticProblem(sc) != "":
+		return scope, verdictNoGo, diagnosticProblem(sc)
 	case sc.NoTriggerMasterKept && result.Key != masterIsolatedKey:
 		return scope, verdictNoGo, "marked as keeping the cut-off master without a trigger, which only the " +
 			"master-isolated partition records"
@@ -681,6 +683,18 @@ func disclosedVerdict(result evidence.RecordedResult) (releaseVerdict, string) {
 	}
 	return verdictDisclosed, "raw fail kept: only time limits failed (" + strings.Join(exceeded, ", ") +
 		"); measured and no safety rule broken"
+}
+
+// diagnosticProblem is why a result whose run was a diagnostic, recorded
+// with the measurement evidence.DiagnosticOnly, is not counted, or "". Its
+// run changed the registered fault or topology, so whatever its raw verdict
+// and markers say, it is not evidence of the registered scenario.
+func diagnosticProblem(sc evidence.Scenario) string {
+	why, diagnostic := sc.Measurements[evidence.DiagnosticOnly]
+	if !diagnostic {
+		return ""
+	}
+	return fmt.Sprintf("a diagnostic run is never qualifying evidence (%s: %v)", evidence.DiagnosticOnly, why)
 }
 
 // directionProblem is why an S07 result is not a both-ways network cut, the

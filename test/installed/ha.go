@@ -179,6 +179,11 @@ type HAConfig struct {
 	// server is registered_and_to_be_active, and again at the end when the
 	// cluster settled. A diagnostic, off by default; it is never judged.
 	PartitionEngineLogs bool
+	// PartitionBrokerCut makes the slave-isolated cut also cut each
+	// read-write Broker Pod off the original master, both ways, for as long
+	// as the member cut holds. A diagnostic, off by default: its result is
+	// never a qualifying one (evidence.DiagnosticOnly).
+	PartitionBrokerCut bool
 	// StablePeriod is how long the clients must stay acknowledged after the
 	// fault (stable_period); ResyncLimit bounds the replacement manager's
 	// first fresh status (operator_resync_limit), and in S11 and S12

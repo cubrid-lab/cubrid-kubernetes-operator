@@ -165,6 +165,13 @@ type Partition struct {
 	Target Endpoint
 	Cuts   []Cut
 	Keep   []Path
+	// Provoke, when set, is called before each passive probe of a path whose
+	// sender is not entered, to make that sender send to the receiver, as a
+	// sender that sends nothing on its own leaves the path undecided. It
+	// must not change the fault: the probe still decides by what the
+	// receiver let through or dropped, never by what Provoke returns. An
+	// error leaves the path undecided.
+	Provoke func(ctx context.Context, path Path) error
 
 	mu       sync.Mutex
 	prepared bool
@@ -1123,6 +1130,11 @@ func (p *Partition) connected(ctx context.Context, path Path) (string, string, e
 // open when packets from the sender passed, cut when none passed and the
 // drop rule dropped some, and undecided while nothing came from it.
 func (p *Partition) passive(ctx context.Context, path Path) (string, string, error) {
+	if p.Provoke != nil {
+		if err := p.Provoke(ctx, path); err != nil {
+			return "", "", fmt.Errorf("make %s send to %s: %w", path.From.Name, path.To.Name, err)
+		}
+	}
 	now, err := readRules(ctx, p.Env, path.To)
 	if err != nil {
 		return "", "", err
