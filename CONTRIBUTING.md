@@ -454,7 +454,8 @@ current #308 execution order; the decision is recorded on #954.
 
 - Each maintainer has one implementation issue in progress by default.
   Reviewing a finished PR is preferred before starting another issue; before
-  v0.1, explicit maintainer merge approval may replace PR review.
+  v0.1, explicit maintainer merge approval may replace a submitted human PR
+  review; the independent review of the organization standard still applies.
 - Size issues as in [Size](#size). Split work exceeding two days at
   independently verifiable boundaries.
 - Before starting, check open PRs and in-progress issues for large changes to
@@ -463,7 +464,7 @@ current #308 execution order; the decision is recorded on #954.
   their own tests; do not hand tests and implementation to different people.
 - The other maintainer ordinarily reviews the scenario, expected results and
   failure paths. The temporary pre-v0.1 exception below allows merge without
-  a PR review when a maintainer explicitly directs it. CI and scenario
+  a submitted human PR review when a maintainer explicitly directs it. CI and scenario
   acceptance evidence remain mandatory; approval is not inferred from CI.
 - A dependency names the exact result needed, rather than requiring a whole
   tracking issue to finish. Keep GitHub Assignees current and record the next handoff on the issue.
@@ -483,6 +484,8 @@ Use the same decision labels for every PR, whether human-authored or AI-assisted
 - Code approval and GitHub Actions **run approval** are separate. `action_required`, pending, failed or stale required CI checks do not permit merge, even if a code review is approved. Confirm final-head CI, resolved blocking findings, applicable independent/security/integration requirements and the maintainer's merge decision before merging.
 
 See [AGENTS.md — PR review outcomes](AGENTS.md#pr-review-outcomes-common-decision-rules). Existing repository-specific branch, release, security and required-review safeguards continue to apply.
+
+This repository also follows the CUBRID Lab [PR review standard](https://github.com/cubrid-lab/.github/blob/main/docs/PR_REVIEW_STANDARD.md): check automated review results and reply to every review comment before merging, get an independent review for library code, public API, CI/publish workflows and release notes, and never approve your own PR. Where another rule in this guide asks for less, the standard applies.
 
 ## Unified PR Review Policy
 
@@ -505,7 +508,9 @@ Initially decided 2026-11-10 (one maintainer review); **updated by explicit
 maintainer direction on 2026-11-18**. Until the v0.1 release is published,
 a maintainer may authorize a PR merge **without any submitted human PR
 review**. Review is still recommended for high-risk changes, but is not a
-mandatory merge gate during this temporary period. No AI approval replaces
+mandatory merge gate during this temporary period. The independent (agent or
+human) review that the organization PR review standard requires still applies.
+No AI approval replaces
 maintainer authority, and no automated pass authorizes a merge by itself.
 Everything else stays as written here:
 
@@ -517,6 +522,10 @@ Everything else stays as written here:
   declined with a reason on the PR;
 - if merged without a submitted human review, the PR records the explicit
   maintainer direction and that the pre-v0.1 exception was used;
+- the independent review that the organization
+  [PR review standard](https://github.com/cubrid-lab/.github/blob/main/docs/PR_REVIEW_STANDARD.md)
+  requires is still recorded on the PR; an agent review that ran separately
+  from the session that wrote the change satisfies it when no human reviews;
 - changes to the safety contract still need ADR-0005 amended first, and
   maintainer decisions on scope, safety policy and release candidates stay
   with the maintainers.

@@ -160,6 +160,10 @@ Apply the same outcome rules to human-authored and AI-assisted PRs. Review the a
 
 This section standardizes review **outcomes**, not branch protection, required reviewer counts, contributor reservations, release cadence or project-specific safety gates.
 
+## Organization PR review standard
+
+This repository follows the CUBRID Lab [PR review standard](https://github.com/cubrid-lab/.github/blob/main/docs/PR_REVIEW_STANDARD.md): check the automated review results (CodeRabbit, Greptile and, where enabled, CodeQL) and reply to every review comment, including late ones, before merging; get an independent (agent or human) review for library code, public API, CI/publish workflows and release notes; the author does not approve their own PR. AI and bot findings stay advisory, but each one still gets a reply. The other review rules in this file apply in addition; where one of them asks for less, the standard applies.
+
 ## Unified PR Review Policy
 
 Use identical change and review criteria regardless of whether work is
@@ -181,7 +185,10 @@ mandatory. Optional AI reviews are **advisory**.
    maintainer merge authority. CI and AI summaries never grant automatic
    approval. Under the [temporary pre-v0.1 exception](CONTRIBUTING.md#until-v01-is-released),
    a PR may merge without a submitted reviewer approval, with the maintainer
-   direction recorded on the PR.
+   direction recorded on the PR. The exception waives only a submitted human
+   approval: the independent (agent or human) review and the reply to every
+   review comment that the organization PR review standard requires still
+   apply.
 
 Before an agent opens or revises a PR, compare its final code diff with the
 human-readable title, summary, linked issue's acceptance criteria, changed
@@ -193,8 +200,8 @@ For required scenario limits, test zero/unset, unmeasured, boundary and
 exceeded values against the same gate semantics as other scenarios. Do not
 introduce an exception merely to keep CI green. After v0.1, leave approval pending if a required reviewer is unavailable;
 never fabricate a human approval or substitute an AI review. Before v0.1,
-explicit maintainer authorization permits an unreviewed merge **only when**
-all required final-head CI and applicable real SQL/VM/safety evidence gates
+explicit maintainer authorization permits a merge without a submitted human
+approval **only when** all required final-head CI and applicable real SQL/VM/safety evidence gates
 have passed. State the exception on the PR.
 
 ## PR overlap, priority, and readiness
@@ -274,7 +281,7 @@ independently reviewable does not make it v0.1 work.
   Keep confirmed safety failures visible, preserve raw evidence and request
   a maintainer decision when scope is disputed.
 - Keep required VM/SQL validation, final-head CI and acknowledged-data
-  safety checks unchanged. PR review is optional before v0.1 only under
+  safety checks unchanged. Submitted human PR review is optional before v0.1 only under
   explicit maintainer direction; missing acceptance still means No-Go.
 
 ### Issue lifecycle during v0.1
