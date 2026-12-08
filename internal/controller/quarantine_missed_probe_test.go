@@ -171,11 +171,11 @@ func TestQuarantineAfterAMissedProbe(t *testing.T) {
 }
 
 // One probe without a role starts the quarantine whether or not the member
-// was just restarted, as long as it outranks the one active master or was the
-// last resolved primary; a member that ranks below the master and was not
-// the last resolved primary starts none, also after a restart (the order of
-// the 20 earlier graceful-deletion runs compared on #938). Once and twice
-// are the same: the first missed probe already starts it.
+// was just restarted, and whatever its rank: since the decision of
+// 2026-12-08 UTC rule 2 names a member ranked below the master too, as it
+// does one that outranks the master or was the last resolved primary
+// (ADR-0005, section 8). Once and twice are the same: the first missed probe
+// already starts it.
 func TestQuarantineOneMissedProbeBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -186,8 +186,8 @@ func TestQuarantineOneMissedProbeBoundary(t *testing.T) {
 	}{
 		{name: "restarted, outranks the master", restarted: true, member: q0, master: q1, want: true},
 		{name: "not restarted, outranks the master", member: q0, master: q1, want: true},
-		{name: "restarted, ranks below the master", restarted: true, member: q1, master: q0},
-		{name: "not restarted, ranks below the master", member: q1, master: q0},
+		{name: "restarted, ranks below the master", restarted: true, member: q1, master: q0, want: true},
+		{name: "not restarted, ranks below the master", member: q1, master: q0, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			other := q2

@@ -362,8 +362,7 @@ type quarantineInput struct {
 	Now time.Time
 	// ClusterUID is the CubridCluster's UID.
 	ClusterUID string
-	// Members are the promotable members in ordinal order: a member outranks
-	// every member after it.
+	// Members are the promotable members in ordinal order.
 	Members []string
 	// Observations are this pass's answers, by member.
 	Observations map[string]RoleObservation
@@ -610,12 +609,13 @@ func ceilSecond(t time.Time) metav1.Time {
 // this pass and in every pass since one at least quarantineVerifyGap earlier,
 // from the same Pod and container start; any other answer, or another Pod or
 // restart count, starts over. An active master is a fresh active-master
-// claim (activeMaster), and a member outranks the members after it.
+// claim (activeMaster).
 //
 // The rules, in order: two or more active masters start a quarantine with
-// WriteQuarantinedMultipleMasters; exactly one active master M and an
-// unverified member that outranks M or is the last resolved primary start
-// one with WriteQuarantinedMemberUnverified, recording M and those members;
+// WriteQuarantinedMultipleMasters; exactly one active master M and any
+// unverified member, whatever its rank, that a manual release does not
+// exempt start one with WriteQuarantinedMemberUnverified, recording M and
+// those members;
 // otherwise none starts, and a quarantine in force stays. When every member
 // rule 2 would name gave a fresh non-master answer in this pass and lacks only
 // the second probe (quarantineDecision.Pending), none starts yet: the next
@@ -640,7 +640,7 @@ func decideWriteQuarantine(in quarantineInput) (quarantineDecision, error) {
 	for i, m := range in.Members {
 		ordinal[m] = i
 	}
-	named, deferred := namedMembers(in, d, exempt, ordinal)
+	named, deferred := namedMembers(in, d, exempt)
 	if in.Quarantine == nil {
 		q, err := startQuarantine(in, d.ActiveMasters, named)
 		switch {
@@ -650,8 +650,8 @@ func decideWriteQuarantine(in quarantineInput) (quarantineDecision, error) {
 			d.ReturnWaiting = fmt.Sprintf("a %s quarantine started in this observation; the return is taken up "+
 				"after its release", q.Reason)
 		case q == nil && in.ReturnRequest != "" && deferred:
-			d.ReturnWaiting = "a member that outranks the active master or was the last resolved primary " +
-				"answered as no active master once and is probed again; the return is taken up after that"
+			d.ReturnWaiting = "a member other than the active master answered as no active master once and is " +
+				"probed again; the return is taken up after that"
 		case q == nil && in.ReturnRequest != "":
 			q, d.ReturnWaiting, err = startReturn(in, d.ActiveMasters)
 		}
@@ -988,15 +988,17 @@ func exemptionEndedForAll(in quarantineInput, rel *databasev1alpha1.WriteQuarant
 // namedMembers is the members the rules name in this pass (decideWriteQuarantine),
 // and whether rule 2 is deferred because every member it would name is
 // pending. Without the members' Pods only two active masters are named.
-func namedMembers(in quarantineInput, d quarantineDecision, exempt map[string]bool,
-	ordinal map[string]int) (named []string, deferred bool) {
+func namedMembers(in quarantineInput, d quarantineDecision, exempt map[string]bool) (named []string, deferred bool) {
 	switch {
 	case len(d.ActiveMasters) == 0:
 	case len(d.ActiveMasters) == 1 && in.IdentitiesUnknown:
 	case len(d.ActiveMasters) == 1:
-		m := d.ActiveMasters[0]
+		// Every unverified member is named, whatever its rank (ADR-0005,
+		// section 8, rule 2, decided on 2026-12-08 UTC): a cut-off member
+		// ranked below the master can become a second active server too
+		// (#126). The active master is never among the unverified members.
 		for _, u := range d.Unverified {
-			if !exempt[u] && (ordinal[u] < ordinal[m] || u == in.LastResolvedPrimary) {
+			if !exempt[u] {
 				named = append(named, u)
 			}
 		}

@@ -1019,8 +1019,8 @@ under #115:
   Nodes or applying NetworkPolicy isolation are **rejected** as automatic
   split-brain resolution.
 - **Managed write-path quarantine:** two or more fresh active-master claims,
-  or one active master beside an unverified higher-ranked member or last
-  resolved primary, start a persisted `status.writeQuarantine`. The
+  or one active master beside any unverified member, whatever its rank,
+  start a persisted `status.writeQuarantine`. The
   Operator keeps the managed read-write Broker Deployment at zero replicas
   on every reconciliation, including after its own restart. It records
   `enforcedTime` only when no read-write Broker Pod exists and the `-rw`

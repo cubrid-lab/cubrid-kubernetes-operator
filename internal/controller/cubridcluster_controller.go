@@ -1663,8 +1663,8 @@ func (r *CubridClusterReconciler) failed(ctx context.Context, cluster *databasev
 // the write quarantine is decided and enforced from that observation
 // (ADR-0005, section 8). A child write that keeps failing, as one an
 // admission webhook or a quota rejects, thus does not keep two active masters
-// or an unverified member that outranks the only master from being
-// quarantined (#949).
+// or an unverified member beside the only master from being quarantined
+// (#949).
 //
 // The members are observed only when the cluster controls a StatefulSet of
 // its name: a new cluster has no member yet, and a StatefulSet of that name
