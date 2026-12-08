@@ -137,6 +137,10 @@ func run(ctx context.Context, args []string) (runErr error) {
 			"a token of the first quarantine does not release it and that no write is acknowledged after the "+
 			"second closure; not with partition-slave-isolated or -partition-operator-restart; off by default. "+
 			"Counted in the -timeout check")
+	flags.BoolVar(&cfg.PartitionEngineLogs, "partition-engine-logs", false,
+		"S07 diagnostic: keep the cut-off member's applyinfo readings (twice), sockets and HA log tails once "+
+			"while the cut holds and its server is registered_and_to_be_active, and again at the end when the "+
+			"cluster settled; never judged; off by default. Counted in the -timeout check")
 	flags.StringVar(&cfg.PartitionDirection, "partition-direction", "both",
 		"S07: the direction the cut-off member is cut off the other two members in: both (the default), inbound "+
 			"(their packets to it are dropped where it receives them, its own still arrive) or outbound (its "+

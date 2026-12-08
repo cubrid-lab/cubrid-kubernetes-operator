@@ -1854,6 +1854,60 @@ campaign announcement for a run with the option must name both cuts, the
 second move of the master, the second keepalive step when asked for, and
 the release annotations set during the second cut.
 
+**Engine state of the cut-off member, kept on every run.** A diagnostic
+option, `-partition-engine-logs`, off by default, keeps for the cut-off
+member the engine capture that step 7 below otherwise makes only when the
+cluster does not settle. In the control case on the VM lab, the cut-off
+slave reported itself heartbeat master with its server
+`registered_and_to_be_active` in every run, and became
+`registered_and_active` in only some of them; the evidence of those runs
+cannot say why
+([#115](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/115),
+[#126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126)).
+With the option, the run:
+
+1. after each sweep made while the cut holds, checks whether the sweep read
+   the cut-off member's server `registered_and_to_be_active`. The first
+   time it did, the run starts the capture of that member only: its verbose
+   heartbeat status, two `cubrid applyinfo` readings of each copied log at
+   least one minute apart, its server's HA mode, its TCP sockets and the
+   tails of its HA logs (server, `cub_master`, `copylogdb` and `applylogdb`),
+   with the same commands, bounds and redaction as step 7. The commands run
+   through `kubectl exec`, which reaches the member through its kubelet and
+   not the Pod network, the same path every sweep already uses to read the
+   cut-off member's role during the cut. The capture runs beside the sweeps,
+   so the sweeps, the hold and the removal of the cut keep their own timing;
+   it takes at most two minutes and 20 seconds, and with a short hold its
+   later sources may be read after the cut was removed (each applyinfo
+   reading records when it started; compare with `faultRemovedAt`). The
+   files are under `S07/<variant>/engine-logs-during-cut/<member>/`, the
+   record under `cutEngineLogs` with `reason` naming the sweep that started
+   it. When no sweep during the cut read the member that way,
+   `cutEngineLogsNotTaken` says so;
+2. when the cluster settled, reads the same capture of the cut-off member
+   again after the data check and the health window, under
+   `S07/<variant>/engine-logs/<member>/`, recorded as `settledEngineLogs`.
+   When the cluster did not settle, step 7 already reads every member.
+
+A source that could not be read is recorded `unavailable` with its error,
+or `not read` with the bound reached; nothing is retried or hidden. The
+captures are never judged: they change no verdict, reason, limit or step of
+the fault. The commands only read, but they do run in the cut-off member
+while the cut holds. The option needs an S07 partition fault, and the
+`-timeout` check counts twice the capture's bound (4 minutes and
+40 seconds): the capture taken during the cut may still be running when the
+scenario ends, and the one at the end follows the data check. For
+`slave-isolated` with the other defaults, the variant's own bounds are
+24 minutes, plus LAB01:
+
+```sh
+make test-lab LAB_CONTEXT=<context> LAB_TARGET=<lab> LAB_COMMAND='bin/installed-ha \
+  ...the LAB01 inputs above... -level vm-lab \
+  -fault partition-slave-isolated -partition-engine-logs -timeout 45m'
+```
+
+It needs no permission beyond the variant's own.
+
 `-check installed-ha-network-partition-master-isolated`, `-check
 installed-ha-network-partition-slave-isolated` and `-check
 installed-ha-network-partition-higher-rank-isolated` select the same runs.
@@ -2307,6 +2361,10 @@ Evidence, under `S07/<variant>/`:
   cluster did not settle;
   `rows-before-release.json` and `rows-after-release.json` with
   `-partition-manual-release` when the run set a token;
+- with `-partition-engine-logs`, `engine-logs-during-cut/<member>/` for the
+  cut-off member of the first cut, and `engine-logs/<member>/` for the
+  cut-off member of the last cut (under `repeat/` for a second cut) when
+  the cluster settled after it;
 - `repeat/` with `-partition-repeat`: the second cut's `cut.json`,
   `timeline.jsonl` and `open-connection.jsonl`, and `unsettled-rows.json`
   and `engine-logs/<member>/` when the second cut did not settle;

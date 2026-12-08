@@ -191,6 +191,9 @@ func (c HAConfig) validateS07() error {
 		if c.PartitionManualRelease {
 			return errors.New("-partition-manual-release needs an S07 partition fault")
 		}
+		if c.PartitionEngineLogs {
+			return errors.New("-partition-engine-logs needs an S07 partition fault")
+		}
 		return nil
 	}
 	if c.Level != evidence.LevelVMLab {
@@ -203,7 +206,7 @@ func (c HAConfig) validateS07() error {
 		return errors.New("S07 needs a positive partition hold, at least partition_duration")
 	}
 	checked := c.Fault == FaultPartitionHigherRankIsolated || c.PartitionSettle > 0 || c.PartitionManualRelease ||
-		c.PartitionKeepalive > 0 || c.PartitionOperatorRestart || c.PartitionRepeat
+		c.PartitionKeepalive > 0 || c.PartitionOperatorRestart || c.PartitionRepeat || c.PartitionEngineLogs
 	if least := c.s07StepBounds(); checked && c.Timeout <= least {
 		return fmt.Errorf("S07 %s needs a -timeout longer than %s, the bounds of its own steps "+
 			"(moving the master for higher-rank-isolated, shortening TCP keepalive when asked for, preparing, "+
@@ -231,6 +234,11 @@ func (c HAConfig) s07StepBounds() time.Duration {
 	}
 	if c.PartitionKeepalive > 0 {
 		bounds += s07KeepaliveBound
+	}
+	if c.PartitionEngineLogs {
+		// The capture taken during the cut may still run when the scenario
+		// ends, and the one at the end follows the data check.
+		bounds += 2 * s07EngineLogCaptureBound()
 	}
 	return bounds + c.s07RestartHold() + c.s07RepeatBounds()
 }
@@ -556,6 +564,15 @@ type s07Record struct {
 	// when the cluster did not settle, kept before the run namespace is
 	// deleted. It is reported, never judged.
 	UnsettledEngineLogs *s07EngineLogs `json:"unsettledEngineLogs,omitempty"`
+	// CutEngineLogs is, with -partition-engine-logs, what CUBRID reported and
+	// logged on the cut-off member while the cut held, read from the first
+	// sweep that showed its server registered_and_to_be_active;
+	// CutEngineLogsNotTaken says why there is none. SettledEngineLogs is the
+	// same read again at the end when the cluster settled. All are reported,
+	// never judged.
+	CutEngineLogs         *s07EngineLogs `json:"cutEngineLogs,omitempty"`
+	CutEngineLogsNotTaken string         `json:"cutEngineLogsNotTaken,omitempty"`
+	SettledEngineLogs     *s07EngineLogs `json:"settledEngineLogs,omitempty"`
 	// ActiveServerAfterHeal is the first sweep after the cut was removed in
 	// which a member's server answered registered_and_active, and which
 	// members' did; ActiveServerChanges is each change after the heal of
@@ -2215,6 +2232,8 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 	if err := h.startS07Probes(ctx); err != nil {
 		return end(evidence.Blocked, "start the new-connection writes: %v", err)
 	}
+	cutLogs := h.s07CutEngineLogs(ctx, rec)
+	defer cutLogs.wait()
 	stopWatch := h.removeOnEnd(ctx, rec, p)
 	defer stopWatch()
 	outcome := faults.Run(ctx, faults.Scenario{
@@ -2224,6 +2243,7 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 		Before: func(ctx context.Context) error { return h.beforeS07(ctx, rec, p) },
 		Check: func(ctx context.Context) (bool, error) {
 			done, err := h.whileCut(ctx, rec, p)
+			cutLogs.start()
 			if ctx.Err() != nil {
 				return false, nil
 			}
@@ -2403,6 +2423,7 @@ func (h *haRun) finishS07(ctx context.Context, rec *s07Record, result *evidence.
 		h.readS07EndRoles(ctx, rec)
 		h.checkS07Data(ctx, rec)
 		h.observeS07Health(ctx, rec)
+		h.captureS07SettledEngineLogs(ctx, last)
 	} else {
 		h.snapshotS07Rows(ctx, last)
 		h.captureS07EngineLogs(ctx, last)
