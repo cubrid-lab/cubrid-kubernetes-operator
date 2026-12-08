@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,8 +41,13 @@ type s07CutEngineLogs struct {
 	h   *haRun
 	ctx context.Context
 	rec *s07Record
+	// mu guards done and closed: a check that was given up on may call start
+	// while wait runs.
+	mu sync.Mutex
 	// done receives the capture once it ended; nil until it was started.
 	done chan *s07EngineLogs
+	// closed is set by wait; no capture starts afterwards.
+	closed bool
 }
 
 // s07CutEngineLogs returns the capture of rec's cut-off member while the cut
@@ -59,7 +65,12 @@ func (h *haRun) s07CutEngineLogs(ctx context.Context, rec *s07Record) *s07CutEng
 // member's server registered_and_to_be_active. It is called after each
 // sweep made while the cut holds.
 func (c *s07CutEngineLogs) start() {
-	if c == nil || c.done != nil || len(c.rec.Sweeps) == 0 {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.done != nil || len(c.rec.Sweeps) == 0 {
 		return
 	}
 	sweep := c.rec.Sweeps[len(c.rec.Sweeps)-1]
@@ -85,13 +96,21 @@ func (c *s07CutEngineLogs) wait() {
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
+	c.closed = true
+	done := c.done
+	c.mu.Unlock()
 	var logs *s07EngineLogs
-	if c.done != nil {
-		logs = <-c.done
+	if done != nil {
+		logs = <-done
 	}
 	// A step of the fault flow that is still running may write the record.
 	c.rec.mu.Lock()
 	defer c.rec.mu.Unlock()
+	if logs == nil && c.rec.FaultConfirmedAt == nil {
+		c.rec.CutEngineLogsNotTaken = "the cut was never confirmed, so there was no sweep during it"
+		return
+	}
 	if logs == nil {
 		c.rec.CutEngineLogsNotTaken = "no sweep while the cut held read the cut-off member " + c.rec.Target.Pod +
 			" with its server registered_and_to_be_active"

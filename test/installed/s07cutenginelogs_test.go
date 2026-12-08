@@ -39,7 +39,8 @@ import (
 // s07CutLogsRecord is a slave-isolated record whose last sweep while the cut
 // held read the cut-off member m1 in state.
 func s07CutLogsRecord(state string) *s07Record {
-	rec := &s07Record{Variant: s07SlaveIsolated, Target: imageIdentity{Pod: m1}}
+	confirmed := time.Now().UTC()
+	rec := &s07Record{Variant: s07SlaveIsolated, Target: imageIdentity{Pod: m1}, FaultConfirmedAt: &confirmed}
 	rec.Sweeps = []s07Sweep{{T: time.Now().UTC(), States: map[string]string{
 		m0: "master (server " + testActive + ")", m1: state, m2: "slave (server " + testStandby + ")"}}}
 	return rec
@@ -160,6 +161,34 @@ func TestS07CutEngineLogsRecordsWhyNothingWasTaken(t *testing.T) {
 	logs.wait()
 	if rec.CutEngineLogs != nil || !strings.Contains(rec.CutEngineLogsNotTaken, testToBeActive) {
 		t.Errorf("capture %+v, not taken %q", rec.CutEngineLogs, rec.CutEngineLogsNotTaken)
+	}
+}
+
+// A cut that was never confirmed, because preparing or injecting it failed,
+// is not described as one during which the member was not read to-be-active.
+func TestS07CutEngineLogsNotTakenWhenTheCutWasNeverConfirmed(t *testing.T) {
+	h := s07EngineRun(t, s07EngineFake{})
+	h.cfg.PartitionEngineLogs = true
+	rec := &s07Record{Variant: s07SlaveIsolated, Target: imageIdentity{Pod: m1}}
+	h.s07CutEngineLogs(context.Background(), rec).wait()
+	if !strings.Contains(rec.CutEngineLogsNotTaken, "never confirmed") {
+		t.Errorf("not taken %q", rec.CutEngineLogsNotTaken)
+	}
+}
+
+// A check that was given up on may return a sweep after the scenario ended.
+// It must not start a capture then: nothing would wait for it, and the record
+// already says that none was taken.
+func TestS07CutEngineLogsDoNotStartAfterWait(t *testing.T) {
+	h := s07EngineRun(t, s07EngineFake{files: map[string][][2]string{m1: s07AllHALogs(m1)}})
+	h.cfg.PartitionEngineLogs = true
+	rec := s07CutLogsRecord("slave (server " + testStandby + ")")
+	logs := h.s07CutEngineLogs(context.Background(), rec)
+	logs.wait()
+	rec.Sweeps = append(rec.Sweeps, s07CutLogsRecord("to-be-master (server "+testToBeActive+")").Sweeps...)
+	logs.start()
+	if logs.done != nil || rec.CutEngineLogs != nil {
+		t.Errorf("a capture started after wait: record %+v", rec.CutEngineLogs)
 	}
 }
 

@@ -2243,10 +2243,10 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 		Before: func(ctx context.Context) error { return h.beforeS07(ctx, rec, p) },
 		Check: func(ctx context.Context) (bool, error) {
 			done, err := h.whileCut(ctx, rec, p)
-			cutLogs.start()
 			if ctx.Err() != nil {
 				return false, nil
 			}
+			cutLogs.start()
 			return done, err
 		},
 	})

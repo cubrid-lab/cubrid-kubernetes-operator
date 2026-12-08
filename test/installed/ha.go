@@ -524,8 +524,9 @@ type haRun struct {
 	members  []string
 	history  strings.Builder
 	files    []string
-	// filesMu guards files: the engine capture of -partition-engine-logs
-	// writes beside the sweeps while the cut holds.
+	// filesMu guards the additions to files made by write: the engine capture
+	// of -partition-engine-logs writes beside the sweeps while the cut holds.
+	// The other uses of files run after that capture has ended.
 	filesMu sync.Mutex
 	// labOperations counts LAB01's own workload by outcome, taken when its
 	// workload ended. Later scenarios append their clients to the shared
