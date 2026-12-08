@@ -1137,8 +1137,11 @@ S07 with that variant. It runs on the `vm-lab` level only.
   unverified member beside the one active master the Operator can reach
   starts a quarantine, whatever its rank, so the run requires the same of
   this cut as of `higher-rank-isolated`: a `WriteQuarantinedMemberUnverified`
-  quarantine whose first record names the cut-off slave alone, the managed
-  read-write path seen closed within `quarantine_limit`, no write
+  quarantine whose first record names the cut-off slave alone, writes
+  through new connections to the managed read-write path seen to stop within
+  `quarantine_limit` (`quarantineWithin`, measured to
+  `newConnectionsStoppedAt`; `quarantine_limit` judges when new connections
+  stopped taking writes, not when the path was seen closed), no write
   acknowledged after the path was seen closed, and, in addition, the path
   seen closed earlier than 60 s after the cut's issue (with the run's 2 s
   allowance for kube-proxy, measured as `rwPathClosedWithin`). Missing that
@@ -1592,7 +1595,9 @@ It is refused without a partition fault and with `partition-slave-isolated`.
 That cut was a control that had to start no quarantine when the option was
 written; since the decision of 2026-12-08 UTC it must quarantine, but the
 restart's steps and checks were not written and tested for it, so the
-combination is not offered (not yet implemented). While the cut holds, the
+option refuses the combination; the work to measure it is tracked on
+[#126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126).
+While the cut holds, the
 run:
 
 1. waits until it reads the quarantine in `status.writeQuarantine` with an
@@ -2748,8 +2753,12 @@ What the run does:
    cluster's UID), and sets it again when a revision replaces the token. It
    then needs `status.lastWriteQuarantineRelease` to record that generation
    as released manually, and the read-write Brokers available again. A
-   quarantine that records any other member, or has another reason, is not
-   released, and S10 is blocked. When S10 ends with a token the run set
+   quarantine that records any other member is not released: as the Kind
+   rebuild step does, the run waits in case the other member was recorded
+   for a missed role probe that the next probe answers, and S10 is blocked
+   once the quarantine has recorded another member for 90 seconds without a
+   break. A quarantine with another reason is not released, and S10 is
+   blocked at once. When S10 ends with a token the run set
    still in the release annotation, unconsumed, the run removes it with a
    JSON patch that tests the cluster's UID and the value, as S07 does, so
    the Operator cannot release on it later (`releaseTokenRemovedByRun` in
@@ -2759,7 +2768,9 @@ What the run does:
    and takes none before the release of step 4 was recorded. An offer whose
    source is not the master fails S10; so does an offer still seen at the
    end of the wait without a quarantine of the target that the run released
-   (`writeQuarantineReleasedManually` is then `false`). No offer blocks it.
+   (`writeQuarantineReleasedManually` is then `false`). An offer seen before
+   a quarantine of the target started does not count: that quarantine
+   withdrew it. No offer blocks it.
 6. A client, `s10rb`, starts writing through `<cluster>-rw` in the
    background, and the run sets `database.cubrid.io/rebuild-member` to
    `<member>:<token>` (with `:<source>` for an offer with `formerPrimary`)

@@ -3105,9 +3105,12 @@ flowchart TD
   decision of 2026-12-08 UTC on ADR-0005 section 8, `slave-isolated` was a
   control that had to start no quarantine. It must now start a
   `WriteQuarantinedMemberUnverified` quarantine whose first record names the
-  cut-off slave alone, the managed `-rw` path must be seen closed within
-  `quarantine_limit` and earlier than 60 s after the cut (a hard bound from
-  the decision, never a time-limit-only failure), and no write may be
+  cut-off slave alone, writes through new connections to the managed `-rw`
+  path must be seen to stop within `quarantine_limit` (which judges when new
+  connections stopped taking writes, `newConnectionsStoppedAt`, not when the
+  path was seen closed), the path must be seen closed earlier than 60 s after
+  the cut (`rwPathClosedWithin`, a hard bound from the decision, never a
+  time-limit-only failure), and no write may be
   acknowledged after the path was seen closed; the lane fails a run that
   misses any of them, and the release-candidate verifier refuses a result
   that does not record them, including a `quarantine_limit` overrun
@@ -3347,7 +3350,10 @@ flowchart TD
   other members' claim UIDs, and it releases the write quarantine the
   target's loss starts, whatever the target's rank, as the manual release
   documents, only when the quarantine records that target alone, and before
-  it requests the rebuild; an offer it sees without that release fails the
+  it requests the rebuild (a quarantine that also records another member is
+  waited on for 90 seconds without a break, as by the Kind step, never
+  released, and then blocks the run); an offer it sees without that release,
+  and not withdrawn by a later quarantine of the target, fails the
   run (decision of 2026-12-08 UTC on ADR-0005 section 8). Of the
   never-events it observes that the rebuild names the requested slave, not
   the master, that the master's and the other slave's claims keep their
