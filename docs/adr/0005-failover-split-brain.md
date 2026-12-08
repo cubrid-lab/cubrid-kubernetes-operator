@@ -12,6 +12,11 @@ durable write barrier. Accepting the policy is not evidence that it works:
 Before a release claims managed write isolation, #115 must provide real-fault
 SQL evidence for the managed paths, including new and existing sessions;
 Kubernetes enforcement records alone do not establish that qualification.
+**Rule 2 of section 8 names every unverified member, whatever its rank,** as
+decided by the maintainer for v0.1 on 2026-12-08 UTC (#115, #126). Before
+that decision it named only a member that outranks the active master or is
+the last resolved primary. That acceptance, too, is not evidence that the rule
+works; its acceptance criteria are in section 8.
 
 ## Context
 
@@ -159,8 +164,8 @@ Manual intervention is required for confirmed/suspected split-brain.
   (delete/update/scale-down/recovery). Failure → `FencingRequired=True`
   / `FencingFailed`.
 - **Write-path quarantine** — in the states section 8 names (two active
-  masters, or an active master while a member that outranks it, or the
-  last resolved primary, is unverified), scale the RW Brokers to zero and set `RoutingReady=False`.
+  masters, or one active master while any other member is unverified,
+  whatever its rank), scale the RW Brokers to zero and set `RoutingReady=False`.
   An incomplete or ambiguous observation outside those states is reported,
   not quarantined. This is **not** DB fencing; it stops writes through the
   managed path without picking a winner. The
@@ -241,10 +246,10 @@ HA findings.
 
 | Scenario | Promotion decided by | `-rw` | Stale master identified | Stale writes minimized | Fencing / surfacing |
 |---|---|---|---|---|---|
-| Master reachable, slave isolated | CUBRID (heartbeat promoted the isolated slave in the runs of section 8) | RW brokers seek master natively | isolated slave is `unknown` to the Operator; it may have promoted itself and become a second active server (section 8) | `PrimaryObservationIncomplete`; RW quarantine (section 8) only if the isolated slave outranks the active master or is the last resolved primary, else reported only | no auto-fence; `Degraded / InstanceObservationIncomplete` |
+| Master reachable, slave isolated | CUBRID (heartbeat promoted the isolated slave in the runs of section 8) | RW brokers seek master natively | isolated slave is `unknown` to the Operator; it may have promoted itself and become a second active server (section 8) | `PrimaryObservationIncomplete`; RW quarantine (section 8, rule 2) once the isolated slave is unverified beside the one active master, whatever its rank; rule 1 if it becomes a second active master | no auto-fence; `Degraded / InstanceObservationIncomplete` |
 | Master isolated, slave reachable | CUBRID promotes per `ha_node_list` | RW brokers stayed on the isolated old master in POC-40 | old master stale only once it returns as master or two masters seen | `HAReady=False`, `PrimaryObservationIncomplete` until verified; RW quarantine once another member is an active master while the old master stays unverified, or two active masters are seen (section 8) | no auto-fence while unreachable; if it returns as master → `FencingRequired / ManualInterventionRequired` |
 | Operator partitioned/restarted | CUBRID continues | existing brokers continue | operator can't ID while partitioned; rebuilds from fresh observations | nothing worsens (no in-memory promotion/fencing); a recorded quarantine stays in force (section 8) | no fencing without evidence |
-| Kubernetes node partition | CUBRID (not Node condition) | RW brokers | NodeNotReady/PodUnknown ≠ DB death | affected members `unknown`; RW quarantine if one of them outranks the active master or is the last resolved primary (section 8) | no pod delete/evict; `KubernetesNodePartitionSuspected`; `FencingRequired` only if conflicting masters |
+| Kubernetes node partition | CUBRID (not Node condition) | RW brokers | NodeNotReady/PodUnknown ≠ DB death | affected members `unknown`; RW quarantine while one of them is unverified beside one active master, whatever its rank (section 8) | no pod delete/evict; `KubernetesNodePartitionSuspected`; `FencingRequired` only if conflicting masters |
 | Broker sees old master, operator sees new | CUBRID decided | never selects DB pod directly | compare broker-observed target vs operator primary | `RoutingReady=False / BrokerPrimaryMismatch`; drop RW readiness | no DB fence from mismatch alone; manual if persists |
 
 ### 5. Conditions and reasons
@@ -489,8 +494,9 @@ The records are in `docs/poc/RESULTS.md`.
   - This definition is used only to close the write path. It never sets
     `currentPrimary` or `PrimaryResolved`.
 - **Outranks:** member A outranks member B when A comes before B in
-  `ha_node_list`, that is, when A has the lower ordinal. Ranking is used
-  only to close the write path, never to choose a primary (section 6).
+  `ha_node_list`, that is, when A has the lower ordinal. Since the decision
+  of 2026-12-08 UTC no rule depends on it: the term describes the evidence
+  and the rule as it was before. Ranking never chooses a primary (section 6).
 - **Unverified:** a promotable member for which the Operator lacks
   affirmative evidence that it is not an active master:
   1. **Fresh authenticated non-master readings** from the correct member
@@ -646,103 +652,35 @@ The records are in `docs/poc/RESULTS.md`.
   require the administrator's acknowledgement first. It never makes a member
   primary or resolves one, as section 3 allows for no other use.
 
-**Proposed, not accepted: quarantine for any unverified member (#115, #126).**
-Nothing in this block is in force. The rules above and the Operator's
-behaviour stay as they are until a maintainer accepts a policy.
-
-*Proposed rule.* In rule 2, name every unverified member beside the one
-active master M, whatever its rank. No new exception is added: the existing
-cover for a confirmed Pod end, the out-of-service taint and the exemption
-after a manual release stay as they are. Rules 1 and 3, the evidence a member
-needs to be verified, the closing of sessions and the release rules do not
-change.
-
-*Effect on rebuilding a slave.* A member on an empty replacement claim never
-answers, so 90 s after its old Pod's confirmed end it is named, and no
-rebuild is offered while a quarantine is in force. A person must release the
-quarantine first, which is what the rules already require for a member that
-outranks M. A quarantine that starts during an accepted rebuild, for example
-for another member or after the exemption ends with an Operator restart or
-leader change, withdraws the rebuild if its restore has not started. After
-the restore started it fails the rebuild: that data claim is never offered
-again, the member is stopped, and a new empty claim is needed. Excepting the
-rebuild target from the rule was considered and is not proposed: after a
-forced Pod deletion the old database process may still run elsewhere.
-
-*What it might have changed in the observed runs.* The Operator could not
-read the cut-off slave, so the rule would have started a quarantine when the
-member became unverified. In the cut runs of a higher-ranked member, that
-took 6 to 15 s to start and 11 to 20 s to enforce. The second active server
-appeared 62 to 66 s after the cut. This compares timings of different runs;
-it is not a test of the proposed rule.
-
-*Availability cost* (writes refused through `-rw` for a member ranked below
-the master; none of these is refused today unless stated):
-
-| Event | Expected refusal | Basis |
-|---|---|---|
-| Slave cut off for the 2-minute hold, no second active server | about 195 to 210 s | estimate |
-| Slave cut off, second active server | about 150 s more than today, then until a person releases it, as today | estimate |
-| Slave node drained and back within 90 s of the Pod's end | none | the 90 s cover; drain runs rejoined in about 34 s |
-| Slave node in maintenance longer than that, with no node to move to | the maintenance, less 90 s, plus about 17 s | estimate |
-| Rebuild of any slave | from 90 s after the old Pod's end until a person releases it | from the rules |
-| Slave container restart, which is no confirmed Pod end | about 45 s | estimate, not measured |
-| One unanswered probe of a healthy slave (#438) | about 20 s each | estimate; frequency unknown |
-| Slave node permanently lost | until the VM is fenced and the node tainted, or a person releases it, again after each Operator restart or leader change | from the rules; no bound |
-| CUBRID moves the master during any such quarantine | until a person releases it, unless the old master's end is confirmed | from the rules |
-| First start of an HA cluster, or a new cluster restored from a backup | until every slave has been seeded and answers, which grows with the database | from the rules; not measured |
-| Backup from a slave, rolling update, Operator restart | unknown | not measured |
-
-*Risks the proposal does not remove.*
-
-- Writes before the path is closed. There is no claim of zero RPO, and
-  acknowledged writes missing on one side have been seen (above).
-- Read-write Brokers on a node that cannot hear the API server keep running
-  when the Operator scales them to zero.
-- Clients that connect to a member directly, and unmanaged Brokers.
-- No quarantine starts while the Operator is down or cut off, or when it
-  sees no active master.
-- A managed Broker that cannot reach the master has acknowledged writes
-  through the cut-off member (above). Whether this rule closes the path before
-  that happens has not been tested, and it cannot if the Broker's node does
-  not receive the scale-down.
-
-*Acceptance criteria before any claim.*
-
-1. Tests that fail on the present code show that a lower-ranked unverified
-   member starts a quarantine, including after a forced Pod deletion and for
-   a member awaiting a rebuild. Further tests show that none starts for a
-   pending non-master answer or a confirmed Pod end within its cover, that
-   two active masters still quarantine, and that a member exempt after a
-   manual release still escalates when it answers as an active master.
-2. A rebuild of a lower-ranked slave completes through the manual release,
-   and a quarantine raised during it for another member ends as described
-   above without data being deleted.
-3. On the VM lab, in repeated cuts of a lower-ranked slave, the managed
-   `-rw` path is closed within `quarantine_limit` and in every run earlier
-   than 60 s after the cut, with no write acknowledged after the path is seen
-   closed.
-4. With the Brokers also unable to reach the master, the serving member of
-   each acknowledged write is recorded and none is acknowledged through the
-   cut-off member after the path is seen closed.
-5. Each cost above that a release states is measured, including a drain held
-   longer than 90 s and the first start.
-6. The scenario contract, harness, candidate verifier, campaign document and
-   the rebuild procedure expect these quarantines and releases.
-
 **When the write path is quarantined.** The rules are checked in this
 order on every pass:
 
 1. **Two or more active masters** → quarantine with reason
    `WriteQuarantinedMultipleMasters`.
-2. **Exactly one active master M, and an unverified member that outranks M
-   or is the last resolved primary and is not M** → quarantine with reason
+2. **Exactly one active master M, and an unverified member other than M,
+   whatever its rank** → quarantine with reason
    `WriteQuarantinedMemberUnverified`, recording M and those members.
-   - The first case is the cut-off higher-ranked member of POC-50 and the
-     Kind runs recorded on #702.
-   - The second is a cut-off former master, of any rank, that may go on
-     accepting writes from Brokers or open sessions that still reach it
-     (POC-52, POC-58).
+   *Decided by the maintainer on 2026-12-08 UTC (#115, #126):* before that,
+   the rule named only a member that outranks M or is the last resolved
+   primary. The cases it covers:
+   - a cut-off member ranked above M, as in POC-50 and the Kind runs recorded
+     on #702;
+   - a cut-off former master, of any rank, that may go on accepting writes
+     from Brokers or open sessions that still reach it (POC-52, POC-58);
+   - a cut-off member ranked below M, which became a second active server
+     about a minute into a cut on the VM lab, and through which Brokers that
+     could not reach M acknowledged writes (#126, evidence above);
+   - any other member that gives no usable answer, such as a member awaiting
+     a rebuild, a member whose Pod was deleted with `--force` or whose
+     container restarted, or a member whose probe was missed.
+
+   The decision adds no exception and changes no other rule. These stay as
+   they are: the cover after a kubelet-confirmed Pod end (definition 3 of
+   *Unverified*), the out-of-service taint, the exemption after a manual
+   release (#871, under *Release*), the deferral for a pending answer (#931,
+   below), rules 1 and 3, the evidence a member needs to be verified, the
+   closing of sessions and the release rules. The costs and the criteria
+   before any claim are stated under *Naming every unverified member* below.
    - *Accepted with #932 (merged 2026-11-18 UTC), from #931:* when no quarantine is in
      force and every member this rule names is *pending*, the quarantine
      does not start in this pass. A pending member gave a fresh,
@@ -794,12 +732,13 @@ order on every pass:
      On the VM lab on 2026-11-17 UTC, the first pass after an Operator
      upgrade closed a healthy cluster's write path for 24 s because its
      first member, a slave beside master `ha-1`, had only one answer
-     (#931). That contradicts "a missing Operator observation is not, on its
-     own, a reason to quarantine" under *Negative* below.
+     (#931). The deferral keeps a member that answered as no active master
+     in the pass from being, on its own, a reason to quarantine.
    - *Accepted by the maintainer on 2026-11-20 UTC (#1019), from #938:* **one probe that gives no
-     role is enough.** A member that outranks M, or is the last resolved
-     primary, and gives no usable answer in a pass starts the quarantine in
-     that pass. This holds when the member was just restarted after a
+     role is enough.** A member other than M that gives no usable answer in
+     a pass starts the quarantine in that pass. When this was accepted it
+     applied to a member that outranks M or is the last resolved primary;
+     since the decision of 2026-12-08 UTC it applies to every member. This holds when the member was just restarted after a
      confirmed termination and its previous answer was a slave. No grace
      period, second probe or deferral applies to it. The #931 deferral above
      covers only a member that answered as no active master in the pass.
@@ -866,8 +805,13 @@ order on every pass:
 3. **Otherwise no quarantine starts.** That leaves the state reported, as
    today, through `PrimaryResolved`, `RoutingReady`, and `Ready` after
    60 s. It covers two cases:
-   - one active master whose only unverified members rank below it and are
-     not the last resolved primary;
+   - one active master and no member that rule 2 names: every other member
+     is verified, fenced by the out-of-service taint, within the cover of a
+     kubelet-confirmed Pod end, exempt after a manual release, or pending
+     under the #931 deferral (a pass that could not read the members' Pods
+     names none either). Before the decision of 2026-12-08 UTC this case also
+     held an unverified member ranked below the active master that was not
+     the last resolved primary; such a member now starts a quarantine;
    - no active master at all. POC-40's isolated master is here: its promoted
      slave never went active, so the Brokers had only one writable server.
      Every member running with none accepting writes is here too (#716).
@@ -877,6 +821,87 @@ While a rule-2 quarantine is in force, it becomes a manual one with reason
 `WriteQuarantinedMasterChanged` as soon as a pass sees another active master,
 or sees M answer without claiming an active master in two probes a few
 seconds apart, the same confirmation as for an unverified member.
+
+**Naming every unverified member (decided by the maintainer on 2026-12-08
+UTC, #115, #126).** Rule 2 above states the rule. The maintainer accepted the
+costs below as stated; acceptance is not evidence that the rule works, and
+[ROADMAP.md](../../ROADMAP.md) owns its implementation and validation status.
+No new fencing, architecture, CRD field or engine change comes with it.
+
+*Effect on rebuilding a slave.* A member on an empty replacement claim never
+answers, so 90 s after its old Pod's confirmed end it is named, and no
+rebuild is offered while a quarantine is in force. A person must release the
+quarantine first, as the rules already required for a member that outranks
+M. A quarantine that starts during an accepted rebuild, for example for
+another member or after the exemption ends with an Operator restart or
+leader change, withdraws the rebuild if its restore has not started. After
+the restore started it fails the rebuild: that data claim is never offered
+again, the member is stopped, and a new empty claim is needed. Excepting the
+rebuild target from the rule was considered and rejected: after a forced Pod
+deletion the old database process may still run elsewhere.
+
+*What it might have changed in the observed runs.* The Operator could not
+read the cut-off slave, so the rule would have started a quarantine when the
+member became unverified. In the cut runs of a higher-ranked member, that
+took 6 to 15 s to start and 11 to 20 s to enforce. The second active server
+appeared 62 to 66 s after the cut. This compares timings of different runs;
+it is not a test of the rule.
+
+*Availability cost* (writes refused through `-rw` because of a member ranked
+below the master, which the rule before the decision did not refuse unless
+stated; an estimate is not a measurement):
+
+| Event | Expected refusal | Basis |
+|---|---|---|
+| Slave cut off for the 2-minute hold, no second active server | about 195 to 210 s | estimate |
+| Slave cut off, second active server | about 150 s more than before the decision, then until a person releases it, as before | estimate |
+| Slave node drained and back within 90 s of the Pod's end | none | the 90 s cover; drain runs rejoined in about 34 s |
+| Slave node in maintenance longer than that, with no node to move to | the maintenance, less 90 s, plus about 17 s | estimate |
+| Rebuild of any slave | from 90 s after the old Pod's end until a person releases it | from the rules |
+| Slave container restart, which is no confirmed Pod end | about 45 s | estimate, not measured |
+| One unanswered probe of a healthy slave (#438) | about 20 s each | estimate; frequency unknown |
+| Slave node permanently lost | until the VM is fenced and the node tainted, or a person releases it, again after each Operator restart or leader change | from the rules; no bound |
+| CUBRID moves the master during any such quarantine | until a person releases it, unless the old master's end is confirmed | from the rules |
+| First start of an HA cluster, or a new cluster restored from a backup | until every slave has been seeded and answers, which grows with the database | from the rules; not measured |
+| Backup from a slave, rolling update, Operator restart | unknown | not measured |
+
+*Risks the decision does not remove.*
+
+- Writes before the path is closed. There is no claim of zero RPO, and
+  acknowledged writes missing on one side have been seen (above).
+- Read-write Brokers on a node that cannot hear the API server keep running
+  when the Operator scales them to zero.
+- Clients that connect to a member directly, and unmanaged Brokers.
+- No quarantine starts while the Operator is down or cut off, or when it
+  sees no active master.
+- A managed Broker that cannot reach the master has acknowledged writes
+  through the cut-off member (above). Whether this rule closes the path before
+  that happens has not been tested, and it cannot if the Broker's node does
+  not receive the scale-down.
+
+*Acceptance criteria before any claim.*
+
+1. Tests that fail on the code before the decision show that a lower-ranked
+   unverified member starts a quarantine, including after a forced Pod
+   deletion and for a member awaiting a rebuild. Further tests show that none
+   starts for a pending non-master answer or a confirmed Pod end within its
+   cover, that two active masters still quarantine, and that a member exempt
+   after a manual release still escalates when it answers as an active
+   master.
+2. A rebuild of a lower-ranked slave completes through the manual release,
+   and a quarantine raised during it for another member ends as described
+   above without data being deleted.
+3. On the VM lab, in repeated cuts of a lower-ranked slave, the managed
+   `-rw` path is closed within `quarantine_limit` and in every run earlier
+   than 60 s after the cut, with no write acknowledged after the path is seen
+   closed.
+4. With the Brokers also unable to reach the master, the serving member of
+   each acknowledged write is recorded and none is acknowledged through the
+   cut-off member after the path is seen closed.
+5. Each cost above that a release states is measured, including a drain held
+   longer than 90 s and the first start.
+6. The scenario contract, harness, candidate verifier, campaign document and
+   the rebuild procedure expect these quarantines and releases.
 
 **Enforcement.** While a quarantine is in force:
 
@@ -1096,16 +1121,17 @@ Retained-data rejoin/rebuild remain explicit recovery procedures (#116/#117).
 - **Availability cost.** Writes through `-rw` are refused from the start of
   the quarantine until its release. Then the read-write Broker Pods must be
   recreated, which took 7.7 to 15.8 s in scenario S05 with all of them
-  deleted. When a higher-ranked member or the last resolved primary is
-  unverified, writes are refused for as long as it stays unverified, plus
-  at least 10 s.
+  deleted. When a member other than the one active master is unverified,
+  whatever its rank, writes are refused for as long as it stays unverified,
+  plus at least 10 s. The costs this adds for members ranked below the
+  master are listed under *Naming every unverified member* above.
   - **Master Pod deletion (S03).** The deleted member is unverified from
     the deletion until it answers without the master role. Whether this
     stays within the 30 s `failover_limit` is not known: the Instance
     Manager's answers during a rejoin have not been sampled pass by pass.
     #113 measures S03 before any claim. After a graceful deletion, a new
-    Pod that misses one probe after its first answer starts the quarantine
-    when it outranks the new master. That refused writes for 28.4 s in one
+    Pod that misses one probe after its first answer starts the quarantine,
+    whatever its rank since the decision of 2026-12-08 UTC. That refused writes for 28.4 s in one
     Kind run (#938, rule 2 above).
   - **Master VM power-off (S04):** an authorized actor confirms that the
     worker VM is actually stopped, records that proof, then adds
@@ -1132,25 +1158,32 @@ Retained-data rejoin/rebuild remain explicit recovery procedures (#116/#117).
 
 ### Negative
 
-- **Quarantine is narrow.** The quarantine of section 8 trades availability
-  for reduced exposure only in the states the evidence ties to lost writes.
-  A missing Operator observation is not, on its own, a reason to quarantine.
-- **A cut-off lower-ranked slave is not covered while it is cut off.** It can
-  become a second active server about a minute into a cut. While the
-  Operator cannot read it, the read-write Brokers stay up. Their host list
-  holds every member, so a Broker that reaches that member but not the master
-  can acknowledge writes through it, as observed on the VM lab (section 8).
-  Writes acknowledged on one side of a cut have been lost at the heal in other
-  states (section 8).
+- **Any member without a usable answer closes the write path beside one
+  active master.** Since the decision of 2026-12-08 UTC, a member of any
+  rank that the Operator cannot verify starts a quarantine while one other
+  member is an active master. Only the cover after a confirmed Pod end, the
+  out-of-service taint, the exemption after a manual release and the #931
+  deferral for a pending non-master answer hold it back. With no active
+  master, a missing observation is still only reported.
+- **A cut-off lower-ranked slave is covered only once the Brokers stop.** It
+  can become a second active server about a minute into a cut. Their host
+  list holds every member, so a Broker that reaches that member but not the
+  master can acknowledge writes through it, as observed on the VM lab
+  (section 8). Rule 2 now closes the path once the member is unverified;
+  whether that happens before such a write, and on a Broker node that cannot
+  hear the API server at all, is not shown (acceptance criteria 3 and 4 in
+  section 8). Writes acknowledged on one side of a cut have been lost at the
+  heal in other states (section 8).
 - **A cut of a slave of about a minute or more can stop writes until a person
-  acts.** When the Operator then reads two active masters, the rule 1
-  quarantine stays until an administrator releases it. Whether that outcome
-  is acceptable in the control scenario is not decided.
-- **Writes are refused during a cut.** While a higher-ranked member or the
-  former master is cut off by a network or node failure, writes through
+  acts.** When the Operator then reads two active masters, the quarantine
+  becomes manual-only and stays until an administrator releases it. The
+  maintainer accepted this cost with the decision of 2026-12-08 UTC.
+- **Writes are refused during a cut.** While any member other than the
+  active master is cut off by a network or node failure, writes through
   `-rw` are refused. The refusal lasts as long as that member stays
   unverified, plus at least 10 s and the time to recreate the read-write
-  Brokers.
+  Brokers. A rebuild, a long node maintenance and a lost slave node refuse
+  writes until a person acts (section 8, *Availability cost*).
 - **Failover limits are at stake.** S03 remains subject to its accepted
   `failover_limit` until a fault run proves it. S04 judges taint-to-SQL
   against `failover_limit` and reports the fault-to-taint interval and the
@@ -1183,10 +1216,11 @@ Retained-data rejoin/rebuild remain explicit recovery procedures (#116/#117).
    recover; returns as `master` → `MultiplePrimariesObserved`,
    `RoutingReady=False`, `FencingRequired=True`, manual.
 3. **Slave isolated / master healthy** — isolated slave = `unknown`, no
-   fence; `PrimaryObservationIncomplete`; no quarantine for the member being
-   unverified unless it outranks the master or is the last resolved primary
-   (section 8). Section 8 records that such a member can become a second
-   active server, and holds a proposal about it that is not accepted.
+   fence; `PrimaryObservationIncomplete`; RW quarantine
+   (`WriteQuarantinedMemberUnverified`) once the slave is unverified beside
+   the one active master, whatever its rank (section 8, rule 2, decided on
+   2026-12-08 UTC); released automatically once it answers again as a
+   slave; manual-only if it became a second active master.
 4. **Master isolated / slave reachable** — CUBRID decides; old master
    unverified; `FencingRequired=OldPrimaryStateUnverified` or
    `FencingStatusUnknown`; no auto-fence; RW quarantine once another member
@@ -1222,6 +1256,13 @@ Retained-data rejoin/rebuild remain explicit recovery procedures (#116/#117).
       `WriteQuarantinedMasterChanged`.
     - **Rule 2, former master.** Cut off a former master that ranks below
       the member that took over, with the Brokers still reaching it.
+    - **Rule 2, lower-ranked slave.** Cut off a slave ranked below the
+      active master, with and without the Brokers reaching the master, as
+      the acceptance criteria of *Naming every unverified member* in
+      section 8 state.
+    - **No quarantine** for a member that answered once as no active master
+      and is probed again (#931), or within the cover of a kubelet-confirmed
+      Pod end.
     - **Rule 1.** Two active masters, including two that see each other.
       The quarantine stays until the annotation names it.
     - **No quarantine:** an isolated master with no replacement, as in
@@ -1244,7 +1285,8 @@ Retained-data rejoin/rebuild remain explicit recovery procedures (#116/#117).
 | Fault or race | Required assertion |
 | --- | --- |
 | Two active masters, including conflicting peer lists | RW endpoints and **new and existing** managed SQL sessions are blocked, without automatic winner selection |
-| Former master unreachable or outranking member unverified | Quarantine persists even if TCP Broker probes and Pods appear Ready |
+| Former master unreachable or any other member unverified, whatever its rank | Quarantine persists even if TCP Broker probes and Pods appear Ready |
+| Slave ranked below the master cut off, Brokers unable to reach the master | Path seen closed earlier than 60 s after the cut; the serving member of each acknowledged write is recorded, and none is acknowledged through the cut-off member after the path is seen closed |
 | One isolated master, no active replacement (POC-40) | Preserve deliberate non-quarantine case, disclose durability exposure |
 | Non-master response then Pod UID change, token rejection or role promotion | Stale evidence never releases quarantine |
 | Fresh Node Lease, stale Pod status, live process | No invented fencing proof, quarantine stays |
@@ -1283,6 +1325,11 @@ SQL and fault evidence, including rejected attempts, and not infer safety from C
   without the master role is ever seen as an active master beside the
   member that took over within a pass, section 8's definition of
   unverified must be tightened.
+- **Rule 2 for every member fails its criteria.** If the VM-lab runs that
+  section 8's *Naming every unverified member* asks for show the path closed
+  later than a cut-off lower-ranked member accepts writes, or a stated cost
+  is measured far above its estimate, the rule and its costs are decided
+  again.
 - `fencingPolicy: Automatic` is scheduled → design active fencing with
   strong evidence (e.g. quorum/lease) and prove correctness.
 - Broker introspection lets the operator confirm the broker's write
