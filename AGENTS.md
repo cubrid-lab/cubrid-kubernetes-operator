@@ -127,6 +127,27 @@ Agent checklist before writing or updating an issue:
 5. Preserve author credit, label metadata, dependencies, safety invariants,
    release boundaries and the temporary pre-v0.1 merge/review exception.
 
+
+### Public issue writing
+
+Write titles, bodies and comments for contributors who have no access to internal
+planning or agent instructions. Describe the problem, confirmed evidence, scoped
+work, checkable completion criteria and actual technical dependencies in plain
+English. Do not insert temporary scheduling instructions, lettered work-area
+codes (such as `Lane E` or `Workstream E`), agent handoff headings, `Start now`
+blocks, or execution prompts into individual issues. Keep scheduling and resource
+coordination in the designated tracking issue (#308 for v0.1), using descriptive
+work-area names. Real dependencies, safety restrictions, scenario identifiers,
+and evidence requirements belong in the affected issue and must be preserved.
+Technical terms such as CI lanes are not prohibited when they describe actual
+system or test behavior rather than internal work allocation.
+
+Before publishing or updating an issue, check that an external contributor can
+understand it without the tracking issue or an agent prompt. When correcting
+existing issues, preserve authorship, state, labels, assignees, raw evidence,
+release scope and acceptance conditions; distinguish historical notes from
+current work. Do not overwrite contributor comments or change release gates.
+
 ## PR review outcomes (common decision rules)
 
 Apply the same outcome rules to human-authored and AI-assisted PRs. Review the actual diff, linked issue, compatibility, tests, documentation, safety and risks on the **current head commit**.
