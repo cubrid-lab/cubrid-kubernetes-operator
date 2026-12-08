@@ -725,15 +725,119 @@ var credentialMember = regexp.MustCompile(`(?i)(?:password|passwd|token|secret[_
 	`secret|access[_-]?key(?:[_-]?id)?|api[_-]?key|private[_-]?key|client[_-]?key[_-]?data|` +
 	`client[_-]?certificate[_-]?data)\z`)
 
+var (
+	pemBeginMarker = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)
+	pemEndMarker   = regexp.MustCompile(`-----END [A-Z ]*PRIVATE KEY-----`)
+	// keyMaterial is a text that may be a line, or a part, of a private key's
+	// base64 body: nothing but base64 and line breaks.
+	keyMaterial = regexp.MustCompile(`\A[A-Za-z0-9+/=\r\n]+\z`)
+)
+
+// minKeyChunk is the shortest text taken for a part of a key that continues
+// a key cut inside another string. A key laid out one line per string is
+// taken at any length, as its markers stand alone.
+const minKeyChunk = 16
+
+// redactionProbe stands for a credential that follows a text.
+const redactionProbe = "Zq7redactionprobe7qZ"
+
+// structuredText is one string of a JSON or XML document: a JSON string that
+// is not a member name, an XML attribute value or text. path holds the ids of
+// the containers it is in, outermost first; scope is the container whose
+// other strings are its siblings: for JSON the innermost array, or the
+// innermost container outside any array; for XML the element that holds its
+// element. -1 is the whole document.
+type structuredText struct {
+	text  string
+	path  []int
+	scope int
+}
+
+func (s structuredText) in(scope int) bool { return scope < 0 || slices.Contains(s.path, scope) }
+
+func (s structuredText) keyPart(lenient bool) bool {
+	text := strings.TrimSpace(s.text)
+	return keyMaterial.MatchString(text) && (lenient || len(text) >= minKeyChunk)
+}
+
+// redactSiblings redacts each string as Redact does, and also what the
+// redaction of the serialized text reached past the end of a string (#254):
+//   - every string between the markers of a private key laid out over sibling
+//     strings, and the siblings of a marker cut off, while they are base64;
+//   - the string that follows one that ends with the start of a credential,
+//     such as "curl -u user:", "Bearer " or a JDBC URL up to its password.
+//
+// A part of a key that continues a key cut inside a string is taken only when
+// it is at least minKeyChunk long, so that a short value beside a diagnostic,
+// such as a verdict, stays.
+func (r *Redactor) redactSiblings(texts []structuredText) []string {
+	out := make([]string, len(texts))
+	whole := make([]bool, len(texts))
+	open, lenient := false, false
+	scope := -1
+	for i, s := range texts {
+		t := s.text
+		if open {
+			switch {
+			case !s.in(scope):
+				open = false
+			case pemEndMarker.MatchString(t):
+				whole[i], open = true, false
+			case s.keyPart(lenient):
+				whole[i] = true
+			default:
+				open = false
+			}
+		}
+		if end := pemEndMarker.FindStringIndex(t); !whole[i] && end != nil &&
+			!pemBeginMarker.MatchString(t[:end[0]]) {
+			// The end of a key whose begin is not in this string.
+			back := strings.TrimSpace(t[:end[0]]) == ""
+			for j := i - 1; j >= 0 && !whole[j] && texts[j].in(s.scope) && texts[j].keyPart(back); j-- {
+				whole[j] = true
+			}
+		}
+		begins, ends := pemBeginMarker.FindAllStringIndex(t, -1), pemEndMarker.FindAllStringIndex(t, -1)
+		if len(begins) > 0 && (len(ends) == 0 || ends[len(ends)-1][0] < begins[len(begins)-1][0]) {
+			// A key that this string does not end.
+			open, scope = true, s.scope
+			lenient = strings.TrimSpace(t[begins[len(begins)-1][1]:]) == ""
+		} else if i+1 < len(texts) && texts[i+1].in(s.scope) {
+			clean := string(r.Redact([]byte(t)))
+			if string(r.Redact([]byte(t+redactionProbe))) == clean+redacted {
+				whole[i+1] = true
+			}
+		}
+	}
+	for i, s := range texts {
+		if whole[i] && s.text != "" {
+			out[i] = redacted
+		} else {
+			out[i] = string(r.Redact([]byte(s.text)))
+		}
+	}
+	return out
+}
+
+// jsonString is a string of a JSON text: where it is, and how it is redacted.
+type jsonString struct {
+	start, end int
+	name       bool
+	// member is set on the value of a member named like a credential, which
+	// is replaced whole; number on such a value that is a number.
+	member, number bool
+	text           string
+}
+
 // redactJSON redacts a JSON text, one value or several as in JSON Lines, a
-// string at a time: each string is decoded, redacted as Redact does with any
-// text, and encoded again. So a pattern that runs to a space, to a colon, or
-// to the end or from the start of the text stops at the end of its string,
-// and cannot take the quote that closes it (#254). The value of a member named
-// like a credential is replaced whole, as a string, also when it is a number;
-// an object or an array under such a name is redacted inside. Everything
-// outside the strings is kept byte for byte. ok is false when data is not
-// JSON; the caller then redacts it as raw text.
+// string at a time: each string is decoded, redacted (redactSiblings), and
+// encoded again. So a pattern that runs to a space, to a colon, or to the end
+// or from the start of the text stops at the end of its string, and cannot
+// take the quote that closes it (#254). The value of a member named like a
+// credential is replaced whole, as a string, also when it is a number; an
+// object or an array under such a name is redacted inside. Everything outside
+// the strings is kept byte for byte. ok is false when data is not JSON; the
+// caller then redacts it as raw text.
 func (r *Redactor) redactJSON(data []byte) (clean []byte, ok bool) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	for {
@@ -744,8 +848,61 @@ func (r *Redactor) redactJSON(data []byte) (clean []byte, ok bool) {
 			return nil, false
 		}
 	}
+	found, texts, ok := scanJSON(data)
+	if !ok {
+		return nil, false
+	}
+	values := r.redactSiblings(texts)
 	out := make([]byte, 0, len(data))
-	member := false // the next value is a credential member's
+	last, v := 0, 0
+	for _, s := range found {
+		out = append(out, data[last:s.start]...)
+		last = s.end
+		clean := s.text
+		switch {
+		case s.name:
+			clean = string(r.Redact([]byte(s.text)))
+		case s.number:
+		default:
+			clean = values[v]
+			v++
+		}
+		switch {
+		case s.member:
+			out = append(out, `"`+redacted+`"`...)
+		case clean == s.text:
+			out = append(out, data[s.start:s.end]...)
+		default:
+			quoted, err := json.Marshal(clean)
+			if err != nil {
+				return nil, false
+			}
+			out = append(out, quoted...)
+		}
+	}
+	return append(out, data[last:]...), true
+}
+
+// scanJSON finds the strings of a JSON text, and the numbers that are values
+// of a member named like a credential.
+func scanJSON(data []byte) (found []jsonString, texts []structuredText, ok bool) {
+	var (
+		path   []int
+		arrays []bool
+		ids    int
+		member bool // the next value is a credential member's
+	)
+	inArray := func() int {
+		for k, array := range slices.Backward(arrays) {
+			if array {
+				return path[k]
+			}
+		}
+		if len(path) > 0 {
+			return path[len(path)-1]
+		}
+		return -1
+	}
 	for i := 0; i < len(data); {
 		switch c := data[i]; {
 		case c == '"':
@@ -759,51 +916,63 @@ func (r *Redactor) redactJSON(data []byte) (clean []byte, ok bool) {
 			end++
 			var text string
 			if err := json.Unmarshal(data[i:end], &text); err != nil {
-				return nil, false
+				return nil, nil, false
 			}
 			next := end
 			for next < len(data) && strings.IndexByte(" \t\r\n", data[next]) >= 0 {
 				next++
 			}
-			isName := next < len(data) && data[next] == ':'
-			switch clean := string(r.Redact([]byte(text))); {
-			case member && !isName && text != "":
-				out = append(out, `"`+redacted+`"`...)
-			case clean == text:
-				out = append(out, data[i:end]...)
-			default:
-				quoted, err := json.Marshal(clean)
-				if err != nil {
-					return nil, false
-				}
-				out = append(out, quoted...)
+			s := jsonString{start: i, end: end, text: text, name: next < len(data) && data[next] == ':'}
+			s.member = member && !s.name && text != ""
+			if !s.name {
+				texts = append(texts, structuredText{text: text, path: slices.Clone(path), scope: inArray()})
 			}
-			member = isName && credentialMember.MatchString(text)
+			found = append(found, s)
+			member = s.name && credentialMember.MatchString(text)
 			i = end
 		case member && (c == '-' || c >= '0' && c <= '9'):
+			s := jsonString{start: i, member: true, number: true}
 			for i < len(data) && strings.IndexByte("+-.eE0123456789", data[i]) >= 0 {
 				i++
 			}
-			out = append(out, `"`+redacted+`"`...)
+			s.end = i
+			found = append(found, s)
 			member = false
 		default:
+			switch c {
+			case '{', '[':
+				ids++
+				path, arrays = append(path, ids), append(arrays, c == '[')
+			case '}', ']':
+				path, arrays = path[:len(path)-1], arrays[:len(arrays)-1]
+			}
 			if strings.IndexByte(" \t\r\n:", c) < 0 {
 				member = false
 			}
-			out = append(out, c)
 			i++
 		}
 	}
-	return out, true
+	return found, texts, true
 }
 
 // redactXML redacts an XML document a text or an attribute value at a time,
-// for the reason redactJSON does, and encodes it again. ok is false when data
-// is not XML; the caller then redacts it as raw text.
+// for the reason redactJSON does (redactSiblings), and encodes it again. ok
+// is false when data is not XML; the caller then redacts it as raw text.
 func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
-	var out bytes.Buffer
-	enc := xml.NewEncoder(&out)
+	var (
+		tokens []xml.Token
+		texts  []structuredText
+		at     [][2]int // the token, and the attribute or -1 for a text
+		path   []int
+		ids    int
+	)
+	parent := func(depth int) int {
+		if depth > 0 && depth <= len(path) {
+			return path[depth-1]
+		}
+		return -1
+	}
 	for {
 		token, err := dec.RawToken()
 		if errors.Is(err, io.EOF) {
@@ -812,18 +981,42 @@ func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
 		if err != nil {
 			return nil, false
 		}
+		token = xml.CopyToken(token)
 		switch t := token.(type) {
 		case xml.StartElement:
-			t = t.Copy()
-			for i := range t.Attr {
-				t.Attr[i].Value = string(r.Redact([]byte(t.Attr[i].Value)))
+			for i, a := range t.Attr {
+				texts = append(texts, structuredText{text: a.Value, path: slices.Clone(path), scope: parent(len(path))})
+				at = append(at, [2]int{len(tokens), i})
 			}
-			token = t
+			ids++
+			path = append(path, ids)
+		case xml.EndElement:
+			if len(path) == 0 {
+				return nil, false
+			}
+			path = path[:len(path)-1]
 		case xml.CharData:
-			token = xml.CharData(r.Redact(t))
+			if len(bytes.TrimSpace(t)) > 0 {
+				texts = append(texts, structuredText{text: string(t), path: slices.Clone(path),
+					scope: parent(len(path) - 1)})
+				at = append(at, [2]int{len(tokens), -1})
+			}
 		case xml.Comment:
 			token = xml.Comment(r.Redact(t))
 		}
+		tokens = append(tokens, token)
+	}
+	for i, clean := range r.redactSiblings(texts) {
+		switch t := tokens[at[i][0]].(type) {
+		case xml.StartElement:
+			t.Attr[at[i][1]].Value = clean
+		case xml.CharData:
+			tokens[at[i][0]] = xml.CharData(clean)
+		}
+	}
+	var out bytes.Buffer
+	enc := xml.NewEncoder(&out)
+	for _, token := range tokens {
 		if err := enc.EncodeToken(token); err != nil {
 			return nil, false
 		}
