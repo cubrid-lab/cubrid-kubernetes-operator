@@ -184,7 +184,14 @@ var _ = Describe("Rebuild of a member's replacement storage on request (#117)", 
 		createClaim(m2, "pv-"+m2)
 		createMemberPod(ctx, key.Namespace, m2, nil)
 		pass(r)
-		Expect(stored().Status.MemberRebuildOffers).To(BeEmpty())
+		c = stored()
+		Expect(c.Status.WriteQuarantine).NotTo(BeNil(), "the member on the retained volume gives no role")
+		Expect(c.Status.MemberRebuildOffers).To(BeEmpty())
+		// Rule 2 alone keeps the offer back while the quarantine is in force;
+		// after its release the retained volume must still keep it back.
+		release(r)
+		Expect(stored().Status.MemberRebuildOffers).To(BeEmpty(),
+			"a retained volume the member ran the database on is not offered after the release")
 
 		By("the administrator replaces the third member's claim with an empty one; its new Pod gives no role, " +
 			"and rule 2 keeps the write path closed: nothing is offered")

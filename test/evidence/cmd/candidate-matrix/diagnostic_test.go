@@ -32,28 +32,44 @@ const diagnosticReason = "a diagnostic run is never qualifying evidence"
 // under the same variant and lane as the registered run, so the verifier must
 // never count it, whatever its raw verdict says: not as a pass, and not as a
 // fail caused by time limits alone. The candidate is No-Go with the reason
-// shown.
+// shown. The time-limit fail is a master-isolated overrun of
+// quarantine_limit, which qualifies as a disclosed measurement without the
+// marker: an overrun of the slave-isolated cut never qualifies, so it could
+// not show that the marker is checked before a disclosure is accepted.
 func TestVerifierNeverCountsADiagnosticRun(t *testing.T) {
 	why := "the read-write Brokers were also cut off the original master"
 	tests := []struct {
 		name    string
 		variant string
 		key     string
-		change  func(*evidence.Scenario)
+		// record, when set, records the result before the marker is added;
+		// such a record qualifies without the marker.
+		record func([]evidence.Summary)
+		change func(*evidence.Scenario)
 	}{
-		{"a pass of the slave-isolated cut", s07Slave, slaveIsolatedKey,
+		{"a pass of the slave-isolated cut", s07Slave, slaveIsolatedKey, nil,
 			func(sc *evidence.Scenario) {}},
-		{"a fail of time limits alone", s07Slave, slaveIsolatedKey, func(sc *evidence.Scenario) {
-			sc.Result, sc.Reason = evidence.Fail, "quarantine_limit exceeded"
-			sc.TimeLimitOnly, sc.ExceededLimits = true, map[string]string{"quarantine_limit": "41s > 30s"}
-		}},
-		{"a marker that is not a reason", s07MasterIsolated, masterIsolatedKey, func(sc *evidence.Scenario) {
+		{"a fail of time limits alone", s07MasterIsolated, masterIsolatedKey,
+			timeLimitOnly(vmRunID, s07MasterIsolated, quarantineLimit, "30s", "41s > 30s"),
+			func(sc *evidence.Scenario) {}},
+		{"a marker that is not a reason", s07MasterIsolated, masterIsolatedKey, nil, func(sc *evidence.Scenario) {
 			sc.Measurements[evidence.DiagnosticOnly] = false
 		}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.record != nil {
+				root, manifest := buildCandidate(t, tc.record)
+				out, ok := runVerifier(t, root, manifest, v01Families)
+				if !ok || !strings.Contains(out, overallGo) ||
+					!strings.Contains(recordedRow(t, out, tc.key), failDisclosed) {
+					t.Fatalf("without the marker, %s does not qualify as a disclosed measurement:\n%s", tc.name, out)
+				}
+			}
 			root, manifest := buildCandidate(t, func(runs []evidence.Summary) {
+				if tc.record != nil {
+					tc.record(runs)
+				}
 				sc := scenarioOf(runs, vmRunID, tc.variant)
 				sc.Measurements[evidence.DiagnosticOnly] = why
 				tc.change(sc)

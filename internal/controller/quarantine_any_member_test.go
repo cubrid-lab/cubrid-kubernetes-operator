@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	databasev1alpha1 "github.com/cubrid-lab/cubrid-kubernetes-operator/api/v1alpha1"
+	"github.com/cubrid-lab/cubrid-kubernetes-operator/internal/instancemanager"
 )
 
 // Rule 2 names every unverified member beside the one active master, whatever
@@ -210,5 +211,70 @@ func TestQuarantineDuringSeedingReleasesByItself(t *testing.T) {
 	}
 	if d.Released == nil || d.Released.Method != databasev1alpha1.WriteQuarantineReleasedAutomatically {
 		t.Fatalf("decision = %+v, want the quarantine released automatically", d)
+	}
+}
+
+// A rebuild of a lower-ranked slave can be offered and accepted inside the
+// cover of its old Pod's confirmed end, before rule 2 names the member: the
+// rebuild step reads only the quarantine in the status, and none is in
+// force yet. The member on its empty claim gives no role while it is
+// restored, so once the cover ends rule 2 names it, and the quarantine that
+// starts fails a rebuild whose restore was started: the claim and volume
+// are recorded in status.formerDataClaims and never offered again, even
+// after the quarantine is released. Nothing is deleted. This records the
+// present behavior; ADR-0005 section 8 ("Effect on rebuilding a slave")
+// lists the failure for a quarantine that starts during a rebuild, but not
+// an offer made inside the cover.
+func TestRebuildAcceptedInsideTheConfirmedEndCoverFailsWhenTheCoverEnds(t *testing.T) {
+	// The write quarantine: covered inside quarantineStartBound, named after it.
+	s := lowSlaveScenario(t)
+	s.confirmLowSlaveEnd(testNow)
+	for at := testNow.Add(time.Second); at.Sub(testNow) <= quarantineStartBound; at = at.Add(10 * time.Second) {
+		if d := s.pass(at, lowSlaveObs(at, noRoleAt(at))); d.Quarantine != nil {
+			t.Fatalf("a quarantine started %s inside the cover: %+v", at.Sub(testNow), d.Quarantine)
+		}
+	}
+	past := testNow.Add(quarantineStartBound + time.Second)
+	d := s.pass(past, lowSlaveObs(past, noRoleAt(past)))
+	wantUnverifiedQuarantine(t, d, q2)
+
+	// The rebuild step inside the cover: no quarantine in the status, so the
+	// member's empty replacement claim is offered.
+	f := newRebuildCopyFixture(t)
+	f.cluster.Status.MemberRebuild = nil
+	got, _, _ := f.pass()
+	if !slices.ContainsFunc(got.Status.MemberRebuildOffers, func(o databasev1alpha1.MemberRebuildOffer) bool {
+		return o.Member == cpTarget && o.ClaimUID == "claim-"+cpTarget
+	}) {
+		t.Fatalf("offers = %+v, want an offer for %s with no quarantine in force", got.Status.MemberRebuildOffers,
+			cpTarget)
+	}
+
+	// The rebuild was accepted and its restore started; the cover ends and
+	// the quarantine for the member is in the status.
+	f = newRebuildCopyFixture(t)
+	f.restoreRecorded(instancemanager.OpRestoring)
+	f.cluster.Status.WriteQuarantine = &databasev1alpha1.WriteQuarantine{Reason: d.Quarantine.Reason,
+		ObservedMaster: cpSource, Members: []databasev1alpha1.WriteQuarantineMember{{Name: cpTarget,
+			PodUID: "pod-" + cpTarget}}}
+	got, _, _ = f.pass()
+	ended := got.Status.LastMemberRebuild
+	if got.Status.MemberRebuild != nil || ended == nil || ended.State != databasev1alpha1.MemberRebuildFailed {
+		t.Fatalf("active %+v, last %+v, want the rebuild failed by the quarantine", got.Status.MemberRebuild, ended)
+	}
+	lost := databasev1alpha1.MemberDataClaim{Name: cpTarget, ClaimUID: "claim-" + cpTarget, VolumeName: "pv-" + cpTarget}
+	if !slices.Contains(got.Status.FormerDataClaims, lost) {
+		t.Fatalf("former data claims = %+v, want %+v recorded", got.Status.FormerDataClaims, lost)
+	}
+
+	// After a release the claim is still not offered: a new empty claim is
+	// needed.
+	f.cluster = got
+	f.cluster.Status.WriteQuarantine = nil
+	got, _, _ = f.pass()
+	if slices.ContainsFunc(got.Status.MemberRebuildOffers, func(o databasev1alpha1.MemberRebuildOffer) bool {
+		return o.Member == cpTarget
+	}) {
+		t.Fatalf("offers = %+v, want none for %s's recorded claim", got.Status.MemberRebuildOffers, cpTarget)
 	}
 }

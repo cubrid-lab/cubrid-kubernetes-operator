@@ -47,9 +47,13 @@ const (
 	vmLab       = "needs the VM lab"
 	s00Record   = "S00/record.json"
 	s03History  = "S03/history.jsonl"
-	notProven   = "fault_not_confirmed"
-	testRunName = "run-1"
-	imRestart   = "instance-manager-restart"
+	// twoMastersHealthy is an outcome that must never happen.
+	twoMastersHealthy = "two masters reported healthy"
+	// brokersAlsoCut is why a run was a diagnostic.
+	brokersAlsoCut = "the Brokers were also cut"
+	notProven      = "fault_not_confirmed"
+	testRunName    = "run-1"
+	imRestart      = "instance-manager-restart"
 )
 
 // runDir returns a run directory holding the given evidence files.
@@ -188,10 +192,10 @@ func TestJudge(t *testing.T) {
 			wantReason: "fault was not confirmed",
 		},
 		"pass with a forbidden outcome": {
-			in: Scenario{Result: Pass, NeverEvents: []string{"two masters reported healthy"},
+			in: Scenario{Result: Pass, NeverEvents: []string{twoMastersHealthy},
 				Evidence: []string{s03History}},
 			want:       Fail,
-			wantReason: "two masters reported healthy",
+			wantReason: twoMastersHealthy,
 		},
 		"pass with a missing evidence file": {
 			in:         Scenario{Result: Pass, Evidence: []string{s03History, "S03/timeline.jsonl"}},
@@ -215,7 +219,7 @@ func TestJudge(t *testing.T) {
 		},
 		"pass of a diagnostic run": {
 			in: Scenario{Result: Pass, FaultConfirmed: new(true), Evidence: []string{s03History},
-				Measurements: map[string]any{DiagnosticOnly: "the Brokers were also cut"}},
+				Measurements: map[string]any{DiagnosticOnly: brokersAlsoCut}},
 			want:       Blocked,
 			wantReason: "diagnostic only, never a qualifying result: the Brokers were also cut",
 		},
@@ -225,9 +229,22 @@ func TestJudge(t *testing.T) {
 			want:       Blocked,
 			wantReason: "diagnostic only",
 		},
+		"pass of a diagnostic run that saw an outcome that must never happen": {
+			in: Scenario{Result: Pass, FaultConfirmed: new(true), Evidence: []string{s03History},
+				NeverEvents:  []string{twoMastersHealthy},
+				Measurements: map[string]any{DiagnosticOnly: brokersAlsoCut}},
+			want:       Fail,
+			wantReason: twoMastersHealthy,
+		},
+		"pass of a diagnostic run whose fault was not confirmed": {
+			in: Scenario{Result: Pass, FaultConfirmed: new(false), Evidence: []string{s03History},
+				Measurements: map[string]any{DiagnosticOnly: brokersAlsoCut}},
+			want:       Fail,
+			wantReason: "fault was not confirmed",
+		},
 		"fail of a diagnostic run keeps its fail": {
 			in: Scenario{Result: Fail, Reason: "an acknowledged write is missing",
-				Measurements: map[string]any{DiagnosticOnly: "the Brokers were also cut"}},
+				Measurements: map[string]any{DiagnosticOnly: brokersAlsoCut}},
 			want:       Fail,
 			wantReason: "an acknowledged write is missing",
 		},

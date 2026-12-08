@@ -791,6 +791,17 @@ func memberRebuildStep(r *haRun) {
 						"this step releases only the quarantine of a member without storage: %s",
 						q.Reason, databasev1alpha1.WriteQuarantinedMemberUnverified, quarantineSummary(q))).Now()
 				}
+				// The Operator decides the quarantine and the offers in the
+				// same pass and writes them in the same status, so an offer
+				// for the new claim in the read that shows a quarantine was
+				// published while writes were quarantined. It is checked
+				// before anything is released.
+				if i := slices.IndexFunc(c.Status.MemberRebuildOffers, func(o databasev1alpha1.MemberRebuildOffer) bool {
+					return o.Member == member && o.ClaimUID == newClaimUID
+				}); i >= 0 {
+					StopTrying(fmt.Sprintf("the Operator offers the rebuild of %s on its new claim %s while a "+
+						"write quarantine is in force: %s", member, newClaimUID, quarantineSummary(q))).Now()
+				}
 				// A manual release accepts, for every member the
 				// quarantine records, that writes only that member
 				// acknowledged may be lost. The step accepts that
