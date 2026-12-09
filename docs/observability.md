@@ -1584,7 +1584,8 @@ A member is listed only when all of these hold in the latest observation:
   needs a manual release before it is offered, and the release exempts the
   member only for the Operator process that accepted it;
 - the member is not inside the 90-second cover after the kubelet confirmed
-  its old Pod's end (it has no record in `status.memberTerminations`). Rule 2
+  its old Pod's end (it has no record in `status.memberTerminations` whose
+  `confirmedAt` is less than 90 seconds ago). Rule 2
   does not name it then, but unless it is verified as a slave first, a write
   quarantine for it starts when the cover ends, and that quarantine would
   fail a rebuild whose restore had started. Wait for that quarantine, release

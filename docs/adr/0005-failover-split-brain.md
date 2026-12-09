@@ -855,7 +855,8 @@ while a member is spared a quarantine only by that cover (it has a record in
 `status.memberTerminations`; a manual release's exemption is no such
 cover), the Operator offers no rebuild for it, refuses a request for it, and
 withdraws its accepted rebuild whose restore has not started, also in an
-observation that could not be read. The refusal says that, unless the member
+observation that could not be read (where it cannot be told whether the
+restore has started, nothing is withdrawn and nothing is copied). The refusal says that, unless the member
 is verified as a slave first, a quarantine for it starts when the cover ends,
 and that it is to be released before the rebuild is requested. A member
 verified inside the cover loses the record and is not refused by this
