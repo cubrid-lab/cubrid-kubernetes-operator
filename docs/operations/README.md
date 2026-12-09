@@ -349,18 +349,23 @@ Expected result:
   assume that ordinal 0 is the master. Direct `csql` bypasses the write
   quarantine, which closes only the `-rw` Brokers, so this and every later
   direct write or `DROP TABLE` on this page first checks
-  `status.writeQuarantine` and runs nothing when it is set or unreadable:
+  `status.writeQuarantine` and runs nothing when it is set or unreadable. That
+  guard is a point-in-time check: it does not stop a quarantine that starts after
+  the read and before `csql` connects, and the same limit applies to every other
+  direct-write guard on this page. An empty `status.currentPrimary` on an HA
+  cluster also stops it:
 
   ```sh
-  POD="$CLUSTER-0"     # HA: POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"
-  if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ]; then
+  MODE=standalone   # set MODE=ha on an HA cluster
+  if [ "$MODE" = ha ]; then POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"; else POD="$CLUSTER-0"; fi
+  if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ] && [ -n "$POD" ]; then
     kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c '
     export PATH="$CUBRID/bin:$PATH"
     csql -u dba -c "CREATE TABLE install_check (id INT PRIMARY KEY, note VARCHAR(40));" "appdb@$(hostname)" &&
     csql -u dba -c "INSERT INTO install_check VALUES (1, '"'"'installed'"'"');" "appdb@$(hostname)" &&
     csql -u dba -c "SELECT id, note FROM install_check;" "appdb@$(hostname)"'
   else
-    echo "STOP: nothing was run; a write quarantine is set or could not be read: $Q"
+    echo "STOP: nothing was run; a write quarantine is set or could not be read, or no member is named: '$Q' '$POD'"
   fi
   ```
 
@@ -379,11 +384,11 @@ Drop the check table afterwards, unless you need it for the
 [restore procedure](backup-restore.md#7-procedure-restore-into-a-new-cluster):
 
 ```sh
-if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ]; then
+if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ] && [ -n "$POD" ]; then
   kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c \
     'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "DROP TABLE install_check;" "$1@$(hostname)"' _ "<database>"
 else
-  echo "STOP: nothing was run; a write quarantine is set or could not be read: $Q"
+  echo "STOP: nothing was run; a write quarantine is set or could not be read, or no member is named: '$Q' '$POD'"
 fi
 ```
 
@@ -545,12 +550,13 @@ writes (`$CLUSTER-0` for a standalone cluster, the member in
 
 ```sh
 kubectl -n "$CLIENT_NS" delete pod broker-client
-POD="$CLUSTER-0"     # HA: POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"
-if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ]; then
+MODE=standalone   # set MODE=ha on an HA cluster
+if [ "$MODE" = ha ]; then POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"; else POD="$CLUSTER-0"; fi
+if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ] && [ -n "$POD" ]; then
   kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c \
     'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "DROP TABLE broker_check;" "$1@$(hostname)"' _ "<database>"
 else
-  echo "STOP: nothing was run; a write quarantine is set or could not be read: $Q"
+  echo "STOP: nothing was run; a write quarantine is set or could not be read, or no member is named: '$Q' '$POD'"
 fi
 ```
 
@@ -798,47 +804,55 @@ kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarant
 
 Continue only when the claim UID and volume of `data-$MEMBER` match the
 member's entry in `status.memberDataClaims`, `PrimaryResolved`, `HAReady` and
-`ReplicationHealthy` are `True`, and `status.writeQuarantine` is empty. Then
+`ReplicationHealthy` are `True`, `status.writeQuarantine` is empty, and both
+`status.lastObservedTime` and every member's `lastObservedTime` are less than
+60 seconds old (older status is stale: a stopped Operator leaves the last
+`True` conditions and an empty quarantine in place). Then
 commit one marker row on the observed master and read it on every member over
 TCP (`<db>@<member hostname>`, never `<db>@localhost`; the table has a
 primary key, or it is not replicated):
 
 ```sh
 POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"
-if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ]; then
+RUN="after-restart-$(date -u +%Y%m%dT%H%M%SZ)"
+WROTE=
+if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ] && [ -n "$POD" ]; then
   kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c '
   export PATH="$CUBRID/bin:$PATH"
   csql -u dba -c "CREATE TABLE restart_check (id INT PRIMARY KEY, note VARCHAR(40));" "$1@$(hostname)" &&
-  csql -u dba -c "INSERT INTO restart_check VALUES (1, '"'"'after restart'"'"');" "$1@$(hostname)"' _ "$DB"
-else
-  echo "STOP: nothing was run; a write quarantine is set or could not be read: $Q"
+  csql -u dba -c "INSERT INTO restart_check VALUES (1, '"'"'$2'"'"');" "$1@$(hostname)"' _ "$DB" "$RUN" && WROTE=1
 fi
 
-for ordinal in 0 1 2; do
-  printf '%s\n' "$CLUSTER-$ordinal"
-  kubectl -n "$NS" exec "$CLUSTER-$ordinal" -c cubrid -- bash -c \
-    'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "SELECT id, note FROM restart_check;" "$1@$(hostname)"' \
-    _ "$DB" || echo "FAILED: could not read $CLUSTER-$ordinal"
-done
+if [ -n "$WROTE" ]; then
+  for ordinal in 0 1 2; do
+    printf '%s\n' "$CLUSTER-$ordinal"
+    kubectl -n "$NS" exec "$CLUSTER-$ordinal" -c cubrid -- bash -c \
+      'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "SELECT id, note FROM restart_check WHERE note = '"'"'$2'"'"';" "$1@$(hostname)"' \
+      _ "$DB" "$RUN" || echo "FAILED: could not read $CLUSTER-$ordinal"
+  done
+else
+  echo "STOP: this run wrote no marker (a quarantine, no named primary, a failed write, or a restart_check table left by an earlier run); nothing is read, because an older row would look like this run's"
+fi
 ```
 
 **Expected result.** The member is `ready` with role `slave` (or `master`, if
 CUBRID elected it), every member has a fresh `lastObservedTime`, `failCount`
-is empty or zero, and the marker row, `1` and `'after restart'`, is printed
-on all three members. A slave may need some seconds to apply it; repeat only
+is empty or zero, and the marker row of this run, `1` and its `after-restart-`
+value, is printed on all three members. A slave may need some seconds to apply it; repeat only
 the read, never the write. Drop the table on the master afterwards (command
-below). One new row reaching every member shows that
+below; if this run printed `STOP` because an earlier run left the table, drop
+it the same way once no quarantine is set). One new row reaching every member shows that
 replication runs now; it does not show that writes acknowledged before the
 restart are on every member (see [known limitations](#known-limitations)).
 To check those, compare the rows your application recorded as acknowledged.
 
 ```sh
 POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"
-if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ]; then
+if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ] && [ -n "$POD" ]; then
   kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c \
     'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "DROP TABLE restart_check;" "$1@$(hostname)"' _ "$DB"
 else
-  echo "STOP: nothing was run; a write quarantine is set or could not be read: $Q"
+  echo "STOP: nothing was run; a write quarantine is set or could not be read, or no member is named: '$Q' '$POD'"
 fi
 ```
 
