@@ -529,7 +529,10 @@ spec:
 
 ```sh
 CLIENT_NS="$NS"        # or the namespace spec.networkPolicy.clients admits
-kubectl -n "$CLIENT_NS" delete pod broker-client --ignore-not-found   # a Pod that failed once does not restart
+# A Pod that failed once does not restart. Keep what an earlier run recorded, then delete it:
+kubectl -n "$CLIENT_NS" get pod broker-client -o jsonpath='{.status.phase}{"\n"}' 2>/dev/null &&
+  kubectl -n "$CLIENT_NS" logs broker-client > broker-client-previous.log 2>&1
+kubectl -n "$CLIENT_NS" delete pod broker-client --ignore-not-found
 kubectl -n "$CLIENT_NS" apply -f <your-broker-client>.yaml
 kubectl -n "$CLIENT_NS" get pod broker-client -w     # until Completed or Error; stop with Ctrl-C
 kubectl -n "$CLIENT_NS" logs broker-client
@@ -784,7 +787,14 @@ master stays the only active master. Wait for that. A manual release accepts
 that acknowledged writes may be lost.
 
 **Prerequisites.** `NS`, `CLUSTER`, `DB` and `MEMBER` (for example
-`<cluster>-1`) are set; you may commit one marker row to the database. If the cluster names a DBA
+`<cluster>-1`) are set; `CLAIM_UID` is the UID of `data-$MEMBER` that you recorded
+before the restart (`kubectl -n "$NS" get pvc "data-$MEMBER" -o jsonpath='{.metadata.uid}'`);
+you may commit one marker row to the database. Do not rely on
+`status.memberDataClaims` alone for the claim: the Operator rewrites it to a
+replacement claim once the recreated Pod runs the database, so a replacement
+would pass that comparison. Without a recorded UID, a claim created after the
+event that restarted the member is a replacement (read its `creationTimestamp`);
+stop and use the rebuild. If the cluster names a DBA
 password Secret, follow [DBA password](dba-password.md) for every `csql` command
 below; they assume an empty password.
 
@@ -808,8 +818,8 @@ kubectl -n "$NS" get cubridcluster "$CLUSTER" \
 kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}{"\n"}'
 ```
 
-Continue only when the claim UID and volume of `data-$MEMBER` match the
-member's entry in `status.memberDataClaims`, `PrimaryResolved`, `HAReady` and
+Continue only when the claim UID of `data-$MEMBER` equals `CLAIM_UID`, its UID
+and volume match the member's entry in `status.memberDataClaims`, `PrimaryResolved`, `HAReady` and
 `ReplicationHealthy` are `True`, `status.writeQuarantine` is empty, and both
 `status.lastObservedTime` and every member's `lastObservedTime` are less than
 60 seconds old (older status is stale: a stopped Operator leaves the last
@@ -866,7 +876,7 @@ fi
 
 | Seen | Do |
 |---|---|
-| The claim UID or volume differs from `status.memberDataClaims` | The member runs on a replaced claim; this is not a restart. Stop and follow [rebuilding a member](../observability.md#rebuilding-a-member). |
+| The claim UID differs from `CLAIM_UID`, or the UID or volume differs from `status.memberDataClaims` | The member runs on a replaced claim; this is not a restart. Stop and follow [rebuilding a member](../observability.md#rebuilding-a-member). |
 | The member has no entry in `status.memberDataClaims` | The Operator has not recorded which claim held its database, so the claim cannot be compared. Do not write; keep the claim and ask a maintainer. |
 | `status.writeQuarantine` is set | Do not write. If it is `WriteQuarantinedMemberUnverified` and names only the restarted member, wait and read again: it releases automatically once the member is verified. Otherwise, or if it stays, read its `reason` and follow [the write quarantine](../observability.md#the-write-quarantine). Do not release it by hand just to end the wait; a manual release accepts that acknowledged writes may be lost. |
 | `ReplicationHealthy=False` (`ReplicationStalled`, `ApplyFailures`, `LogCopyStalled`) | Follow the reason in [Conditions](../observability.md#conditions) and, for `LogCopyStalled`, [its runbook](../observability.md#runbook-a-slave-whose-copy-of-the-masters-log-does-not-grow). The Operator changes nothing because of it. |
