@@ -22,10 +22,9 @@ package e2e
 import "testing"
 
 // The rebuild step empties a slave ranked below the master whenever there is
-// one, because a member without a database that outranks the master starts a
-// write quarantine that never ends by itself. Only when every slave outranks
-// the master, as when the earlier steps left hab-2 as master (#1058), does it
-// empty one that outranks it and report that a manual release is needed.
+// one. Only when every slave outranks the master, as when the earlier steps
+// left hab-2 as master (#1058), does it empty one that outranks it and report
+// so. Either way its write quarantine needs the manual release.
 func TestRebuildTargetIsRankedBelowTheMasterWhenPossible(t *testing.T) {
 	members := []string{"hab-0", "hab-1", "hab-2"}
 	for _, tc := range []struct {

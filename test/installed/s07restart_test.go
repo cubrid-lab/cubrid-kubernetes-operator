@@ -85,8 +85,8 @@ func TestValidateS07PartitionOperatorRestart(t *testing.T) {
 		t.Errorf("master-isolated with the option skips the -timeout check: %v", err)
 	}
 	for name, change := range map[string]func(*HAConfig){
-		"no partition fault": func(c *HAConfig) { c.Fault = "" },
-		"the control":        func(c *HAConfig) { c.Fault = FaultPartitionSlaveIsolated },
+		"no partition fault":   func(c *HAConfig) { c.Fault = "" },
+		"the lower-ranked cut": func(c *HAConfig) { c.Fault = FaultPartitionSlaveIsolated },
 	} {
 		c := restartConfig(t)
 		change(&c)

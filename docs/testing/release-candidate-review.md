@@ -332,7 +332,12 @@ into the bundles. The rules, failing closed:
   `exceededLimits` entry names a must-not-exceed limit of the variant
   (`failover_limit` for S03 `graceful`, or `rejoin_limit` in an S03
   record written before S03 stopped being judged by it; `failover_limit`
-  for S04, `quarantine_limit` for S07) and reads `<measured> > <limit>`
+  for S04, `quarantine_limit` for S07 `master-isolated` and
+  `higher-rank-isolated`; none for S07 `slave-isolated`, which since the
+  decision of 2026-12-08 UTC on ADR-0005 section 8 must stop new-connection
+  writes within `quarantine_limit` and have its path seen closed earlier than
+  60 s after the cut, so the marker on it is No-Go) and reads
+  `<measured> > <limit>`
   with the recorded limit and a measured value over it, that measured
   value equals, to the millisecond the runners round to, the measurement
   the limit judges (`recoveryTime` for `failover_limit` and

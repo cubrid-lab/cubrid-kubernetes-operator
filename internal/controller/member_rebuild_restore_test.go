@@ -241,7 +241,12 @@ func TestRebuildCopyWaitsForTheRebuildRestoreCapability(t *testing.T) {
 
 // After an Operator restart in the middle of the restore, the rebuild keeps
 // its operation ID and keys and only polls the recorded restore: nothing is
-// started again (#1043).
+// started again (#1043). The test runs the rebuild step alone
+// (reconcileMemberRebuild) with no write quarantine in the status. It does not
+// cover a full reconcile with the write quarantine step: there, a restart ends
+// the exemption of the manual release that preceded the rebuild, so a member
+// that gives no role during the restore is named, and the quarantine that
+// starts fails the rebuild (ADR-0005 section 8).
 func TestRebuildRestartMidRestoreOnlyPolls(t *testing.T) {
 	f := newRebuildCopyFixture(t)
 	f.restoreRecorded(instancemanager.OpRestoring)

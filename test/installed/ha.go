@@ -174,6 +174,16 @@ type HAConfig struct {
 	// dropped) or outbound (what it sends them is dropped). The manager Pod
 	// is cut both ways whatever the direction.
 	PartitionDirection string
+	// PartitionEngineLogs makes S07 keep the cut-off member's applier
+	// readings, sockets and HA log tails once while the cut holds and its
+	// server is registered_and_to_be_active, and again at the end when the
+	// cluster settled. A diagnostic, off by default; it is never judged.
+	PartitionEngineLogs bool
+	// PartitionBrokerCut makes the slave-isolated cut also cut each
+	// read-write Broker Pod off the original master, both ways, for as long
+	// as the member cut holds. A diagnostic, off by default: its result is
+	// never a qualifying one (evidence.DiagnosticOnly).
+	PartitionBrokerCut bool
 	// StablePeriod is how long the clients must stay acknowledged after the
 	// fault (stable_period); ResyncLimit bounds the replacement manager's
 	// first fresh status (operator_resync_limit), and in S11 and S12
@@ -519,6 +529,10 @@ type haRun struct {
 	members  []string
 	history  strings.Builder
 	files    []string
+	// filesMu guards the additions to files made by write: the engine capture
+	// of -partition-engine-logs writes beside the sweeps while the cut holds.
+	// The other uses of files run after that capture has ended.
+	filesMu sync.Mutex
 	// labOperations counts LAB01's own workload by outcome, taken when its
 	// workload ended. Later scenarios append their clients to the shared
 	// history, so the history's counts at the end are not LAB01's.
@@ -1159,6 +1173,8 @@ func (h *haRun) write(rel string, data []byte) error {
 	if err := h.redactor.WriteFile(h.cfg.EvidenceDir, rel, data); err != nil {
 		return err
 	}
+	h.filesMu.Lock()
+	defer h.filesMu.Unlock()
 	if !slices.Contains(h.files, rel) {
 		h.files = append(h.files, rel)
 	}

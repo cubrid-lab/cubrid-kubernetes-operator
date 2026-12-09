@@ -294,24 +294,20 @@ func checkQuarantineRelease(t *testing.T, label string, in quarantineInput, d qu
 // rule 2 starts one when it applies, and nothing but rules 1 and 2 does.
 func checkQuarantineStart(t *testing.T, label string, in quarantineInput, d quarantineDecision, masters []string) {
 	t.Helper()
-	ranked := func(u, m string) bool {
-		return slices.Index(in.Members, u) < slices.Index(in.Members, m) || u == in.LastResolvedPrimary
-	}
-	// Rule 2: exactly one active master M and an unverified member that
-	// outranks M or is the last resolved primary, other than a pending one,
-	// start a quarantine in this pass.
+	// Rule 2: exactly one active master M and an unverified member other
+	// than a pending one, whatever its rank (since 2026-12-08 UTC), start a
+	// quarantine in this pass.
 	if len(masters) == 1 && !in.IdentitiesUnknown && d.Quarantine == nil {
 		for _, u := range d.Unverified {
-			if ranked(u, masters[0]) && !slices.Contains(d.Pending, u) {
+			if !slices.Contains(d.Pending, u) {
 				t.Fatalf("%s: %s is unverified beside the only active master %s, and no quarantine started",
 					label, u, masters[0])
 			}
 		}
 	}
 	// Rule 3: nothing else starts one. A rule 2 quarantine is recorded
-	// beside the one active master and names only unverified members that
-	// outrank it or are the last resolved primary, at least one of them not
-	// pending.
+	// beside the one active master and names only unverified members, at
+	// least one of them not pending.
 	q := d.Quarantine
 	switch {
 	case q == nil, len(masters) > 1:
@@ -322,9 +318,9 @@ func checkQuarantineStart(t *testing.T, label string, in quarantineInput, d quar
 	default:
 		trigger := false
 		for _, member := range q.Members {
-			if !slices.Contains(d.Unverified, member.Name) || !ranked(member.Name, masters[0]) {
-				t.Fatalf("%s: the quarantine names %s, which is not an unverified member that outranks %s or "+
-					"is the last resolved primary %q", label, member.Name, masters[0], in.LastResolvedPrimary)
+			if !slices.Contains(d.Unverified, member.Name) {
+				t.Fatalf("%s: the quarantine beside %s names %s, which is not an unverified member", label,
+					masters[0], member.Name)
 			}
 			trigger = trigger || !slices.Contains(d.Pending, member.Name)
 		}
@@ -880,31 +876,64 @@ func (p poc40Run) timeline(t *testing.T) labTimeline {
 	}
 }
 
+// releasedBySelf checks a replay of a cut of a member beside the master ha-0
+// that ends with every member healthy: a quarantine may start, but only
+// WriteQuarantinedMemberUnverified beside ha-0 naming ha-1, never one that
+// needs a person, and it is released automatically after the cut.
+func releasedBySelf(t *testing.T, r *quarantineReplay) {
+	t.Helper()
+	for _, p := range r.passes {
+		q := p.decision.Quarantine
+		if q == nil {
+			continue
+		}
+		if q.Reason != databasev1alpha1.WriteQuarantinedMemberUnverified || q.ObservedMaster != labHA0 ||
+			!slices.Equal(memberNamesOf(q.Members), []string{labHA1}) {
+			t.Fatalf("%s: quarantine at %s: %+v, want only %s beside %s naming %s", r.label, p.at, q,
+				databasev1alpha1.WriteQuarantinedMemberUnverified, labHA0, labHA1)
+		}
+	}
+	if last := r.passes[len(r.passes)-1]; last.decision.Quarantine != nil {
+		t.Fatalf("%s: quarantine still in force at %s, after the cluster was healthy again: %+v", r.label,
+			last.at, last.decision.Quarantine)
+	}
+}
+
+// healthyTail is how long a replay goes on after the recorded end with every
+// member answering as before the fault: long enough for the automatic
+// release (two verifying answers, then two passes quarantineReleaseInterval
+// apart) at the slowest cadence.
+const healthyTail = 90 * time.Second
+
 // POC-40 on the VM lab: the master ha-0, also the last resolved primary, cut
-// off with no other member's server ever becoming active. Whatever the
-// unknown transitions and the pass cadence, no quarantine starts: in case 1
-// the Operator reaches no active master (rule 3), and in case 2 it reaches
-// only ha-0, which no member outranks. The writes ha-0 kept taking were all
-// kept in that run, as ADR-0005, section 8, records.
+// off with no other member's server ever becoming active. In case 1 the
+// Operator reaches no active master for most of the cut (rule 3). In case 2
+// it reaches ha-0 as the only active master while ha-1 gives no role or
+// reports itself master with a server not yet active: ha-1 is unverified, and
+// since the decision of 2026-12-08 UTC rule 2 names it whatever its rank
+// (ADR-0005, section 8), so writes through -rw are refused for the cut,
+// although in that run every write ha-0 took was kept. Whatever the unknown
+// transitions and the pass cadence, no quarantine needs a person: each is
+// released automatically once ha-1 answers as a slave again. Before the
+// decision no quarantine started in any of these replays.
 func TestQuarantineReplayOfPOC40Partitions(t *testing.T) {
 	for _, run := range poc40Runs {
 		t.Run(run.name, func(t *testing.T) {
-			run.timeline(t).forEachReplay(t, func(t *testing.T, r *quarantineReplay) {
-				for _, p := range r.passes {
-					if p.decision.Quarantine != nil {
-						t.Fatalf("%s: quarantine at %s: %+v", r.label, p.at, p.decision.Quarantine)
-					}
-				}
-			})
+			l := run.timeline(t)
+			l.end = l.end.Add(healthyTail)
+			l.forEachReplay(t, releasedBySelf)
 		})
 	}
 }
 
-// The VM-lab runs of 2026-11-18 UTC on #115 that are no-trigger controls: the
-// master ha-0 cut off (09:02, raw heartbeat states kept: ha-1 a heartbeat
-// master whose server stayed registered_and_to_be_active, ha-0 unreachable
-// in 32 of 32 sweeps), and a lower-ranked slave ha-1 cut off (07:51). No
-// quarantine started in either, and none starts in the replay.
+// The VM-lab runs of 2026-11-18 UTC on #115 that were no-trigger controls
+// before the decision of 2026-12-08 UTC: the master ha-0 cut off (09:02, raw
+// heartbeat states kept: ha-1 a heartbeat master whose server stayed
+// registered_and_to_be_active, ha-0 unreachable in 32 of 32 sweeps), and a
+// lower-ranked slave ha-1 cut off (07:51). No quarantine started in either
+// run. Rule 2 now names ha-1 whenever ha-0 is seen as the only active master
+// and ha-1 is unverified, so the slave cut starts a quarantine; in every
+// replay it is released automatically after the cut, and none needs a person.
 func TestQuarantineReplayOfVMLabNoTriggerControls(t *testing.T) {
 	day := "2026-11-18"
 	for _, l := range []labTimeline{
@@ -922,7 +951,7 @@ func TestQuarantineReplayOfVMLabNoTriggerControls(t *testing.T) {
 				// Seen removed: ha-0 active again, ha-1 and ha-2 slaves.
 				{from: labTime(t, day, "09:05:40.3"), states: labStates(one(labActive), one(labSlave), one(labSlave))},
 			},
-			end: labTime(t, day, "09:07:35.5"),
+			end: labTime(t, day, "09:07:35.5").Add(healthyTail),
 		},
 		{
 			name: "partition-slave-isolated 2026-11-18 07:51", lastResolved: labHA0,
@@ -934,15 +963,17 @@ func TestQuarantineReplayOfVMLabNoTriggerControls(t *testing.T) {
 					one(labSlave))},
 				{from: labTime(t, day, "07:54:14.4"), states: labStates(one(labActive), one(labSlave), one(labSlave))},
 			},
-			end: labTime(t, day, "07:56:21"),
+			end: labTime(t, day, "07:56:21").Add(healthyTail),
 		},
 	} {
 		t.Run(l.name, func(t *testing.T) {
+			slaveCut := strings.HasPrefix(l.name, "partition-slave-isolated")
 			l.forEachReplay(t, func(t *testing.T, r *quarantineReplay) {
-				for _, p := range r.passes {
-					if p.decision.Quarantine != nil {
-						t.Fatalf("%s: quarantine at %s: %+v", r.label, p.at, p.decision.Quarantine)
-					}
+				releasedBySelf(t, r)
+				started := slices.ContainsFunc(r.passes, func(p replayPass) bool { return p.decision.Quarantine != nil })
+				if slaveCut && !started {
+					t.Fatalf("%s: no quarantine while %s was cut off beside the only active master %s", r.label,
+						labHA1, labHA0)
 				}
 			})
 		})

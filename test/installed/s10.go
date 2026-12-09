@@ -82,8 +82,8 @@ const (
 // run to go on, not the contract's limit: the rebuild is judged by
 // rebuild_limit alone. s10ReplaceBound bounds the replacement of the claim and
 // Pod, s10ListBound the listing of the new volume, s10OfferBound the offer,
-// including the manual release of a write quarantine when the target
-// outranks the master, s10RebuildBound the rebuild from the request until it
+// including the manual release of the target's write quarantine, which every
+// target needs, s10RebuildBound the rebuild from the request until it
 // ends, and s10SlaveBound the rebuilt member's return as a slave. s10Slack
 // covers the reads without a bound of their own: the claims, the fail count
 // and the client's history.
@@ -97,6 +97,15 @@ var (
 	// s10RebuildMargin is added to a set rebuild_limit for the rebuild's
 	// wait, so that the wait never ends before the limit could judge it.
 	s10RebuildMargin = 5 * time.Minute
+	// s10OtherMembersGrace is how long, without a break, the run waits while
+	// the write quarantine in force records a member beside the target, as
+	// after a missed role probe of the other slave, before S10 is blocked. It
+	// is the grace the Kind rebuild step gives (otherQuarantineGrace). The
+	// Operator keeps a recorded member until the quarantine is released, even
+	// after that member answers again, so the wait ends blocked unless the
+	// quarantine in force comes to record the target alone, as a new
+	// quarantine after another party's release would.
+	s10OtherMembersGrace = 90 * time.Second
 )
 
 // s10WriteTimes is s10Record.WriteTimes.
@@ -171,15 +180,16 @@ type s10Rebuild struct {
 
 // s10Record is what S10 records besides its data report: the target and why
 // it was chosen, every member's claim before and after, the fault and its
-// confirmation, the release of a write quarantine when the target outranks
-// the master, the offer, the rebuild, and the rebuilt member's return.
+// confirmation, the manual release of the target's write quarantine, the
+// offer, the rebuild, and the rebuilt member's return.
 type s10Record struct {
 	Master string   `json:"master"`
 	Slaves []string `json:"slaves"`
 	Member string   `json:"member"`
 	// OutranksMaster says that the target has a lower ordinal than the only
-	// active master: its loss starts a write quarantine only a person may
-	// release (rebuildTarget).
+	// active master (rebuildTarget). Since the decision of 2026-12-08 UTC on
+	// ADR-0005 section 8 the loss of any target starts a write quarantine
+	// that only a person releases, so it no longer changes the procedure.
 	OutranksMaster bool                `json:"outranksMaster"`
 	ClaimsBefore   map[string]s10Claim `json:"claimsBefore"`
 	PodUIDBefore   string              `json:"podUIDBefore,omitempty"`
@@ -199,8 +209,11 @@ type s10Record struct {
 	// ListingNotKept is why the listing of the new volume could not be
 	// written to the evidence, when it could not.
 	ListingNotKept string `json:"newVolumeListingNotKept,omitempty"`
-	// ReleasedQuarantine is the generation of the write quarantine the run
-	// released manually, when it released one.
+	// ReleaseRequested is the generation of the write quarantine whose
+	// release token the run set, and ReleasedQuarantine that generation once
+	// status.lastWriteQuarantineRelease recorded the run's own manual release
+	// of it (s10Released); a release the Operator refused leaves it empty.
+	ReleaseRequested   string      `json:"releaseRequested,omitempty"`
 	ReleasedQuarantine string      `json:"releasedQuarantine,omitempty"`
 	Offer              *s10Offer   `json:"offer,omitempty"`
 	OfferedAt          *time.Time  `json:"offeredAt,omitempty"`
@@ -236,15 +249,14 @@ type s10Record struct {
 
 // rebuildTarget picks the slave whose storage S10 replaces, by the Kind
 // step's rule. members are the cluster's members in the order of their
-// ordinals. A member that gives no role while it outranks the only active
-// master (has a lower ordinal) is an unverified member, and the Operator
-// quarantines the read-write path for it (ADR-0005, section 8); a member with
-// an empty data volume never answers, so that quarantine is not released
-// automatically. The first slave ranked below the master is therefore
-// preferred. When every slave outranks the master, the first slave is
-// returned with outranksMaster set, and the run releases the quarantine as an
-// administrator would. A master that is not among members counts as ranked
-// below every slave. The master is never returned.
+// ordinals. The first slave ranked below the master is preferred; when every
+// slave outranks the master, the first slave is returned with
+// outranksMaster set. Either way, the member with an empty data volume never
+// answers, so the Operator quarantines the read-write path for it (ADR-0005
+// section 8, for any unverified member since the decision of 2026-12-08 UTC)
+// and that quarantine is not released automatically: the run releases it as
+// an administrator would (s10WaitOffer). A master that is not among members
+// counts as ranked below every slave. The master is never returned.
 func rebuildTarget(master string, slaves, members []string) (member string, outranksMaster bool) {
 	if at := slices.Index(members, master); at >= 0 {
 		for _, m := range members[at+1:] {
@@ -313,9 +325,9 @@ func s10Measurements() map[string]any {
 //     The fault is confirmed by a claim with a new UID bound to a new
 //     volume, a new Pod, and a read-only listing of the new database
 //     directory without the database;
-//  3. when the slave outranks the master, the write quarantine its loss
-//     starts is released with its current token, as the manual release
-//     documents;
+//  3. the write quarantine the slave's loss starts, whatever its rank, is
+//     released with its current token, as the manual release documents, and
+//     no rebuild is requested before that release;
 //  4. a client starts writing through the read-write Service, and the
 //     offered token is set in the rebuild annotation;
 //  5. the rebuild must end Completed, naming the slave, the master as source
@@ -768,76 +780,80 @@ func (h *haRun) s10ListNewVolume(ctx context.Context, member string) (verdict, n
 }
 
 // s10WaitOffer waits for the Operator's offer for the target's new claim and
-// returns its token, which goes to the redactor and nowhere else. When the
-// target outranks the master, a WriteQuarantinedMemberUnverified quarantine is
-// released first with its current token, as the manual release documents. A
+// returns its token, which goes to the redactor and nowhere else. Since the
+// decision of 2026-12-08 UTC on ADR-0005 section 8, the loss of any target
+// starts a WriteQuarantinedMemberUnverified quarantine and no rebuild is
+// offered while it is in force: the run releases it first with its current
+// token, as the manual release documents, and takes no offer before the
+// Operator recorded that release. An offer made without a write quarantine of
+// the target that the run released is an s10Wrong once the bound passes; an
+// offer seen before a quarantine of the target started does not count, since
+// that quarantine withdrew it. A
 // manual release accepts, for every member the quarantine records, that writes
 // only that member acknowledged may be lost. The run accepts that only for the
 // target alone: its claim was replaced by an empty one, so it holds no write
 // to lose. A quarantine is therefore released only when it records exactly
 // one member, the target, with the target's new Pod UID; a quarantine that
-// records any other member, or has another reason, is not released and S10
-// is blocked. s10Start needs one master and two answering slaves, so the
+// records any other member, as after a missed role probe of the other slave,
+// is not released: the Operator keeps that member recorded until a release,
+// and S10 is blocked once a quarantine recording another member has been in
+// force for s10OtherMembersGrace without a break. A quarantine with
+// another reason is not released and S10 is blocked at once. s10Start needs one master and two answering slaves, so the
 // target is never the last resolved primary. An offer whose source is not the
 // master is an s10Wrong.
 func (h *haRun) s10WaitOffer(ctx context.Context, rec *s10Record) (string, error) {
 	deadline := time.Now().Add(s10OfferBound)
-	lastSet := ""
+	offeredUnreleased, othersSince := false, time.Time{}
 	for {
 		cluster, err := h.s07OwnCluster(ctx)
-		unmet := ""
+		unmet, othersRecorded := "", false
 		switch {
 		case err != nil:
 			unmet = err.Error()
 		case cluster.Status.WriteQuarantine != nil:
 			q := cluster.Status.WriteQuarantine
-			unmet = fmt.Sprintf("a write quarantine (%s) is in force", q.Reason)
-			if !rec.OutranksMaster {
-				break
+			// The Operator decides the quarantine and the offers in the same
+			// pass and writes them in one status, so an offer for the new
+			// claim in a read that shows a quarantine was published while
+			// writes were quarantined. A later withdrawal by a quarantine is
+			// allowed; both at once are not.
+			if slices.ContainsFunc(cluster.Status.MemberRebuildOffers, func(o databasev1alpha1.MemberRebuildOffer) bool {
+				return o.Member == rec.Member && o.ClaimUID == rec.NewClaim.UID
+			}) {
+				return "", s10Wrong{fmt.Errorf("the Operator offers the rebuild of %s on its new claim while the "+
+					"write quarantine %s is in force", rec.Member, q.GenerationID)}
 			}
-			if q.Reason != databasev1alpha1.WriteQuarantinedMemberUnverified {
-				return "", fmt.Errorf("the write quarantine in force has the reason %s, not %s; S10 releases only "+
-					"the quarantine of a member without storage", q.Reason,
-					databasev1alpha1.WriteQuarantinedMemberUnverified)
+			// An offer seen before this quarantine of the target started was
+			// withdrawn by it; only an offer seen without one counts.
+			if slices.ContainsFunc(q.Members, func(m databasev1alpha1.WriteQuarantineMember) bool {
+				return m.Name == rec.Member
+			}) {
+				offeredUnreleased = false
 			}
-			names := make([]string, 0, len(q.Members))
-			for _, m := range q.Members {
-				names = append(names, m.Name)
+			unmet, othersRecorded, err = h.s10ReleaseQuarantine(ctx, rec, q, &othersSince)
+			if err != nil {
+				return "", err
 			}
-			if len(q.Members) != 1 || q.Members[0].Name != rec.Member {
-				return "", fmt.Errorf("the write quarantine %s records the members %v; S10 releases a quarantine "+
-					"only when it records the target %s alone, and released nothing", q.GenerationID, names,
-					rec.Member)
-			}
-			// The release covers the Pod the quarantine records; a record
-			// made before the new Pod existed is revised, with a new token,
-			// once the Operator sees the new Pod.
-			if q.Members[0].PodUID != rec.NewPodUID || q.ReleaseToken == "" {
-				unmet += ", not yet naming the new Pod of " + rec.Member + " with a release token"
-				break
-			}
-			h.redactor.Add(q.ReleaseToken)
-			if q.ReleaseToken != lastSet {
-				if err := h.setS10Annotation(ctx, releaseWriteQuarantineAnnotation, q.ReleaseToken); err != nil {
-					return "", fmt.Errorf("release the write quarantine %s: %w", q.GenerationID, err)
-				}
-				lastSet = q.ReleaseToken
-				rec.releaseToken = lastSet
-			}
-			rec.ReleasedQuarantine = q.GenerationID
-		case rec.ReleasedQuarantine != "" && !s10Released(cluster, rec.ReleasedQuarantine):
-			unmet = "status.lastWriteQuarantineRelease does not record the manual release of " +
-				rec.ReleasedQuarantine
+		case rec.ReleaseRequested != "" && !s10Released(cluster, rec):
+			unmet = "status.lastWriteQuarantineRelease does not record the run's manual release of " +
+				rec.ReleaseRequested + " naming " + rec.Member + " alone"
 		default:
-			if rec.ReleasedQuarantine != "" {
-				if ready, what := h.s10BrokersBack(ctx); !ready {
-					unmet = what
-					break
-				}
-			}
+			rec.ReleasedQuarantine = rec.ReleaseRequested
 			i := slices.IndexFunc(cluster.Status.MemberRebuildOffers, func(o databasev1alpha1.MemberRebuildOffer) bool {
 				return o.Member == rec.Member && o.ClaimUID == rec.NewClaim.UID && o.Token != ""
 			})
+			if rec.ReleasedQuarantine == "" {
+				// An offer seen once stays seen until a quarantine of the
+				// target withdraws it, also across reads without one.
+				offeredUnreleased = offeredUnreleased || i >= 0
+				unmet = "no write quarantine of " + rec.Member + " was released yet, and no rebuild is requested " +
+					"before that release"
+				break
+			}
+			if ready, what := h.s10BrokersBack(ctx); !ready {
+				unmet = what
+				break
+			}
 			if i < 0 {
 				unmet = "no offer for " + rec.Member + " names its new claim " + rec.NewClaim.UID
 				break
@@ -854,7 +870,15 @@ func (h *haRun) s10WaitOffer(ctx context.Context, rec *s10Record) (string, error
 			}
 			return offer.Token, nil
 		}
+		if err == nil && !othersRecorded {
+			othersSince = time.Time{}
+		}
 		rec.Unmet = unmet
+		if time.Now().After(deadline) && offeredUnreleased && ctx.Err() == nil {
+			return "", s10Wrong{fmt.Errorf("a rebuild was offered for %s without a write quarantine of it that the "+
+				"run released within %s: the loss of any member's storage must start a quarantine that a person "+
+				"releases before a rebuild is offered", rec.Member, s10OfferBound)}
+		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			return "", fmt.Errorf("no rebuild was offered for %s within %s: %s", rec.Member, s10OfferBound, unmet)
 		}
@@ -863,6 +887,55 @@ func (h *haRun) s10WaitOffer(ctx context.Context, rec *s10Record) (string, error
 		case <-time.After(h.cfg.Poll):
 		}
 	}
+}
+
+// s10ReleaseQuarantine handles one read of the write quarantine q in force
+// for s10WaitOffer: it releases q when it records the target alone with its
+// new Pod and a release token, setting the annotation again only for a new
+// token. It returns what does not hold yet, and whether q records a member
+// beside the target. A member beside the target, recorded after a missed role
+// probe, stays recorded until a release, so the run then releases nothing and
+// returns an error once a quarantine has recorded another member for
+// s10OtherMembersGrace since *othersSince without a break. Another reason is
+// an error at once.
+func (h *haRun) s10ReleaseQuarantine(ctx context.Context, rec *s10Record, q *databasev1alpha1.WriteQuarantine,
+	othersSince *time.Time) (unmet string, othersRecorded bool, err error) {
+	if q.Reason != databasev1alpha1.WriteQuarantinedMemberUnverified {
+		return "", false, fmt.Errorf("the write quarantine in force has the reason %s, not %s; S10 releases only "+
+			"the quarantine of a member without storage", q.Reason, databasev1alpha1.WriteQuarantinedMemberUnverified)
+	}
+	names := make([]string, 0, len(q.Members))
+	for _, m := range q.Members {
+		names = append(names, m.Name)
+	}
+	if len(q.Members) != 1 || q.Members[0].Name != rec.Member {
+		if othersSince.IsZero() {
+			*othersSince = time.Now()
+		}
+		unmet = fmt.Sprintf("the write quarantine %s records the members %v; S10 releases a quarantine only when "+
+			"it records the target %s alone, and released nothing", q.GenerationID, names, rec.Member)
+		if waited := time.Since(*othersSince); waited > s10OtherMembersGrace {
+			return "", true, fmt.Errorf("%s; it recorded another member for %s without a break", unmet,
+				waited.Round(time.Millisecond))
+		}
+		return unmet, true, nil
+	}
+	unmet = fmt.Sprintf("a write quarantine (%s) is in force", q.Reason)
+	// The release covers the Pod the quarantine records; a record made before
+	// the new Pod existed is revised, with a new token, once the Operator sees
+	// the new Pod.
+	if q.Members[0].PodUID != rec.NewPodUID || q.ReleaseToken == "" {
+		return unmet + ", not yet naming the new Pod of " + rec.Member + " with a release token", false, nil
+	}
+	h.redactor.Add(q.ReleaseToken)
+	if q.ReleaseToken != rec.releaseToken {
+		if err := h.setS10Annotation(ctx, releaseWriteQuarantineAnnotation, q.ReleaseToken); err != nil {
+			return "", false, fmt.Errorf("release the write quarantine %s: %w", q.GenerationID, err)
+		}
+		rec.releaseToken = q.ReleaseToken
+	}
+	rec.ReleaseRequested = q.GenerationID
+	return unmet, false, nil
 }
 
 // jsonPatchTest is the JSON patch operation that makes a patch apply only
@@ -910,11 +983,17 @@ func (h *haRun) removeS10ReleaseToken(ctx context.Context, rec *s10Record) {
 	rec.ReleaseTokenRemovedAt = &now
 }
 
-// s10Released reports whether the cluster records the manual release of the
-// quarantine generation.
-func s10Released(cluster *databasev1alpha1.CubridCluster, generation string) bool {
+// s10Released reports whether the cluster records the run's own manual
+// release of rec.ReleaseRequested: under the last token the run set, and
+// recording the target alone with its new Pod. A release under another token
+// of the same generation, as an administrator's after the Operator recorded
+// another member beside the target, is not the run's.
+func s10Released(cluster *databasev1alpha1.CubridCluster, rec *s10Record) bool {
 	rel := cluster.Status.LastWriteQuarantineRelease
-	return rel != nil && rel.GenerationID == generation && rel.Method == databasev1alpha1.WriteQuarantineReleasedManually
+	return rel != nil && rel.GenerationID == rec.ReleaseRequested &&
+		rel.Method == databasev1alpha1.WriteQuarantineReleasedManually && rec.releaseToken != "" &&
+		rel.ReleaseToken == rec.releaseToken && len(rel.Members) == 1 && rel.Members[0].Name == rec.Member &&
+		rel.Members[0].PodUID == rec.NewPodUID
 }
 
 // s10BrokersBack reports whether the read-write Brokers are scaled back and

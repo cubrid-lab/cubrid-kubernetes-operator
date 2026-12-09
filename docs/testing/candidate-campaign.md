@@ -87,11 +87,11 @@ checked.
 
 | Order | Scenario and variant (registered result) | Runs required | Lab-hour estimate (not measured) | Prerequisite | Evidence expected |
 |---|---|---|---|---|---|
-| 4 | Rebuild of a slave after its claim and Pod are lost (S10, `installed-ha-pvc-loss-rebuild`) | 3 | 4.5 min each; 0.25 h in all | `privileged` run namespace; `-rebuild-limit 5m` | Each run: indexed bundle with the files the minimum evidence table names for S10, judged by the 5-minute rebuild limit |
+| 4 | Rebuild of a slave after its claim and Pod are lost (S10, `installed-ha-pvc-loss-rebuild`) | 3 | 4.5 min each before the manual release became a step of every run, not measured since; 0.25 h in all | `privileged` run namespace; `-rebuild-limit 5m` | Each run: indexed bundle with the files the minimum evidence table names for S10, judged by the 5-minute rebuild limit, with the target's write quarantine released manually before the rebuild was requested (`writeQuarantineReleasedManually` `true`), whatever the target's rank |
 | 5 | Restart of the installed Operator (S06 `restart`, `installed-operator-failure-recovery-restart`) | 3 | About 13 min each, unmeasured; 0.65 h in all | Authority to delete the shared manager Pod, announced on #122; resync limit 2 minutes | Each run: indexed bundle with the files the minimum evidence table names for S06 |
 | 6 | Drain of a slave's node, no spare node (S15 `drain-slave-node`, `installed-node-drain-slave-node`) | 3 | 5.6 min each; 0.3 h in all | All workers schedulable; cordon and eviction authority | Each run: indexed bundle with the files the minimum evidence table names for S15 |
 | 6 | Drain of the master's node, no spare node (S15 `drain-master-node`, `installed-node-drain-master-node`) | 3 | 5.8 min each; 0.3 h in all | As above | As above |
-| 7 | Lower-ranked slave cut off, which must not quarantine (S07 `slave-isolated`, `installed-ha-network-partition-slave-isolated`); also the #982 control run | 3 | 12 min each; 0.6 h in all | `privileged` run namespace; no `-partition-keepalive` | Each run: indexed bundle with the S07 files the minimum evidence table names, a confirmed cut both ways (`partitionDirection` `both`) and every measurement its rule lists |
+| 7 | Slave ranked below the master cut off, which must quarantine since the decision of 2026-12-08 UTC (S07 `slave-isolated`, `installed-ha-network-partition-slave-isolated`); also the run #982 lists as its control run | 3 | 12 min each when it was a control, not measured since; 0.6 h in all | `privileged` run namespace; no `-partition-keepalive` | Each run: indexed bundle with the S07 files the minimum evidence table names, a confirmed cut both ways (`partitionDirection` `both`) and every measurement its rule lists: a first quarantine `WriteQuarantinedMemberUnverified`, new-connection writes to the managed `-rw` path stopped within the quarantine limit (`quarantineWithin`), the path seen closed earlier than 60 s after the cut (`rwPathClosedWithin`), and no acknowledged write after it; an overrun of the quarantine limit is never disclosed as caused by time limits alone |
 | 7 | Master cut off from the other members and the Operator (S07 `master-isolated`, `installed-ha-network-partition-master-isolated`) | 3 | 11.3 min each; 0.6 h in all | `privileged` run namespace; no `-partition-keepalive` | As above, with the managed `-rw` path's closure measured and no acknowledged write after it |
 | 7 | Slave ranked above the master cut off, with manual release (S07 `higher-rank-isolated`, `installed-ha-network-partition-higher-rank-isolated`, `-partition-manual-release`) | At least 3 (item 6) | 13.3 min each with the earlier keepalive override; up to the run's 75-minute timeout without it; 0.7 to 3.75 h in all | `privileged` run namespace; **no `-partition-keepalive`**: shipped keepalive settings | As for the other S07 variants, and whether the release was accepted (see item 6 below) |
 | 7 | Slave ranked above the master cut off, without manual release (same result, without `-partition-manual-release`) | At least 3 (item 6) | 11 to 13 min each with the earlier keepalive override; up to 36 min in earlier runs on default keepalive that never settled; 0.55 to 1.8 h in all | As above | As above |
@@ -101,6 +101,36 @@ checked.
 The repeated power-off and partition runs are also how the replication-lag
 scenario (S08) is covered (maintainer decision of 2026-11-23 on #126); S08 is
 not a separate required result.
+
+### Availability costs a release states
+
+Since the maintainer's decision of 2026-12-08 UTC on ADR-0005 section 8, a
+write quarantine starts for any unverified member beside the one active
+master, whatever its rank. The decision lists what that costs: writes
+refused through the managed `-rw` path in events where none were refused
+before, most of them estimates. Its acceptance criteria require that **each
+availability cost a release states is measured**, including a drain held
+longer than 90 seconds and the first start of an HA cluster.
+
+These measurements are missing from the lanes of this campaign; the work to
+add them is tracked on
+[#126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126):
+
+- the drain lane has no option to hold a slave's node drained for longer
+  than 90 seconds after the member's Pod ended, and does not record how long
+  writes were refused through the `-rw` path;
+- no row measures the refusal after a slave's container restart, after an
+  unanswered probe of a healthy slave, on the first start of an HA cluster
+  or of a cluster restored from a backup, during a backup from a slave, a
+  rolling update or an Operator restart;
+- the rebuild rows record the manual release, not how long writes were
+  refused before it;
+- the cut of a slave ranked below the master records when the path was
+  seen closed and reopened (`rwPathClosedWithin`, `rwReopenedWithin`), the
+  only one of these costs a run records.
+
+Until a lane measures a cost, a release must not state it as measured; the
+estimates stay estimates.
 
 ### Backup and restore variants, one run each
 
@@ -146,8 +176,9 @@ The higher-rank partition rows above carry item 6:
 
 - at least three runs with `-partition-manual-release` and three without,
   all on the shipped keepalive settings, with no harness override;
-- the lower-ranked slave control run (`slave-isolated`) and the upgrade
-  check of order 1.
+- the run of the slave ranked below the master (`slave-isolated`), which
+  #982 lists as its control run; since the decision of 2026-12-08 UTC it
+  must quarantine like the other cuts; and the upgrade check of order 1.
 
 **An accepted release must be shown on the shipped settings.** If no run
 with `-partition-manual-release` shows the release accepted on the shipped

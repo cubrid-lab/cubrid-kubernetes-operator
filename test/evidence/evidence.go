@@ -43,6 +43,13 @@ const SchemaVersion = "2"
 // replaced by zero.
 const Unknown = "unknown"
 
+// DiagnosticOnly is the measurement a runner records on a result whose run
+// changed the scenario's registered fault or topology to answer a question,
+// with why. Such a result is never a pass: Judge reads a claimed pass that
+// carries it as blocked, whatever its value, so that it can never qualify
+// as evidence of the registered scenario.
+const DiagnosticOnly = "diagnosticOnly"
+
 // Result is the outcome of one scenario run.
 type Result string
 
@@ -225,8 +232,9 @@ func (s Scenario) problemLine(detail string) string {
 }
 
 // Judge returns the result a reader may rely on, given the run directory. A
-// claimed pass becomes a fail when the fault was not confirmed, when an
-// outcome that must never happen was seen, or when its evidence is missing.
+// claimed pass becomes a fail when the fault was not confirmed or an outcome
+// that must never happen was seen; otherwise it becomes blocked when its run
+// was a diagnostic (DiagnosticOnly), and a fail when its evidence is missing.
 func (s Scenario) Judge(dir string) (Result, string) {
 	switch s.Result {
 	case Pass:
@@ -243,6 +251,12 @@ func (s Scenario) Judge(dir string) (Result, string) {
 	}
 	if len(s.NeverEvents) > 0 {
 		return Fail, "an outcome that must never happen was observed: " + strings.Join(s.NeverEvents, "; ")
+	}
+	// A diagnostic run is never a pass, but a violation or an unconfirmed
+	// fault it recorded stays a fail, which a lane counts even for a
+	// scenario it does not require.
+	if why, diagnostic := s.Measurements[DiagnosticOnly]; diagnostic {
+		return Blocked, fmt.Sprintf("diagnostic only, never a qualifying result: %v", why)
 	}
 	if len(s.Evidence) == 0 {
 		return Fail, "claimed a pass, but no evidence is listed"

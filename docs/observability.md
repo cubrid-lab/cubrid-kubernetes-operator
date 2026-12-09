@@ -317,7 +317,7 @@ with its own reason, stops the read-write Brokers (see
   ends, and how soon, is not measured (#115); do not claim it.
 - **Outside a quarantine nothing is blocked.** While `PrimaryResolved` is
   only unresolved, with no second active master and no unverified member
-  that outranks the active master or was the last resolved primary, new and
+  beside the one active master (or no active master at all), new and
   open connections through `-rw` may go on accepting writes.
 - **Nothing while the Operator is away.** A stopped Operator, or one that
   cannot reach the API server, changes nothing: the Brokers
@@ -349,9 +349,9 @@ Pod:
   changes; the running Operator keeps it exactly in memory). Any other
   answer, a refused token, a new Pod or a restart removes or renews the
   entry, and so does a gap of more than 30 seconds, as across a longer
-  restart of the Operator, after which a member that outranks the active master or was
-  the last resolved primary is unverified for a few seconds and the path is
-  quarantined. When the Pods cannot be read, only two active masters start a
+  restart of the Operator, after which any member other than the active
+  master is unverified for a few seconds and the path is quarantined, unless
+  it is pending (below). When the Pods cannot be read, only two active masters start a
   quarantine, nothing is verified or released, and the read-write Brokers
   are not scaled up in that pass; running ones keep running.
 - A member whose last Pod's termination the kubelet confirmed is not
@@ -487,9 +487,15 @@ Pod:
   one, with `lastResolvedPrimaryTime`; it is never cleared.
 
 A quarantine starts when two or more members are active masters
-(`WriteQuarantinedMultipleMasters`), or when exactly one is and a member that
-comes before it in ordinal order, or the last resolved primary, is not
-verified (`WriteQuarantinedMemberUnverified`). It is recorded in
+(`WriteQuarantinedMultipleMasters`), or when exactly one is and any other
+member, whatever its rank, is not verified
+(`WriteQuarantinedMemberUnverified`). Since the maintainer's decision of
+2026-12-08 UTC (ADR-0005, section 8, rule 2) this includes a member ranked
+below the master: a slave cut off from its peers, a member awaiting a
+rebuild on an empty claim, a member whose Pod was deleted with `--force`, or
+one whose probe was missed. Only the cover after a kubelet-confirmed Pod end,
+the out-of-service taint, the exemption after a manual release and the
+deferral for a pending answer hold it back. It is recorded in
 `status.writeQuarantine`: a random 128-bit `generationID`, the `reason`,
 `startTime`, the `members` with their Pod UID, observed role and the node
 their Pod was last seen on (`nodeName`, the node to fence), the
@@ -760,6 +766,13 @@ TOKEN=$(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.writeQua
 kubectl -n "$NS" annotate cubridcluster <name> database.cubrid.io/release-write-quarantine="$TOKEN" --overwrite
 ```
 
+A member whose former Pod's end the kubelet confirmed (a record in
+`status.memberTerminations`) is spared a quarantine for 90 seconds, and a
+release accepted inside that time gives it no exemption: the quarantine
+starts again for it when the 90 seconds end, and needs a second release.
+After replacing a member's storage, release once its record has left
+`status.memberTerminations`.
+
 The Operator acts on it in the next observation of the roles:
 
 - It reads the cluster from the API server, past its cache, and compares the
@@ -814,9 +827,8 @@ Pod is a new identity. A recorded member whose Pod is being deleted is still
 the Pod that was reviewed, so it does not make the annotation inert.
 
 While the release's master, in the same Pod and container start, is the only
-active master, an exempt member that stays unverified, even one that
-outranks the master or was the last resolved primary, does not start a new
-quarantine by itself. Only the Operator process that accepted the release
+active master, an exempt member that stays unverified, whatever its rank,
+does not start a new quarantine by itself. Only the Operator process that accepted the release
 and wrote it relies on the exemption (see below). It ends for good, and the
 usual rules apply again:
 
@@ -845,9 +857,11 @@ again. A new Operator process cannot know of an end that was never written,
 and the evidence for it may be gone (an exempt member that was seen as master
 and can no longer be reached), so it ends the exemption in its first
 observation and persists that. The cost: after an Operator restart, an
-accepted member that is still unverified and outranks the active master, or
-was the last resolved primary, starts a new quarantine, which needs a new
-release token. No time window remains in which a stale exemption is used.
+accepted member that is still unverified, whatever its rank, starts a new
+quarantine, which needs a new release token. A member awaiting a rebuild is
+such a member: an Operator restart or a change of leader quarantines it
+again, which withdraws an accepted rebuild whose restore has not started and
+fails one whose restore has. No time window remains in which a stale exemption is used.
 
 Each end is logged (`write_quarantine_exemption_ended`) and reported once
 with a Normal Event `WriteQuarantineExemptionEnded` naming the members and
@@ -872,8 +886,8 @@ or an Operator build that does not know the field, does not keep it.
 While a member whose storage was replaced rejoins the cluster
 ([Rebuilding a member](#rebuilding-a-member)), another slave can miss one
 role probe, for example when its `cubrid heartbeat status` takes longer than
-the Instance Manager's 4-second limit and is stopped. If that slave outranks
-the active master, the single missed answer is enough to record it in a
+the Instance Manager's 4-second limit and is stopped. Whatever that slave's
+rank, the single missed answer is enough to record it in a
 `WriteQuarantinedMemberUnverified` quarantine (rule 2 of
 [the write quarantine](#the-write-quarantine)) beside the emptied member. The Operator does not remove the slave when it
 answers again, and the automatic release needs every member other than the
@@ -1569,7 +1583,24 @@ A member is listed only when all of these hold in the latest observation:
   (`haConfigured`), and the member is recorded as holding it;
 - no write quarantine is in force (`status.writeQuarantine` is empty): a
   rebuild never picks between the data of members that may have diverged,
-  and is no way around the [manual release](#manual-release);
+  and is no way around the [manual release](#manual-release). A member on
+  an empty replacement claim gives no role, so rule 2 of
+  [the write quarantine](#the-write-quarantine) names it whatever its rank:
+  90 seconds after the kubelet confirmed its old Pod's end, or at once after
+  a deletion the Operator did not see confirmed. Every rebuild therefore
+  needs a manual release before it is offered, and the release exempts the
+  member only for the Operator process that accepted it;
+- the member is not inside the 90-second cover after the kubelet confirmed
+  its old Pod's end (it has no record in `status.memberTerminations` whose
+  `confirmedAt` is less than 90 seconds ago). Rule 2
+  does not name it then, but unless it is verified as a slave first, a write
+  quarantine for it starts when the cover ends, and that quarantine would
+  fail a rebuild whose restore had started. Wait for that quarantine, release
+  it, and request the rebuild with the token offered after the release. A
+  request inside the cover is refused with a message saying so (ADR-0005,
+  section 8, amended by the maintainer on 2026-12-08 UTC, #126). A member
+  verified inside the cover loses the record and is not refused for it; it
+  normally needs no rebuild;
 - no other rebuild is in progress (`status.memberRebuild` is empty);
 - the member is not the current primary and does not report itself master;
 - every other member answers, freshly and consistently, and exactly one of
@@ -1590,13 +1621,16 @@ A member is listed only when all of these hold in the latest observation:
   the status may still show the quarantine of an earlier pass, so a request
   in that pass is refused ("the write quarantine step failed"), the offers
   stay as they were, nothing is recorded, and an accepted rebuild is kept
-  unless the status shows a quarantine. A failure that persists, such as a
+  unless the status shows a quarantine or a record of the member inside the
+  cover of its confirmed Pod end. A failure that persists, such as a
   Node read the Operator is forbidden, refuses every request until it is
   fixed; the reconcile error and the Operator's log name it.
 
 The token is kept while the member's Pod, claim and volume, the source and
-the source's Pod stay the same, also across an Operator restart, and
-replaced by a new one as soon as any of them changes.
+the source's Pod stay the same, and replaced by a new one as soon as any of
+them changes. An Operator restart or a change of leader ends the release's
+exemption: the member is quarantined again, the offer is withdrawn, and a new
+release publishes a new token.
 
 **A former primary that lost its storage.** The member that
 `status.lastResolvedPrimary` names may have acknowledged writes the source
@@ -1703,7 +1737,10 @@ the **stored** offers:
   `operationID`, the `acceptedTime` and the `state` `Accepted`, and a Normal
   Event `MemberRebuildAccepted`. The operation ID is in the stored status
   before anything is restored on the member, and an Operator restart keeps
-  it. No offer is published while a rebuild is in progress.
+  the record. The restart also ends the release's exemption, so the
+  quarantine that starts again withdraws the rebuild, or fails it if its
+  restore was started (below). No offer is published while a rebuild is in
+  progress.
 - The next observation finds the token consumed in the stored status and
   removes the annotation. An annotation that names the token of
   `status.memberRebuild` or `status.lastMemberRebuild` again is removed and
@@ -1726,7 +1763,8 @@ acceptance exists only once the status that records it is written:
 - If the removal itself fails, the annotation stays inert, because its token
   is consumed, and every later observation tries to remove it again.
 
-An accepted rebuild is withdrawn when a write quarantine starts, when the
+An accepted rebuild is withdrawn when a write quarantine starts, while the
+member is inside the cover of its old Pod's confirmed end (above), when the
 member answers as a master, when its Pod, claim or volume, the source or the
 source's Pod changes, or when the member could no longer be offered a
 rebuild for any of the reasons above (for example its claim is seen holding
@@ -1739,7 +1777,8 @@ among the other members keeps it, unless a write quarantine is in force or
 the member became the last resolved primary while its request did not name
 the source. An observation whose Pods or claims could not be read, or whose
 write quarantine step failed, also keeps it, unless the status shows a write
-quarantine: that withdraws it even then.
+quarantine, or a record of the member inside the cover of its confirmed Pod
+end: either withdraws it even then.
 
 **The copy of an accepted rebuild.** The Operator copies the database from
 the accepted `source` to the member, one step per observation, and records

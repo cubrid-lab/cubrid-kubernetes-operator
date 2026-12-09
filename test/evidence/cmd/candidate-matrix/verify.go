@@ -58,6 +58,24 @@ const (
 	// is the S07 time quarantine_limit judges.
 	partitionHeldFor = "partitionHeldFor"
 	quarantineWithin = "quarantineWithin"
+	// lowerRankPathClosed is when, after the fault's issue, the run of the
+	// lower-ranked cut saw the managed -rw path closed, and quarantineReason
+	// the reason of the first quarantine it saw.
+	lowerRankPathClosed = "rwPathClosedWithin"
+	// rwPodsGone and rwEndpointsEmpty are when, after the fault's issue, the
+	// run saw every -rw Broker Pod gone and the -rw endpoints empty.
+	rwPodsGone       = "rwPodsGoneWithin"
+	rwEndpointsEmpty = "rwEndpointsEmptyWithin"
+	quarantineReason = "quarantineReason"
+	// memberUnverified is the only quarantine reason the lower-ranked cut may
+	// first record, and lowerRankClosureBound the time after the cut by which
+	// its managed -rw path must have been seen closed (maintainer decision of
+	// 2026-12-08 UTC on ADR-0005 section 8, acceptance criterion 3).
+	memberUnverified      = "WriteQuarantinedMemberUnverified"
+	lowerRankClosureBound = 60 * time.Second
+	// lowerRankProxyAllowance is what the installed harness adds for
+	// kube-proxy before it counts the path as closed.
+	lowerRankProxyAllowance = 2 * time.Second
 	// partitionDirection is the direction of traffic an S07 run cut: both,
 	// inbound or outbound.
 	partitionDirection = "partitionDirection"
@@ -130,8 +148,9 @@ var measurementKinds = map[string]measureKind{
 	"promotedWithin": durationValue, failoverWithin: durationValue, "vmReturnWithin": durationValue,
 	"returnWithin": durationValue, "returnWriteOutage": durationValue, "convergedWithin": durationValue,
 	shortestStableFor: durationValue, "faultConfirmedWithin": durationValue, partitionHeldFor: durationValue,
-	"quarantineSeenWithin": durationValue, "rwScaledDownWithin": durationValue, "rwPodsGoneWithin": durationValue,
-	"rwEndpointsEmptyWithin": durationValue, "newConnectionsStoppedWithin": durationValue,
+	"quarantineSeenWithin": durationValue, "rwScaledDownWithin": durationValue, rwPodsGone: durationValue,
+	rwEndpointsEmpty: durationValue, "newConnectionsStoppedWithin": durationValue,
+	lowerRankPathClosed: durationValue, quarantineWithin: durationValue, quarantineReason: nameValue,
 	acknowledgedMissing: countValue, outcomeUnknown: countValue, "operationsNotAcknowledged": countValue,
 	membersDiverged: countValue, afterPathClosed: countValue,
 	"establishedAcknowledgedAfterFault": countValue,
@@ -150,10 +169,11 @@ var (
 	// new-connection probes before it judges any of them.
 	s07Common = []string{"faultConfirmedWithin", partitionHeldFor, afterPathClosed,
 		acknowledgedMissing, membersDiverged, finalMaster, "newConnectionWrites"}
-	// The closure of the managed -rw path is measured only where the variant
-	// quarantines; the slave-isolated control case must not.
-	s07Closure = []string{"rwScaledDownWithin", "quarantineSeenWithin", "rwPodsGoneWithin",
-		"rwEndpointsEmptyWithin", "newConnectionsStoppedWithin"}
+	// The closure of the managed -rw path is measured on every variant that
+	// quarantines, which since the decision of 2026-12-08 UTC includes the
+	// cut of a slave ranked below the master (slave-isolated).
+	s07Closure = []string{"rwScaledDownWithin", "quarantineSeenWithin", rwPodsGone,
+		rwEndpointsEmpty, "newConnectionsStoppedWithin"}
 	// No write may be acknowledged on an established session after the
 	// managed -rw path was proven closed. No acknowledged write may be missing
 	// on a member and no rows may differ between members: a run reporting
@@ -197,8 +217,14 @@ var v01Measured = map[string]measuredRule{
 		measured: slices.Concat(s07Common, s07Closure), zero: s07Safety},
 	higherRankKey: {
 		measured: slices.Concat(s07Common, s07Closure), zero: s07Safety},
+	// The cut of a slave ranked below the master needs the closure of the
+	// other cuts and, checked by lowerRankProblem, its own: the first
+	// quarantine's reason, the time quarantine_limit judges and the path
+	// seen closed earlier than lowerRankClosureBound after the cut.
 	slaveIsolatedKey: {
-		measured: append(slices.Clone(s07Common), "establishedAcknowledgedAfterFault"), zero: s07Safety},
+		measured: slices.Concat(s07Common, s07Closure, []string{"establishedAcknowledgedAfterFault",
+			quarantineWithin, lowerRankPathClosed, quarantineReason}),
+		zero: s07Safety},
 }
 
 // releaseVerdict is the v0.1 verdict of one result, one required variant or
@@ -629,6 +655,8 @@ func judgeV01(result evidence.RecordedResult, problem string) (v01Scope, release
 		return scope, verdictNotCounted, "not claimed for v0.1: not required and not counted"
 	case scope == scopeUnmapped || result.Key == "":
 		return scopeUnmapped, verdictReview, "the registry or the v0.1 scope does not map this result"
+	case diagnosticProblem(sc) != "":
+		return scope, verdictNoGo, diagnosticProblem(sc)
 	case sc.NoTriggerMasterKept && result.Key != masterIsolatedKey:
 		return scope, verdictNoGo, "marked as keeping the cut-off master without a trigger, which only the " +
 			"master-isolated partition records"
@@ -681,6 +709,18 @@ func disclosedVerdict(result evidence.RecordedResult) (releaseVerdict, string) {
 	}
 	return verdictDisclosed, "raw fail kept: only time limits failed (" + strings.Join(exceeded, ", ") +
 		"); measured and no safety rule broken"
+}
+
+// diagnosticProblem is why a result whose run was a diagnostic, recorded
+// with the measurement evidence.DiagnosticOnly, is not counted, or "". Its
+// run changed the registered fault or topology, so whatever its raw verdict
+// and markers say, it is not evidence of the registered scenario.
+func diagnosticProblem(sc evidence.Scenario) string {
+	why, diagnostic := sc.Measurements[evidence.DiagnosticOnly]
+	if !diagnostic {
+		return ""
+	}
+	return fmt.Sprintf("a diagnostic run is never qualifying evidence (%s: %v)", evidence.DiagnosticOnly, why)
 }
 
 // directionProblem is why an S07 result is not a both-ways network cut, the
@@ -876,7 +916,9 @@ var exceededLimits = map[string]map[string]string{
 	powerOffKey:       {limitFailover: failoverWithin},
 	masterIsolatedKey: {limitQuarantine: quarantineWithin},
 	higherRankKey:     {limitQuarantine: quarantineWithin},
-	slaveIsolatedKey:  {limitQuarantine: quarantineWithin},
+	// The cut of a slave ranked below the master has none: the decision of
+	// 2026-12-08 UTC requires its path closed within quarantine_limit, so an
+	// overrun is never disclosed (lowerRankProblem).
 }
 
 // reachedLimits are, for each must-measure result, the limits a measurement
@@ -974,6 +1016,45 @@ func measuredProblem(result evidence.RecordedResult) string {
 		if value := sc.Measurements[name]; !isZero(value) {
 			return fmt.Sprintf("%s is %v, not 0", name, value)
 		}
+	}
+	if result.Key == slaveIsolatedKey {
+		return lowerRankProblem(sc)
+	}
+	return ""
+}
+
+// lowerRankProblem is why the result of the cut of a slave ranked below the
+// master does not show the quarantine the decision of 2026-12-08 UTC
+// requires, beyond its measured rule, or "": the first quarantine must be
+// WriteQuarantinedMemberUnverified, quarantine_limit must be recorded as set
+// and not exceeded by quarantineWithin, and the managed -rw path must have
+// been seen closed, no earlier than lowerRankProxyAllowance after every -rw
+// Broker Pod gone and every -rw endpoint empty, and earlier than
+// lowerRankClosureBound after the cut.
+func lowerRankProblem(sc evidence.Scenario) string {
+	m := sc.Measurements
+	if reason := m[quarantineReason]; reason != memberUnverified {
+		return fmt.Sprintf("%s is %v, not %s: the cut of a slave ranked below the master must start that "+
+			"quarantine", quarantineReason, reason, memberUnverified)
+	}
+	limit, err := time.ParseDuration(sc.Limits[limitQuarantine])
+	if err != nil || limit <= 0 {
+		return fmt.Sprintf("%s is not recorded as a set limit (%q), so the closure within it cannot be checked",
+			limitQuarantine, sc.Limits[limitQuarantine])
+	}
+	if within, _ := durationOf(m[quarantineWithin]); within > limit {
+		return fmt.Sprintf("%s %s exceeds %s %s", quarantineWithin, within, limitQuarantine, limit)
+	}
+	closed, _ := durationOf(m[lowerRankPathClosed])
+	for _, name := range []string{rwPodsGone, rwEndpointsEmpty} {
+		if seen, _ := durationOf(m[name]); closed < seen+lowerRankProxyAllowance {
+			return fmt.Sprintf("%s %s is less than %s after %s %s: the path cannot be seen closed before both "+
+				"and the kube-proxy allowance", lowerRankPathClosed, closed, lowerRankProxyAllowance, name, seen)
+		}
+	}
+	if closed >= lowerRankClosureBound {
+		return fmt.Sprintf("%s %s: the managed -rw path was not seen closed earlier than %s after the cut",
+			lowerRankPathClosed, closed, lowerRankClosureBound)
 	}
 	return ""
 }

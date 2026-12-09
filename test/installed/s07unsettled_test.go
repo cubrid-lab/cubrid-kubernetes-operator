@@ -121,7 +121,7 @@ func TestSweepS07RecordsEachMembersRawState(t *testing.T) {
 	h.Command = s07StateAnswers(map[string][2]string{m0: {testToBeMaster, testToBeActive},
 		m1: {roleMaster, testActive}})
 	rec := &s07Record{Target: imageIdentity{Pod: m0}, LastResolvedPrimary: m1}
-	h.sweepS07(context.Background(), rec, time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC), true, true)
+	h.sweepS07(context.Background(), rec, time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC), true)
 	sweep := rec.Sweeps[0]
 	if sweep.Roles[m0] != s07OtherRole || sweep.Roles[m1] != s07ActiveMaster || sweep.Roles[m2] != s07Unread {
 		t.Errorf("roles %v", sweep.Roles)

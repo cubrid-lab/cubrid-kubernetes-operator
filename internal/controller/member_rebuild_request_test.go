@@ -48,7 +48,12 @@ import (
 var _ = Describe("Rebuild of a member's replacement storage on request (#117)", func() {
 	ctx := context.Background()
 
-	It("publishes a token for a replaced claim only, accepts the current token once, and keeps the operation across a restart", func() {
+	// Rule 2 names the member on its empty claim, which gives no role, whatever
+	// its rank (ADR-0005, section 8, decided on 2026-12-08 UTC): an offer
+	// needs a manual release first, and an Operator restart, which ends the
+	// release's exemption, quarantines again and withdraws an accepted rebuild
+	// that has restored nothing.
+	It("publishes a token for a replaced claim only after a release, accepts the current token once, and withdraws it when a restart quarantines again", func() {
 		const name = "rebuild-request"
 		key := types.NamespacedName{Name: name, Namespace: metav1.NamespaceDefault}
 		Expect(k8sClient.Create(ctx, haCluster(name))).To(Succeed())
@@ -121,15 +126,30 @@ var _ = Describe("Rebuild of a member's replacement storage on request (#117)", 
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			Expect(err).NotTo(HaveOccurred())
 		}
-		annotate := func(value string) {
+		annotateWith := func(annotation, value string) {
 			GinkgoHelper()
 			c := stored()
 			patch := client.MergeFrom(c.DeepCopy())
 			if c.Annotations == nil {
 				c.Annotations = map[string]string{}
 			}
-			c.Annotations[rebuildMemberAnnotation] = value
+			c.Annotations[annotation] = value
 			Expect(k8sClient.Patch(ctx, c, patch)).To(Succeed())
+		}
+		annotate := func(value string) {
+			GinkgoHelper()
+			annotateWith(rebuildMemberAnnotation, value)
+		}
+		// release releases the write quarantine in force with its current
+		// token, as an administrator would, through r.
+		release := func(r *CubridClusterReconciler) {
+			GinkgoHelper()
+			q := stored().Status.WriteQuarantine
+			Expect(q).NotTo(BeNil())
+			annotateWith(releaseWriteQuarantineAnnotation, q.ReleaseToken)
+			pass(r)
+			pass(r)
+			Expect(stored().Status.WriteQuarantine).To(BeNil())
 		}
 		annotated := func() bool {
 			GinkgoHelper()
@@ -164,24 +184,48 @@ var _ = Describe("Rebuild of a member's replacement storage on request (#117)", 
 		createClaim(m2, "pv-"+m2)
 		createMemberPod(ctx, key.Namespace, m2, nil)
 		pass(r)
-		Expect(stored().Status.MemberRebuildOffers).To(BeEmpty())
+		c = stored()
+		Expect(c.Status.WriteQuarantine).NotTo(BeNil(), "the member on the retained volume gives no role")
+		Expect(c.Status.MemberRebuildOffers).To(BeEmpty())
+		// Rule 2 alone keeps the offer back while the quarantine is in force;
+		// after its release the retained volume must still keep it back.
+		release(r)
+		Expect(stored().Status.MemberRebuildOffers).To(BeEmpty(),
+			"a retained volume the member ran the database on is not offered after the release")
 
-		By("the administrator replaces the third member's claim with an empty one; its new Pod gives no role")
+		By("the administrator replaces the third member's claim with an empty one; its new Pod gives no role, " +
+			"and rule 2 keeps the write path closed: nothing is offered")
 		deleteMemberPod(ctx, key.Namespace, m2)
 		deleteClaim(m2)
 		createClaim(m2, "pv-"+m2+"-replacement")
 		createMemberPod(ctx, key.Namespace, m2, nil)
 		pass(r)
+		c = stored()
+		Expect(c.Status.WriteQuarantine).NotTo(BeNil(), "the member on the empty claim is unverified")
+		Expect(c.Status.WriteQuarantine.Reason).To(Equal(databasev1alpha1.WriteQuarantinedMemberUnverified))
+		Expect(c.Status.MemberRebuildOffers).To(BeEmpty())
+
+		By("the administrator releases the quarantine; the replacement is offered")
+		release(r)
 		offers := stored().Status.MemberRebuildOffers
 		Expect(offers).To(HaveLen(1))
 		Expect(offers[0].Member).To(Equal(m2))
 		Expect(offers[0].Source).To(Equal(m0))
 		Expect(offers[0].Token).NotTo(BeEmpty())
 
-		By("an Operator restart publishes the same token")
+		By("an Operator restart ends the release's exemption: the member is quarantined again and nothing is offered")
 		r = reconciler()
 		pass(r)
-		Expect(stored().Status.MemberRebuildOffers).To(Equal(offers))
+		c = stored()
+		Expect(c.Status.WriteQuarantine).NotTo(BeNil())
+		Expect(c.Status.MemberRebuildOffers).To(BeEmpty())
+
+		By("after a second release a new token is published")
+		release(r)
+		c = stored()
+		Expect(c.Status.MemberRebuildOffers).To(HaveLen(1))
+		Expect(c.Status.MemberRebuildOffers[0].Token).NotTo(Equal(offers[0].Token))
+		offers = c.Status.MemberRebuildOffers
 
 		By("a request naming the current primary is refused")
 		drain(recorder)
@@ -191,14 +235,22 @@ var _ = Describe("Rebuild of a member's replacement storage on request (#117)", 
 		Expect(drain(recorder)).To(ContainElement(SatisfyAll(
 			ContainSubstring("Warning "+reasonMemberRebuildRefused), ContainSubstring("current primary"))))
 
-		By("the token published before the member's Pod changed is inert")
+		// The member's new Pod ends the release's exemption, so the request is
+		// refused while rule 2 quarantines it, and is inert after the release.
+		By("the token published before the member's Pod changed is refused under the new quarantine, then inert")
 		annotate(m2 + ":" + offers[0].Token)
 		replacePod(m2)
 		pass(r)
 		c = stored()
 		Expect(c.Status.MemberRebuild).To(BeNil())
+		Expect(c.Status.WriteQuarantine).NotTo(BeNil())
 		Expect(drain(recorder)).To(ContainElement(SatisfyAll(
-			ContainSubstring("Warning "+reasonMemberRebuildIgnored), ContainSubstring("since the token was published"))))
+			ContainSubstring("Warning "+reasonMemberRebuildRefused), ContainSubstring("write quarantine"))))
+		release(r)
+		c = stored()
+		Expect(c.Status.MemberRebuild).To(BeNil())
+		Expect(drain(recorder)).To(ContainElement(SatisfyAll(
+			ContainSubstring("Warning "+reasonMemberRebuildIgnored), ContainSubstring("not the current rebuild token"))))
 		Expect(c.Status.MemberRebuildOffers).To(HaveLen(1))
 		token := c.Status.MemberRebuildOffers[0].Token
 		Expect(token).NotTo(Equal(offers[0].Token), "a new Pod gets a new token")
@@ -208,8 +260,10 @@ var _ = Describe("Rebuild of a member's replacement storage on request (#117)", 
 		drain(recorder)
 		base, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
 		Expect(err).NotTo(HaveOccurred())
-		failing := reconciler()
-		failing.Client = interceptor.NewClient(base, interceptor.Funcs{
+		// The same Operator process, whose release exempts the member: another
+		// process would quarantine it again before deciding the request.
+		working := r.Client
+		r.Client = interceptor.NewClient(base, interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object,
 				opts ...client.SubResourceUpdateOption) error {
 				if _, ok := obj.(*databasev1alpha1.CubridCluster); ok && subResource == statusSubresource {
@@ -219,7 +273,8 @@ var _ = Describe("Rebuild of a member's replacement storage on request (#117)", 
 			},
 		})
 		*clock = clock.Add(unverifiedResyncInterval)
-		_, err = failing.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		r.Client = working
 		Expect(err).To(HaveOccurred())
 		c = stored()
 		Expect(c.Status.MemberRebuild).To(BeNil(), "no accepted request is stored")
@@ -242,17 +297,29 @@ var _ = Describe("Rebuild of a member's replacement storage on request (#117)", 
 		Expect(c.Status.MemberRebuildOffers).To(BeEmpty(), "one member is rebuilt at a time")
 		Expect(drain(recorder)).To(ContainElement(ContainSubstring("Normal " + reasonMemberRebuildAccepted)))
 
-		By("after an Operator restart the consumed annotation is removed and the operation is kept")
+		By("after an Operator restart the consumed annotation is removed, and the quarantine that starts again " +
+			"withdraws the rebuild before anything was restored")
 		r = reconciler()
 		pass(r)
 		Expect(annotated()).To(BeFalse())
-		Expect(stored().Status.MemberRebuild).To(Equal(rebuild))
+		// Removing the annotation changed the object, so that pass's status
+		// write conflicts; the next one writes what was decided.
+		pass(r)
+		c = stored()
+		Expect(c.Status.WriteQuarantine).NotTo(BeNil())
+		Expect(c.Status.MemberRebuild).To(BeNil())
+		Expect(c.Status.LastMemberRebuild).NotTo(BeNil())
+		Expect(c.Status.LastMemberRebuild.OperationID).To(Equal(rebuild.OperationID))
+		Expect(c.Status.LastMemberRebuild.State).To(Equal(databasev1alpha1.MemberRebuildWithdrawn))
+		withdrawn := c.Status.LastMemberRebuild
 
 		By("a replayed token is removed again and changes nothing")
 		annotate(m2 + ":" + token)
 		pass(r)
 		Expect(annotated()).To(BeFalse())
-		Expect(stored().Status.MemberRebuild).To(Equal(rebuild))
+		c = stored()
+		Expect(c.Status.MemberRebuild).To(BeNil())
+		Expect(c.Status.LastMemberRebuild).To(Equal(withdrawn))
 		Expect(drain(recorder)).NotTo(ContainElement(ContainSubstring(reasonMemberRebuildAccepted)))
 	})
 	// The primary loses its storage: CUBRID fails over to another member, and

@@ -170,8 +170,10 @@ type s07OldToken struct {
 	removed bool
 }
 
-// validateS07Repeat refuses -partition-repeat without a partition variant
-// that quarantines, and with -partition-operator-restart: the restart
+// validateS07Repeat refuses -partition-repeat without a partition fault,
+// with the lower-ranked cut, whose second cut was never written or tested
+// (it quarantines since the decision of 2026-12-08 UTC), and with
+// -partition-operator-restart: the restart
 // replaces the manager Pod LAB01 recorded, which the second cut must name as
 // the Operator it cuts off, and a run blocked by one of the two steps would
 // hide what the other showed.
@@ -182,8 +184,8 @@ func (c HAConfig) validateS07Repeat() error {
 	case !c.partitionFault():
 		return errors.New("-partition-repeat needs an S07 partition fault")
 	case c.Fault == FaultPartitionSlaveIsolated:
-		return errors.New("-partition-repeat cuts again after a released quarantine; " +
-			FaultPartitionSlaveIsolated + " is the control, which must not quarantine")
+		return errors.New("-partition-repeat is not offered with " + FaultPartitionSlaveIsolated +
+			": its second cut was not written and tested for the lower-ranked cut")
 	case c.PartitionOperatorRestart:
 		return errors.New("-partition-repeat and -partition-operator-restart are separate runs: the restart " +
 			"replaces the manager Pod that LAB01 recorded and the second cut cuts off")

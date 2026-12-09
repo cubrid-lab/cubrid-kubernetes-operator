@@ -100,13 +100,15 @@ func testS10Config(t *testing.T) HAConfig {
 func shortS10Bounds(t *testing.T) {
 	t.Helper()
 	saved := []time.Duration{s10ReplaceBound, s10ListBound, s10OfferBound, s10RebuildBound, s10SlaveBound,
-		s10RebuildMargin}
+		s10RebuildMargin, s10OtherMembersGrace}
 	s10ReplaceBound, s10ListBound, s10OfferBound, s10RebuildBound, s10SlaveBound, s10RebuildMargin =
 		50*time.Millisecond, 50*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond,
 		100*time.Millisecond
+	s10OtherMembersGrace = 100 * time.Millisecond
 	t.Cleanup(func() {
 		s10ReplaceBound, s10ListBound, s10OfferBound, s10RebuildBound, s10SlaveBound, s10RebuildMargin =
 			saved[0], saved[1], saved[2], saved[3], saved[4], saved[5]
+		s10OtherMembersGrace = saved[6]
 	})
 }
 
@@ -120,6 +122,10 @@ type s10Fake struct {
 	listing string
 	// noRelease never ends the write quarantine.
 	noRelease bool
+	// oldRule plays the Operator before the decision of 2026-12-08 UTC: a
+	// target ranked below the master starts no write quarantine, and its
+	// rebuild is offered without a manual release.
+	oldRule bool
 	// rebuiltMember and source are what the ended rebuild names, the
 	// target and the master unless set; state is its end state.
 	rebuiltMember, source string
@@ -132,8 +138,31 @@ type s10Fake struct {
 	failCount int
 	// onRequest runs when the rebuild is requested.
 	onRequest func()
-	// alsoQuarantined is a member the quarantine records beside the target.
+	// alsoQuarantined is a member the quarantine records beside the target,
+	// as after a missed role probe of the other slave. Like the Operator
+	// (reviseQuarantine), the fake keeps it recorded until a release, also
+	// once that member answers again.
 	alsoQuarantined string
+	// offerFirst offers the rebuild, with no write quarantine, in that many
+	// reads before the quarantine of the target starts, and noOfferAfterRelease
+	// makes no offer once the quarantine was released. neverQuarantine
+	// starts no quarantine and makes no offer after those reads.
+	offerFirst                           int
+	noOfferAfterRelease, neverQuarantine bool
+	// offerWithQuarantine offers the rebuild in the same status as the
+	// quarantine, as an Operator that does not hold offers back would.
+	offerWithQuarantine bool
+	// anotherRelease plays, on the run's release token, an Operator that had
+	// already recorded the slave testMemberHA0 beside the target under a new
+	// token and an administrator who released that revision: the release
+	// records both members and that other token.
+	anotherRelease bool
+	// othersShown counts the reads whose quarantine recorded alsoQuarantined;
+	// othersPublished says that the last published quarantine recorded it, and
+	// releaseSetWithOthers that the run set the release token after reading
+	// such a quarantine.
+	othersShown                           int
+	othersPublished, releaseSetWithOthers bool
 	// podDeleteFails refuses the Pod delete after the claim delete.
 	podDeleteFails bool
 	// degraded keeps Degraded True after the rebuild ended.
@@ -370,9 +399,9 @@ func (s *s10Fake) deletePod(t *testing.T) func(context.Context, client.WithWatch
 }
 
 // operator plays the Operator before each read of the HA cluster: once the
-// claim was replaced it quarantines a target that outranks the master until
-// the release token is set, then offers the rebuild, and on the request with
-// the offer's token ends the rebuild.
+// claim was replaced it quarantines the target, whatever its rank, until the
+// release token is set, then offers the rebuild, and on the request with the
+// offer's token ends the rebuild.
 func (s *s10Fake) operator(t *testing.T) func(context.Context, client.WithWatch, client.ObjectKey) error {
 	return func(ctx context.Context, c client.WithWatch, key client.ObjectKey) error {
 		s.mu.Lock()
@@ -388,21 +417,19 @@ func (s *s10Fake) operator(t *testing.T) func(context.Context, client.WithWatch,
 			s.master)
 		newClaim := "claim-new-" + s.member
 		switch annotations := cluster.Annotations; {
-		case outranks && !s.released:
-			if annotations[releaseWriteQuarantineAnnotation] == testReleaseToken && !s.noRelease {
-				s.released = true
-				delete(cluster.Annotations, releaseWriteQuarantineAnnotation)
-				cluster.Status.WriteQuarantine = nil
-				cluster.Status.LastWriteQuarantineRelease = &databasev1alpha1.WriteQuarantineRelease{
-					GenerationID: testQuarantine, Method: databasev1alpha1.WriteQuarantineReleasedManually}
-				break
-			}
-			cluster.Status.WriteQuarantine = &databasev1alpha1.WriteQuarantine{GenerationID: testQuarantine,
-				Reason: databasev1alpha1.WriteQuarantinedMemberUnverified, ReleaseToken: testReleaseToken,
-				Members: []databasev1alpha1.WriteQuarantineMember{{Name: s.member, PodUID: s.member + "-new"}}}
-			if s.alsoQuarantined != "" {
-				cluster.Status.WriteQuarantine.Members = append(cluster.Status.WriteQuarantine.Members,
-					databasev1alpha1.WriteQuarantineMember{Name: s.alsoQuarantined, PodUID: s.alsoQuarantined})
+		case s.offerFirst > 0:
+			s.offerFirst--
+			cluster.Status.MemberRebuildOffers = []databasev1alpha1.MemberRebuildOffer{{Member: s.member,
+				PodUID: s.member + "-new", ClaimUID: newClaim, VolumeName: "pv-new-" + s.member, Source: s.master,
+				Token: testOfferToken}}
+		case s.neverQuarantine:
+			cluster.Status.MemberRebuildOffers = nil
+		case (outranks || !s.oldRule) && !s.released:
+			s.quarantine(cluster)
+			if s.offerWithQuarantine {
+				cluster.Status.MemberRebuildOffers = []databasev1alpha1.MemberRebuildOffer{{Member: s.member,
+					PodUID: s.member + "-new", ClaimUID: newClaim, VolumeName: "pv-new-" + s.member,
+					Source: s.master, Token: testOfferToken}}
 			}
 		case annotations[rebuildMemberAnnotation] != "" && !s.finished:
 			value := annotations[rebuildMemberAnnotation]
@@ -456,6 +483,8 @@ func (s *s10Fake) operator(t *testing.T) func(context.Context, client.WithWatch,
 					return err
 				}
 			}
+		case s.noOfferAfterRelease:
+			cluster.Status.MemberRebuildOffers = nil
 		case !s.finished:
 			cluster.Status.MemberRebuildOffers = []databasev1alpha1.MemberRebuildOffer{{Member: s.member,
 				PodUID: s.member + "-new", ClaimUID: newClaim, VolumeName: "pv-new-" + s.member, Source: s.master,
@@ -465,6 +494,49 @@ func (s *s10Fake) operator(t *testing.T) func(context.Context, client.WithWatch,
 			return err
 		}
 		return c.Update(ctx, cluster)
+	}
+}
+
+// quarantine plays one pass of the Operator while the target's write
+// quarantine is in force: it releases the quarantine on the current release
+// token, unless noRelease, and otherwise keeps it in force, without an offer,
+// recording alsoQuarantined beside the target in every pass.
+func (s *s10Fake) quarantine(cluster *databasev1alpha1.CubridCluster) {
+	token := cluster.Annotations[releaseWriteQuarantineAnnotation]
+	if token == testReleaseToken && s.othersPublished {
+		s.releaseSetWithOthers = true
+	}
+	target := databasev1alpha1.WriteQuarantineMember{Name: s.member, PodUID: s.member + "-new"}
+	if token == testReleaseToken && s.anotherRelease {
+		// The run's token was replaced before it was read; the release is the
+		// administrator's, of the revision that records another member.
+		s.released = true
+		cluster.Status.WriteQuarantine = nil
+		cluster.Status.LastWriteQuarantineRelease = &databasev1alpha1.WriteQuarantineRelease{
+			GenerationID: testQuarantine, Method: databasev1alpha1.WriteQuarantineReleasedManually,
+			ReleaseToken: "token-of-another-revision", Members: []databasev1alpha1.WriteQuarantineMember{target,
+				{Name: testMemberHA0, PodUID: testMemberHA0}}}
+		return
+	}
+	if token == testReleaseToken && !s.noRelease {
+		s.released = true
+		delete(cluster.Annotations, releaseWriteQuarantineAnnotation)
+		cluster.Status.WriteQuarantine = nil
+		cluster.Status.LastWriteQuarantineRelease = &databasev1alpha1.WriteQuarantineRelease{
+			GenerationID: testQuarantine, Method: databasev1alpha1.WriteQuarantineReleasedManually,
+			ReleaseToken: token, Members: []databasev1alpha1.WriteQuarantineMember{target}}
+		return
+	}
+	cluster.Status.WriteQuarantine = &databasev1alpha1.WriteQuarantine{GenerationID: testQuarantine,
+		Reason: databasev1alpha1.WriteQuarantinedMemberUnverified, ReleaseToken: testReleaseToken,
+		Members: []databasev1alpha1.WriteQuarantineMember{target}}
+	// No rebuild is offered while the quarantine is in force.
+	cluster.Status.MemberRebuildOffers = nil
+	s.othersPublished = s.alsoQuarantined != ""
+	if s.othersPublished {
+		s.othersShown++
+		cluster.Status.WriteQuarantine.Members = append(cluster.Status.WriteQuarantine.Members,
+			databasev1alpha1.WriteQuarantineMember{Name: s.alsoQuarantined, PodUID: s.alsoQuarantined})
 	}
 }
 
@@ -617,10 +689,16 @@ func TestRunS10RebuildsASlaveAndIsBlockedWithoutRebuildLimit(t *testing.T) {
 	if !slices.Equal(fake.requests, []string{testMemberLast + ":" + testOfferToken}) {
 		t.Errorf("requests = %v", fake.requests)
 	}
+	// The slave ranked below the master is quarantined like any other once
+	// its storage is lost, and the run releases that quarantine before the
+	// offer (decision of 2026-12-08 UTC on ADR-0005 section 8).
+	if !fake.released {
+		t.Error("the quarantine of the slave ranked below the master was not released before the rebuild")
+	}
 	m := s10.Measurements
 	if m["newVolumeBeforeRebuild"] != s10NoDatabase || m["rebuildTargetWasMaster"] != false ||
 		m["otherMembersClaimsReplaced"] != false || m["masterMoved"] != false ||
-		m["writeQuarantineReleasedManually"] != false || m["rebuiltMemberApplierFailCount"] != 0.0 ||
+		m["writeQuarantineReleasedManually"] != true || m["rebuiltMemberApplierFailCount"] != 0.0 ||
 		m["acknowledgedMissing"] != 0.0 || m["insertsAcknowledgedWhileRebuildRan"] == 0.0 ||
 		m["rebuiltMemberReportedHealthyBeforeDataMatch"] != false {
 		t.Errorf("S10 measurements = %v", m)
@@ -867,6 +945,45 @@ func TestRunS10ReleasesTheQuarantineOfATargetThatOutranksTheMaster(t *testing.T)
 	requireNoTokenInEvidence(t, cfg.EvidenceDir)
 }
 
+// An Operator that offers the rebuild of a slave ranked below the master
+// without first quarantining it, as before the decision of 2026-12-08 UTC,
+// fails S10: no rebuild is requested without the manual release.
+func TestRunS10FailsWhenARebuildIsOfferedWithoutTheManualRelease(t *testing.T) {
+	cfg := testS10Config(t)
+	cfg.RebuildLimit = time.Hour
+	f, fake := newS10Fixture(t, cfg, testHAPrimary)
+	fake.oldRule = true
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() passed with an offer made without a manual release")
+	}
+	_, _, s10 := s10Scenarios(t, cfg.EvidenceDir)
+	if s10.Result != evidence.Fail || !strings.Contains(s10.Reason, "without a write quarantine of it") ||
+		len(fake.requests) != 0 || fake.released || s10.Measurements["writeQuarantineReleasedManually"] != false {
+		t.Fatalf("S10 = %+v, requests %v, released %t: want failed with nothing requested or released", s10,
+			fake.requests, fake.released)
+	}
+	requireNoTokenInEvidence(t, cfg.EvidenceDir)
+}
+
+// An offer published in the same status as the target's write quarantine was
+// made while writes were quarantined: S10 fails, and nothing is released or
+// requested, so a release cannot make the offer look valid afterwards.
+func TestRunS10FailsOnAnOfferPublishedWithTheQuarantine(t *testing.T) {
+	cfg := testS10Config(t)
+	cfg.RebuildLimit = time.Hour
+	f, fake := newS10Fixture(t, cfg, testHAPrimary)
+	fake.offerWithQuarantine = true
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() passed with an offer made while the quarantine was in force")
+	}
+	_, _, s10 := s10Scenarios(t, cfg.EvidenceDir)
+	if s10.Result != evidence.Fail || !strings.Contains(s10.Reason, "while the write quarantine") ||
+		len(fake.requests) != 0 || fake.released {
+		t.Fatalf("S10 = %+v, requests %v, released %t: want failed with nothing requested or released", s10,
+			fake.requests, fake.released)
+	}
+}
+
 // A quarantine that is not released leaves no offer: S10 is blocked, and
 // nothing is requested.
 func TestRunS10IsBlockedWhenNoRebuildIsOffered(t *testing.T) {
@@ -942,26 +1059,116 @@ func TestRunS10EndedDuringTheRebuildIsBlocked(t *testing.T) {
 }
 
 // A quarantine that records a member beside the target is not released: the
-// release would accept losing that member's writes. S10 is blocked, and
-// nothing is released or requested.
+// release would accept losing that member's writes. The Operator keeps the
+// other member recorded until a release, so the run releases nothing and
+// requests nothing, whether the target outranks the master or ranks below it;
+// S10 is blocked once s10OtherMembersGrace has passed without a break.
 func TestRunS10DoesNotReleaseAQuarantineOfAnotherMember(t *testing.T) {
+	for _, tc := range []struct{ master, other string }{
+		{testMemberLast, testHAPrimary}, {testHAPrimary, testMemberHA0}} {
+		t.Run("master "+tc.master, func(t *testing.T) {
+			cfg := testS10Config(t)
+			cfg.RebuildLimit = time.Hour
+			f, fake := newS10Fixture(t, cfg, tc.master)
+			fake.alsoQuarantined = tc.other
+			if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+				t.Fatal("RunHA() passed with another member quarantined")
+			}
+			_, _, s10 := s10Scenarios(t, cfg.EvidenceDir)
+			if s10.Result != evidence.Blocked || !strings.Contains(s10.Reason, "only when it records the target") ||
+				fake.released || fake.releaseSetWithOthers || len(fake.requests) != 0 ||
+				s10.Measurements["writeQuarantineReleasedManually"] != false {
+				t.Fatalf("S10 = %+v, released %t, requests %v: want blocked with nothing released or requested", s10,
+					fake.released, fake.requests)
+			}
+			if fake.othersShown < 2 {
+				t.Errorf("the quarantine recording %s was read %d times, want the run to wait over several reads",
+					tc.other, fake.othersShown)
+			}
+			cluster := &databasev1alpha1.CubridCluster{}
+			if err := f.store.Get(t.Context(), client.ObjectKey{Namespace: cfg.Namespace, Name: haClusterName},
+				cluster); err == nil && cluster.Annotations[releaseWriteQuarantineAnnotation] != "" {
+				t.Fatal("a release token was set")
+			}
+		})
+	}
+}
+
+// A release that status.lastWriteQuarantineRelease records under another
+// token than the run's, of a revision that records another member beside the
+// target, as an administrator's release of the revision the Operator made
+// after a missed role probe, is not the run's release of the target alone: no
+// rebuild is requested on it and S10 is blocked.
+func TestRunS10DoesNotTakeAnotherReleaseOfTheSameQuarantineAsItsOwn(t *testing.T) {
 	cfg := testS10Config(t)
 	cfg.RebuildLimit = time.Hour
-	f, fake := newS10Fixture(t, cfg, testMemberLast)
-	fake.alsoQuarantined = testHAPrimary
+	f, fake := newS10Fixture(t, cfg, testHAPrimary)
+	// The run reads the quarantine naming the target alone and sets its
+	// token; the fake's next pass releases the other revision.
+	fake.anotherRelease = true
 	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
-		t.Fatal("RunHA() passed with another member quarantined")
+		t.Fatal("RunHA() passed on another release of the quarantine")
 	}
 	_, _, s10 := s10Scenarios(t, cfg.EvidenceDir)
-	if s10.Result != evidence.Blocked || !strings.Contains(s10.Reason, "only when it records the target") ||
-		fake.released || len(fake.requests) != 0 || s10.Measurements["writeQuarantineReleasedManually"] != false {
-		t.Fatalf("S10 = %+v, released %t, requests %v: want blocked with nothing released or requested", s10,
-			fake.released, fake.requests)
+	if s10.Result != evidence.Blocked || !strings.Contains(s10.Reason, "does not record the run's manual release") ||
+		len(fake.requests) != 0 || s10.Measurements["writeQuarantineReleasedManually"] != false {
+		t.Fatalf("S10 = %+v, requests %v: want blocked with nothing requested", s10, fake.requests)
 	}
-	cluster := &databasev1alpha1.CubridCluster{}
-	if err := f.store.Get(t.Context(), client.ObjectKey{Namespace: cfg.Namespace, Name: haClusterName},
-		cluster); err == nil && cluster.Annotations[releaseWriteQuarantineAnnotation] != "" {
-		t.Fatal("a release token was set")
+}
+
+// An offer seen once without a write quarantine of the target fails S10 at the
+// end of the wait also when later reads show neither the offer nor a
+// quarantine: only a later quarantine of the target withdraws it.
+func TestRunS10FailsOnAnOfferSeenOnceWithoutAQuarantine(t *testing.T) {
+	cfg := testS10Config(t)
+	cfg.RebuildLimit = time.Hour
+	f, fake := newS10Fixture(t, cfg, testHAPrimary)
+	fake.offerFirst, fake.neverQuarantine = 1, true
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() passed with an offer made without a manual release")
+	}
+	_, _, s10 := s10Scenarios(t, cfg.EvidenceDir)
+	if s10.Result != evidence.Fail || !strings.Contains(s10.Reason, "without a write quarantine of it") ||
+		len(fake.requests) != 0 || fake.offerFirst != 0 {
+		t.Fatalf("S10 = %+v, requests %v, early offers left %d: want failed with nothing requested", s10,
+			fake.requests, fake.offerFirst)
+	}
+}
+
+// An offer seen before the target's write quarantine started is not an offer
+// made without a quarantine once that quarantine is in force: the run releases
+// the quarantine and S10 passes on the offer after the release. If no offer
+// follows the release, or the quarantine is never released, S10 is blocked,
+// not failed: the Operator did quarantine the target before its rebuild.
+func TestRunS10DoesNotFailOnAnOfferSeenBeforeTheQuarantineStarted(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		noRelease, noOffer bool
+		want               evidence.Result
+		reason             string
+		requests           int
+		// released is writeQuarantineReleasedManually: a release token the
+		// Operator never consumed is no manual release.
+		released bool
+	}{
+		{"released and offered again", false, false, evidence.Pass, "", 1, true},
+		{"released and not offered again", false, true, evidence.Blocked, "no rebuild was offered", 0, true},
+		{"never released", true, false, evidence.Blocked, "no rebuild was offered", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testS10Config(t)
+			cfg.RebuildLimit = time.Hour
+			f, fake := newS10Fixture(t, cfg, testHAPrimary)
+			fake.offerFirst, fake.noRelease, fake.noOfferAfterRelease = 2, tc.noRelease, tc.noOffer
+			_ = f.runner.RunHA(t.Context(), cfg)
+			_, _, s10 := s10Scenarios(t, cfg.EvidenceDir)
+			if s10.Result != tc.want || !strings.Contains(s10.Reason, tc.reason) || len(fake.requests) != tc.requests ||
+				fake.offerFirst != 0 || s10.Measurements["writeQuarantineReleasedManually"] != tc.released {
+				t.Fatalf("S10 = %+v, requests %v, early offers left %d: want %s naming %q", s10, fake.requests,
+					fake.offerFirst, tc.want, tc.reason)
+			}
+			requireNoTokenInEvidence(t, cfg.EvidenceDir)
+		})
 	}
 }
 

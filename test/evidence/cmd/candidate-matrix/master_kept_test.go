@@ -133,7 +133,7 @@ func TestVerifierRefusesACutOffMasterKeptWithoutItsProof(t *testing.T) {
 		// Another scenario using the marker.
 		{"the marker on the higher-rank partition", higherRankKey, marked(vmRunID, s07Higher, evidence.Blocked),
 			onlyMasterIsolated},
-		{"the marker on the slave-isolated control", slaveIsolatedKey, marked(vmRunID, s07Slave, evidence.Blocked),
+		{"the marker on the slave-isolated cut", slaveIsolatedKey, marked(vmRunID, s07Slave, evidence.Blocked),
 			onlyMasterIsolated},
 		{"the marker on a passed higher-rank partition", higherRankKey, marked(vmRunID, s07Higher, evidence.Pass),
 			onlyMasterIsolated},

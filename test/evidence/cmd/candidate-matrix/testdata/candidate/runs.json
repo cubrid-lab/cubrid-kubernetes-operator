@@ -275,6 +275,10 @@
         "evidence": [],
         "variant": "slave-isolated",
         "faultConfirmed": true,
+        "limits": {
+          "quarantine_limit": "30s",
+          "partition_duration": "2m0s"
+        },
         "measurements": {
           "faultConfirmedWithin": "2.1s",
           "partitionHeldFor": "2m0.4s",
@@ -286,7 +290,15 @@
             "refused": 30
           },
           "finalMaster": "cluster-cubrid-1",
-          "establishedAcknowledgedAfterFault": 40
+          "establishedAcknowledgedAfterFault": 40,
+          "quarantineReason": "WriteQuarantinedMemberUnverified",
+          "rwScaledDownWithin": "16.0s",
+          "quarantineSeenWithin": "15.3s",
+          "rwPodsGoneWithin": "19.8s",
+          "rwEndpointsEmptyWithin": "19.9s",
+          "rwPathClosedWithin": "21.9s",
+          "newConnectionsStoppedWithin": "20.0s",
+          "quarantineWithin": "14.0s"
         }
       },
       {

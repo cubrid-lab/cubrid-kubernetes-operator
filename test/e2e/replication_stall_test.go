@@ -259,12 +259,12 @@ func replicationStallStep(r *haRun) {
 		Expect(restartsAfter).To(Equal(restartsBefore),
 			"the container of %s was restarted, so the member is not in the state this step is about", victim)
 
-		// When the stopped member outranks the new master, as when it comes
-		// before it in the member list, it was an unverified member beside
-		// the only active master while its heartbeat was stopped, and the
-		// Operator quarantined the read-write path (ADR-0005, section 8,
-		// rule 2). That is correct: it could not tell that member was not a
-		// master. The quarantine is released once the member answers as a
+		// While its heartbeat was stopped, the stopped member could be an
+		// unverified member beside the only active master, and the Operator
+		// may have quarantined the read-write path (ADR-0005, section 8,
+		// rule 2; whatever the member's rank since the decision of
+		// 2026-12-08 UTC). That is correct: it could not tell that member was
+		// not a master. The quarantine is released once the member answers as a
 		// slave again, and the read-write Brokers are started again. The
 		// writes below must all be acknowledged, so they wait for that; the
 		// stall checks after them are unchanged.

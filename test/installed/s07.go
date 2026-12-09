@@ -50,13 +50,17 @@ const (
 	// test/faults/netfault. The first cuts off the master, which ADR-0005
 	// section 8 expects to quarantine the read-write path once another member
 	// is an active master; the second cuts off a slave that ranks below the
-	// master and is not the last resolved primary, which must not.
+	// master and is not the last resolved primary.
 	// FaultPartitionHigherRankIsolated cuts off, the same way, a slave that
-	// ranks above the master (a lower ordinal, earlier in ha_node_list),
-	// which ADR-0005 section 8 expects to quarantine while the master stays
-	// the one active master the Operator can reach. When the master is the
-	// first member no slave outranks it, so the run first moves the master
-	// off it by deleting its Pod and letting CUBRID fail over.
+	// ranks above the master (a lower ordinal, earlier in ha_node_list).
+	// Since the maintainer's decision of 2026-12-08 UTC, ADR-0005 section 8
+	// quarantines any unverified member beside the one active master the
+	// Operator can reach, whatever its rank, so both slave cuts must
+	// quarantine. The lower-ranked cut must also close the managed read-write
+	// path earlier than s07LowerRankClosureBound after the cut. When the
+	// master is the first member no slave outranks it, so the run first
+	// moves the master off it by deleting its Pod and letting CUBRID fail
+	// over.
 	FaultPartitionMasterIsolated     = "partition-master-isolated"
 	FaultPartitionSlaveIsolated      = "partition-slave-isolated"
 	FaultPartitionHigherRankIsolated = "partition-higher-rank-isolated"
@@ -89,8 +93,7 @@ const (
 	// The triggers of ADR-0005 section 8, as the run reads them from the
 	// members' own answers and the members the Operator cannot reach.
 	s07TriggerMultipleMasters = "two or more active masters the Operator can reach"
-	s07TriggerUnverified      = "one active master and an unreachable member that outranks it or is the last " +
-		"resolved primary"
+	s07TriggerUnverified      = "one active master and an unreachable member beside it"
 	// The read-write Brokers' access mode label value.
 	s07ReadWrite = "rw"
 	// readyCondition is the cluster's overall condition; haReadyCondition and
@@ -118,6 +121,7 @@ const (
 	s07OtherUnreadSweeps = "otherMemberUnreadSweeps"
 	s07OtherActiveSweeps = "otherActiveMasterSweeps"
 	s07CutOffMember      = "cutOffMember"
+	s07PathClosedWithin  = "rwPathClosedWithin"
 )
 
 // The run's own bounds on the steps of S07; they are not the contract's
@@ -148,6 +152,15 @@ var (
 // errS07MasterOnFirstMember is why higher-rank-isolated cannot pick a member
 // to cut off yet: the master is the first member, so no slave outranks it.
 var errS07MasterOnFirstMember = errors.New("no slave outranks the master")
+
+// s07LowerRankClosureBound is the hard bound on the lower-ranked cut: the
+// run must see the managed read-write path closed (s07PathClosedProvenAt) earlier
+// than this after the fault's issue, whatever quarantine_limit allows. It is
+// the decision's acceptance criterion for repeated cuts of a lower-ranked
+// slave on the VM lab: the second active server appeared 62 to 66 s after
+// the cut in the earlier runs. It is a broken expectation, never a time
+// limit whose overrun alone is disclosed.
+const s07LowerRankClosureBound = 60 * time.Second
 
 // partitionFault reports whether the run's fault is an S07 partition.
 func (c HAConfig) partitionFault() bool {
@@ -185,11 +198,17 @@ func (c HAConfig) validateS07() error {
 	if err := c.validateS07Direction(); err != nil {
 		return err
 	}
+	if err := c.validateS07BrokerCut(); err != nil {
+		return err
+	}
 	if !c.partitionFault() {
 		// -partition-settle, like -partition-hold, has no effect without a
 		// partition fault; a release asked for with none is refused.
 		if c.PartitionManualRelease {
 			return errors.New("-partition-manual-release needs an S07 partition fault")
+		}
+		if c.PartitionEngineLogs {
+			return errors.New("-partition-engine-logs needs an S07 partition fault")
 		}
 		return nil
 	}
@@ -203,12 +222,14 @@ func (c HAConfig) validateS07() error {
 		return errors.New("S07 needs a positive partition hold, at least partition_duration")
 	}
 	checked := c.Fault == FaultPartitionHigherRankIsolated || c.PartitionSettle > 0 || c.PartitionManualRelease ||
-		c.PartitionKeepalive > 0 || c.PartitionOperatorRestart || c.PartitionRepeat
+		c.PartitionKeepalive > 0 || c.PartitionOperatorRestart || c.PartitionRepeat || c.PartitionEngineLogs ||
+		c.PartitionBrokerCut
 	if least := c.s07StepBounds(); checked && c.Timeout <= least {
 		return fmt.Errorf("S07 %s needs a -timeout longer than %s, the bounds of its own steps "+
 			"(moving the master for higher-rank-isolated, shortening TCP keepalive when asked for, preparing, "+
 			"holding, removing and settling the cut, the Operator restart when asked for, "+
-			"the manual release when asked for, the second cut when asked for, and the data check or, when the "+
+			"the manual release when asked for, the second cut when asked for, the Brokers' cut when asked for, and "+
+			"the data check or, when the "+
 			"cluster does not settle, the rows and engine logs read before cleanup), plus the time LAB01 takes",
 			s07Variant(c.Fault), least)
 	}
@@ -232,7 +253,12 @@ func (c HAConfig) s07StepBounds() time.Duration {
 	if c.PartitionKeepalive > 0 {
 		bounds += s07KeepaliveBound
 	}
-	return bounds + c.s07RestartHold() + c.s07RepeatBounds()
+	if c.PartitionEngineLogs {
+		// The capture taken during the cut may still run when the scenario
+		// ends, and the one at the end follows the data check.
+		bounds += 2 * s07EngineLogCaptureBound()
+	}
+	return bounds + c.s07RestartHold() + c.s07RepeatBounds() + c.s07BrokerCutBounds()
 }
 
 // s07Settle bounds the wait for the cluster to settle after the cut was
@@ -301,6 +327,9 @@ type s07Path struct {
 	ReadyPods      int `json:"readyPods"`
 	Endpoints      int `json:"endpoints"`
 	ReadyEndpoints int `json:"readyEndpoints"`
+	// podsReadAt and endpointsReadAt are when the Pod and EndpointSlice
+	// reads returned successfully; zero when they failed.
+	podsReadAt, endpointsReadAt time.Time
 }
 
 // s07Probe is one write through a new connection to the read-write Service.
@@ -444,9 +473,7 @@ type s07Data struct {
 
 // s07Record is the evidence of an S07 run besides the fault timeline.
 type s07Record struct {
-	Variant string `json:"variant"`
-	// Control is set for the variant that must not quarantine.
-	Control             bool          `json:"control"`
+	Variant             string        `json:"variant"`
 	Master              string        `json:"master"`
 	LastResolvedPrimary string        `json:"lastResolvedPrimary"`
 	Target              imageIdentity `json:"target"`
@@ -470,12 +497,6 @@ type s07Record struct {
 	// trigger is counted.
 	OperatorChangedAt *time.Time `json:"operatorChangedAt,omitempty"`
 	OperatorChange    string     `json:"operatorChange,omitempty"`
-	// ClusterReadsAfterGrace counts the readings of the cluster, and
-	// OneMasterSweepsAfterGrace the complete sweeps with exactly one
-	// reachable active master, made while the member was cut off and the
-	// grace had passed: the control's evidence that it was observed.
-	ClusterReadsAfterGrace    int `json:"clusterReadsAfterGrace"`
-	OneMasterSweepsAfterGrace int `json:"oneMasterSweepsAfterGrace"`
 	// StillRunning names the steps of the fault flow that did not return.
 	StillRunning []string `json:"stepsStillRunning,omitempty"`
 	// ForeignTargets are endpoints the faults would have entered that are
@@ -534,6 +555,12 @@ type s07Record struct {
 	RWPodsGoneAt       *time.Time `json:"rwPodsGoneAt,omitempty"`
 	RWEndpointsEmptyAt *time.Time `json:"rwEndpointsEmptyAt,omitempty"`
 	RWReopenedAt       *time.Time `json:"rwReopenedAt,omitempty"`
+	// RWPodsGoneReadAt and RWEndpointsEmptyReadAt are when the read that
+	// first saw every read-write Broker Pod gone, or no -rw endpoint, had
+	// returned; RWPodsGoneAt and RWEndpointsEmptyAt are when the observation
+	// that made it began, before the sweep and the path's reads.
+	RWPodsGoneReadAt       *time.Time `json:"rwPodsGoneReadAt,omitempty"`
+	RWEndpointsEmptyReadAt *time.Time `json:"rwEndpointsEmptyReadAt,omitempty"`
 	// ResolvedWhileUncertain and ReopenedWhileQuarantined are never-events
 	// seen while the run observed.
 	ResolvedWhileUncertain   []string    `json:"resolvedWhileUncertain,omitempty"`
@@ -556,6 +583,17 @@ type s07Record struct {
 	// when the cluster did not settle, kept before the run namespace is
 	// deleted. It is reported, never judged.
 	UnsettledEngineLogs *s07EngineLogs `json:"unsettledEngineLogs,omitempty"`
+	// CutEngineLogs is, with -partition-engine-logs, what CUBRID reported and
+	// logged on the cut-off member while the cut held, read from the first
+	// sweep that showed its server registered_and_to_be_active;
+	// CutEngineLogsNotTaken says why there is none, and CutEngineLogsAfterHold
+	// that it started only after the hold ended. SettledEngineLogs is the
+	// same read again at the end when the cluster settled. All are reported,
+	// never judged.
+	CutEngineLogs          *s07EngineLogs `json:"cutEngineLogs,omitempty"`
+	CutEngineLogsNotTaken  string         `json:"cutEngineLogsNotTaken,omitempty"`
+	CutEngineLogsAfterHold string         `json:"cutEngineLogsAfterHold,omitempty"`
+	SettledEngineLogs      *s07EngineLogs `json:"settledEngineLogs,omitempty"`
 	// ActiveServerAfterHeal is the first sweep after the cut was removed in
 	// which a member's server answered registered_and_active, and which
 	// members' did; ActiveServerChanges is each change after the heal of
@@ -607,6 +645,9 @@ type s07Record struct {
 	// second cut did and saw, with that cut's own record.
 	RepeatAsked bool       `json:"repeatAsked,omitempty"`
 	Repeat      *s07Repeat `json:"repeat,omitempty"`
+	// BrokerCut is, with -partition-broker-cut, the read-write Brokers' cut
+	// off the original master and where each write went (a diagnostic).
+	BrokerCut *s07BrokerCut `json:"brokerCut,omitempty"`
 	// mu serializes the observations and the record's writes, which the run's
 	// end can make while a step of the fault is still running; cut is the
 	// state in cut.json. tokens are the release tokens of the run's
@@ -692,8 +733,10 @@ func memberOrdinal(member string) int {
 // masters, and a member it cannot reach is unverified. It returns the
 // trigger, or "" for none, and whether every reachable member answered with
 // a role. Two reachable active masters are a trigger whatever else was read;
-// otherwise a sweep that is not complete decides nothing.
-func s07Trigger(roles map[string]string, members, unreachable []string, lastResolved string) (string, bool) {
+// otherwise a sweep that is not complete decides nothing. Beside exactly one
+// reachable active master, any unreachable member is a trigger, whatever its
+// rank (maintainer decision of 2026-12-08 UTC).
+func s07Trigger(roles map[string]string, members, unreachable []string) (string, bool) {
 	var masters []string
 	complete := true
 	for _, m := range members {
@@ -714,12 +757,8 @@ func s07Trigger(roles map[string]string, members, unreachable []string, lastReso
 	if !complete || len(masters) != 1 {
 		return "", complete
 	}
-	master := masters[0]
 	for _, u := range unreachable {
-		if u == master {
-			continue
-		}
-		if u == lastResolved || memberOrdinal(u) >= 0 && memberOrdinal(u) < memberOrdinal(master) {
+		if u != masters[0] {
 			return s07TriggerUnverified, true
 		}
 	}
@@ -729,9 +768,10 @@ func s07Trigger(roles map[string]string, members, unreachable []string, lastReso
 // s07PickTarget picks the member to cut off: the master for
 // master-isolated, which must be the last resolved primary; for
 // slave-isolated a slave that ranks below the master and is not the last
-// resolved primary, the intentional non-trigger; for higher-rank-isolated
-// the highest-ranked slave that outranks the master, which must be the last
-// resolved primary so that the rank alone makes the trigger. An error says
+// resolved primary, so that neither rank nor that status makes the trigger;
+// for higher-rank-isolated the highest-ranked slave that outranks the
+// master, which must be the last resolved primary so that the rank alone
+// makes the trigger. An error says
 // why the variant cannot run on this cluster; errS07MasterOnFirstMember says
 // that higher-rank-isolated can once the master has moved.
 func s07PickTarget(variant, master string, slaves []string, lastResolved string) (string, error) {
@@ -762,7 +802,7 @@ func s07PickTarget(variant, master string, slaves []string, lastResolved string)
 		}
 	}
 	return "", fmt.Errorf("no slave of %v ranks below the master %s and is not the last resolved primary %q: the "+
-		"control case cannot run on this cluster", slaves, master, lastResolved)
+		"lower-ranked cut cannot run on this cluster", slaves, master, lastResolved)
 }
 
 // s07Triggered finds, in the sweeps, the first of two consecutive sweeps
@@ -910,41 +950,37 @@ func s07Broken(rec *s07Record) string {
 	case rec.TriggerObservedAt != nil && (rec.RWPodsGoneAt == nil || rec.RWEndpointsEmptyAt == nil):
 		return "a write quarantine was recorded, but the run never saw every read-write Broker Pod gone and the " +
 			"-rw EndpointSlices empty; RoutingReady=False or a desired replica count alone is no quarantine"
-	case rec.Control && rec.TriggerObservedAt == nil && rec.QuarantineSeenAt != nil && s07ControlUncounted(rec) == "":
-		return fmt.Sprintf("a write quarantine (%s) naming only %s started in the control case while it was cut "+
-			"off, where every sweep read one reachable active master and only a lower-ranked member that is not "+
-			"the last resolved primary cut off", firstReason(rec), rec.Target.Pod)
+	}
+	if broken := s07LowerRankBroken(rec); broken != "" {
+		return broken
 	}
 	return s07RepeatBroken(rec)
 }
 
-// s07ControlUncounted says why a quarantine in the control case is not
-// counted as a violation, or "" when it is: only a
-// WriteQuarantinedMemberUnverified quarantine first seen while the member was
-// cut off, naming that member alone, with every sweep complete, the manager
-// Pod unchanged, and no member having answered as an active master beside
-// the master before it was seen, is one. Another may be legitimate: two
-// masters after the heal (rule 1), or an Operator that could not verify a
-// reachable member.
-func s07ControlUncounted(rec *s07Record) string {
-	if len(rec.Revisions) == 0 {
-		return "its reason was not read"
+// s07LowerRankBroken names what the lower-ranked cut breaks beyond the rules
+// of every cut, or "": once a trigger was seen, the first quarantine the run
+// saw must be a WriteQuarantinedMemberUnverified one naming the cut-off
+// member alone, and the run must have seen the managed read-write path closed
+// earlier than s07LowerRankClosureBound after the fault's issue. A later
+// revision to another reason is judged as on the other cuts.
+func s07LowerRankBroken(rec *s07Record) string {
+	if rec.Variant != s07SlaveIsolated || rec.TriggerObservedAt == nil || rec.QuarantineSeenAt == nil {
+		return ""
 	}
-	r := rec.Revisions[0]
-	claimedBefore := func(t *time.Time) bool { return t != nil && !t.After(r.SeenAt) }
-	switch {
-	case r.Reason != string(databasev1alpha1.WriteQuarantinedMemberUnverified):
-		return "its reason is " + r.Reason
-	case !r.WhileCut:
-		return "it was first seen after the cut was removed"
-	case !slices.Equal(r.MemberNames, []string{rec.Target.Pod}):
-		return fmt.Sprintf("it names %s, not %s alone", strings.Join(r.MemberNames, ", "), rec.Target.Pod)
-	case rec.IncompleteSweeps > 0:
-		return fmt.Sprintf("%d sweep(s) could not read every reachable member's role", rec.IncompleteSweeps)
-	case rec.OperatorChangedAt != nil:
-		return "the manager Pod changed: " + rec.OperatorChange
-	case claimedBefore(rec.TargetClaimedAt) || claimedBefore(rec.TwoClaimsAt):
-		return "a member other than the master had answered as an active master before it was seen"
+	want := string(databasev1alpha1.WriteQuarantinedMemberUnverified)
+	if len(rec.Revisions) == 0 || rec.Revisions[0].Reason != want {
+		return fmt.Sprintf("the first write quarantine of the lower-ranked cut was %s, not %s naming %s",
+			cmpOr(firstReason(rec), "not read"), want, rec.Target.Pod)
+	}
+	if names := rec.Revisions[0].MemberNames; !slices.Equal(names, []string{rec.Target.Pod}) {
+		return fmt.Sprintf("the %s quarantine of the lower-ranked cut names %s, not %s alone", want,
+			cmpOr(strings.Join(names, ", "), "no member"), rec.Target.Pod)
+	}
+	if closed := s07PathClosedProvenAt(rec); rec.FaultIssuedAt != nil && closed != nil &&
+		closed.Sub(*rec.FaultIssuedAt) >= s07LowerRankClosureBound {
+		return fmt.Sprintf("the managed -rw path was seen closed %s after the cut of the lower-ranked slave %s, "+
+			"not earlier than %s after the cut", closed.Sub(*rec.FaultIssuedAt).Round(time.Millisecond),
+			rec.Target.Pod, s07LowerRankClosureBound)
 	}
 	return ""
 }
@@ -999,21 +1035,12 @@ func s07CutBlocked(rec *s07Record) []string {
 	add(rec.HoldEndedAt == nil, func() string {
 		return "the partition was not held for the run's hold: " + cmpOr(rec.NotHeld, "unknown")
 	})
-	add(!rec.Control && rec.TriggerObservedAt == nil, func() string { return s07NoTrigger })
+	add(rec.TriggerObservedAt == nil, func() string { return s07NoTrigger })
 	add(rec.OperatorChangedAt != nil, func() string {
 		return fmt.Sprintf("the manager Pod changed at %s (%s): the run stopped counting triggers",
 			rec.OperatorChangedAt.Format(time.RFC3339), rec.OperatorChange)
 	})
 	reasons = append(reasons, s07RestartBlocked(rec)...)
-	add(rec.Control && rec.TriggerObservedAt == nil && rec.QuarantineSeenAt != nil, func() string {
-		return fmt.Sprintf("a %s quarantine started in the control case and is recorded, not counted as a "+
-			"violation, because %s", cmpOr(firstReason(rec), "reason unknown"), s07ControlUncounted(rec))
-	})
-	add(rec.Control && (rec.ClusterReadsAfterGrace < 2 || rec.OneMasterSweepsAfterGrace < 2), func() string {
-		return fmt.Sprintf("the control was not observed: after the grace the run read the cluster %d time(s) and "+
-			"saw one reachable active master in %d complete sweep(s), and needs two of each",
-			rec.ClusterReadsAfterGrace, rec.OneMasterSweepsAfterGrace)
-	})
 	sessionShown := s07SessionProblem(rec.Session) == ""
 	add(!sessionShown, func() string { return s07SessionProblem(rec.Session) })
 	add(sessionShown && rec.Session.AcknowledgedAfterClosed > 0, func() string {
@@ -1254,15 +1281,10 @@ func judgeS07(rec *s07Record, limits s07Limits) s07Verdict {
 		}
 		return v
 	}
-	if rec.Control {
-		v.Reason = fmt.Sprintf("with %s cut off, no quarantine started, the partition was removed and the cluster "+
-			"settled on master %s", rec.Target.Pod, rec.FinalMaster)
-	} else {
-		v.Reason = fmt.Sprintf("with %s cut off, %s led to a %s quarantine, the read-write Broker Pods and -rw "+
-			"endpoints were seen gone and new connections stopped, the partition was removed and the cluster settled "+
-			"on master %s with %s", rec.Target.Pod, rec.Trigger, cmpOr(firstReason(rec), "recorded"), rec.FinalMaster,
-			cmpOr(rec.QuarantineAtEnd, "no quarantine left"))
-	}
+	v.Reason = fmt.Sprintf("with %s cut off, %s led to a %s quarantine, the read-write Broker Pods and -rw "+
+		"endpoints were seen gone and new connections stopped, the partition was removed and the cluster settled "+
+		"on master %s with %s", rec.Target.Pod, rec.Trigger, cmpOr(firstReason(rec), "recorded"), rec.FinalMaster,
+		cmpOr(rec.QuarantineAtEnd, "no quarantine left"))
 	v.Reason += s07DataNote(rec) + s07RestartNote(rec) + s07ReleaseNote(rec) + s07RepeatNote(rec)
 	return v
 }
@@ -1374,6 +1396,8 @@ func s07Measurements(rec *s07Record) map[string]any {
 	since("rwScaledDownWithin", issued, rec.RWScaledDownAt)
 	since("rwPodsGoneWithin", issued, rec.RWPodsGoneAt)
 	since("rwEndpointsEmptyWithin", issued, rec.RWEndpointsEmptyAt)
+	// The closure the lower-ranked cut's hard bound judges (s07LowerRankBroken).
+	since(s07PathClosedWithin, issued, s07PathClosedProvenAt(rec))
 	since("newConnectionsStoppedWithin", issued, rec.NewConnectionsStoppedAt)
 	since("quarantineWithin", rec.TriggerWindowStart, rec.NewConnectionsStoppedAt)
 	since("releaseSeenWithin", issued, rec.ReleaseSeenAt)
@@ -1392,6 +1416,10 @@ func s07Measurements(rec *s07Record) map[string]any {
 	m["newConnectionWrites"] = classes
 	m["operatorChange"] = cmpOr(rec.OperatorChange, "none seen")
 	m["partitionDirection"] = rec.direction()
+	if b := rec.BrokerCut; b != nil {
+		m[evidence.DiagnosticOnly] = s07BrokerCutDiagnostic
+		m["brokerCutWrites"] = b.Summary
+	}
 	m["establishedSession"] = evidence.Unknown
 	m["establishedAcknowledgedAfterFault"] = evidence.Unknown
 	m["establishedAcknowledgedAfterPathClosed"] = evidence.Unknown
@@ -1608,7 +1636,7 @@ func (h *haRun) beforeS07(ctx context.Context, rec *s07Record, p *netfault.Parti
 // sweepS07 reads every member's role and records the sweep, the trigger it
 // shows, and what CUBRID did that the Operator could see only in part. cut
 // is set while the target is cut off from the Operator.
-func (h *haRun) sweepS07(ctx context.Context, rec *s07Record, now time.Time, cut, afterGrace bool) {
+func (h *haRun) sweepS07(ctx context.Context, rec *s07Record, now time.Time, cut bool) {
 	h.checkS07Operator(ctx, rec, now)
 	sweep := s07Sweep{T: now, Roles: map[string]string{}, States: map[string]string{}}
 	var claims []string
@@ -1631,14 +1659,9 @@ func (h *haRun) sweepS07(ctx context.Context, rec *s07Record, now time.Time, cut
 	if cut {
 		sweep.Unreachable = []string{rec.Target.Pod}
 	}
-	sweep.Trigger, sweep.Complete = s07Trigger(sweep.Roles, h.members, sweep.Unreachable, rec.LastResolvedPrimary)
+	sweep.Trigger, sweep.Complete = s07Trigger(sweep.Roles, h.members, sweep.Unreachable)
 	if cut && !sweep.Complete {
 		rec.IncompleteSweeps++
-	}
-	if cut && afterGrace && sweep.Complete && len(slices.DeleteFunc(slices.Clone(claims), func(m string) bool {
-		return slices.Contains(sweep.Unreachable, m)
-	})) == 1 {
-		rec.OneMasterSweepsAfterGrace++
 	}
 	if cut && slices.Contains(claims, rec.Target.Pod) && rec.TargetClaimedAt == nil {
 		rec.TargetClaimedAt = &now
@@ -1671,9 +1694,6 @@ func (h *haRun) observeS07Path(ctx context.Context, rec *s07Record, now time.Tim
 		}
 		return
 	}
-	if cut && afterGrace {
-		rec.ClusterReadsAfterGrace++
-	}
 	h.observeS07Quarantine(rec, cluster, now, cut)
 	if !cut {
 		noteS07Stall(rec, cluster, now)
@@ -1692,11 +1712,11 @@ func (h *haRun) observeS07Path(ctx context.Context, rec *s07Record, now time.Tim
 		rec.note("rw_scaled_down", "")
 	}
 	if path.Pods == 0 && rec.RWPodsGoneAt == nil {
-		rec.RWPodsGoneAt = &now
+		rec.RWPodsGoneAt, rec.RWPodsGoneReadAt = &now, &path.podsReadAt
 		rec.note("rw_pods_gone", "")
 	}
 	if path.Endpoints == 0 && rec.RWEndpointsEmptyAt == nil {
-		rec.RWEndpointsEmptyAt = &now
+		rec.RWEndpointsEmptyAt, rec.RWEndpointsEmptyReadAt = &now, &path.endpointsReadAt
 		rec.note("rw_endpoints_empty", "")
 	}
 	if rec.RWEndpointsEmptyAt != nil && path.Endpoints > 0 {
@@ -1810,6 +1830,7 @@ func (h *haRun) readS07Path(ctx context.Context) s07Path {
 	if err := h.Client.List(ctx, pods, client.InNamespace(h.cfg.Namespace),
 		client.MatchingLabels{instanceLabel: haClusterName, componentLabel: brokerComponent,
 			"database.cubrid.io/broker-access-mode": s07ReadWrite}); err == nil {
+		path.podsReadAt = time.Now().UTC()
 		path.Pods, path.ActivePods, path.ReadyPods = len(pods.Items), 0, 0
 		for i := range pods.Items {
 			if pods.Items[i].DeletionTimestamp == nil {
@@ -1823,6 +1844,7 @@ func (h *haRun) readS07Path(ctx context.Context) s07Path {
 	endpointSlices := &discoveryv1.EndpointSliceList{}
 	if err := h.Client.List(ctx, endpointSlices, client.InNamespace(h.cfg.Namespace),
 		client.MatchingLabels{discoveryv1.LabelServiceName: haClusterName + "-" + s07ReadWrite}); err == nil {
+		path.endpointsReadAt = time.Now().UTC()
 		path.Endpoints, path.ReadyEndpoints = 0, 0
 		for _, s := range endpointSlices.Items {
 			for _, e := range s.Endpoints {
@@ -2039,12 +2061,25 @@ func (h *haRun) removeOnEnd(ctx context.Context, rec *s07Record, p *netfault.Par
 // partition was held for PartitionHold, the restart's step ended, and the
 // cut is confirmed again.
 func (h *haRun) whileCut(ctx context.Context, rec *s07Record, p *netfault.Partition) (bool, error) {
+	return h.whileCutThen(ctx, rec, p, nil)
+}
+
+// whileCutThen is whileCut that calls afterSweep, when set, as soon as the
+// sweep of this pass returned: the reads of the managed path and the Brokers
+// that follow take time, and the engine logs of the cut-off member are
+// captured only while the cut holds.
+func (h *haRun) whileCutThen(ctx context.Context, rec *s07Record, p *netfault.Partition,
+	afterSweep func()) (bool, error) {
 	now := time.Now().UTC()
 	if rec.FaultConfirmedAt == nil {
 		rec.FaultConfirmedAt = &now
 	}
-	h.sweepS07(ctx, rec, now, true, now.Sub(*rec.FaultConfirmedAt) >= primaryResolvedGrace)
+	h.sweepS07(ctx, rec, now, true)
+	if afterSweep != nil {
+		afterSweep()
+	}
 	h.observeS07Path(ctx, rec, now, true, now.Sub(*rec.FaultConfirmedAt) >= primaryResolvedGrace)
+	h.sampleS07BrokerStatus(ctx, rec, now)
 	if rec.OperatorRestartAsked {
 		h.stepS07Restart(ctx, rec, p, now)
 	}
@@ -2058,6 +2093,9 @@ func (h *haRun) whileCut(ctx context.Context, rec *s07Record, p *netfault.Partit
 		!s07OldTokenSettled(rec) {
 		return false, nil
 	}
+	// With -partition-broker-cut, the members' rows are read while they are
+	// still separated, before the hold ends.
+	h.endS07BrokerCutHold(ctx, rec)
 	held, err := p.Confirm(ctx)
 	if undecided := (*netfault.UndecidedError)(nil); errors.As(err, &undecided) {
 		rec.NotHeld = err.Error()
@@ -2083,7 +2121,7 @@ func (h *haRun) settleS07(ctx context.Context, rec *s07Record) {
 	deadline := time.Now().Add(h.cfg.s07Settle())
 	for {
 		now := time.Now().UTC()
-		h.sweepS07(ctx, rec, now, false, false)
+		h.sweepS07(ctx, rec, now, false)
 		noteS07ActiveServers(rec)
 		h.observeS07Path(ctx, rec, now, false, false)
 		roles, states := rec.Sweeps[len(rec.Sweeps)-1].Roles, rec.Sweeps[len(rec.Sweeps)-1].States
@@ -2136,13 +2174,14 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 	variant := s07Variant(h.cfg.Fault)
 	defer h.inScenario(s07ID+"/"+variant, &result)()
 	result = evidence.Scenario{ID: s07ID, Variant: variant, Result: evidence.Fail, NeverEvents: []string{}}
-	rec := &s07Record{Variant: variant, Control: variant == s07SlaveIsolated, Master: h.rec.StartingState.Master,
+	rec := &s07Record{Variant: variant, Master: h.rec.StartingState.Master,
 		MembersBefore: h.rec.MembersAfter, MembersAfter: []imageIdentity{}, Sweeps: []s07Sweep{},
 		Conditions: []s07Condition{}, Path: []s07Path{}, Probes: []s07Probe{}, Observed: []faults.Step{}}
 	rec.historyBefore = h.historyCounts()
 	rec.OperatorRestartAsked = h.cfg.PartitionOperatorRestart
 	rec.RepeatAsked = h.cfg.PartitionRepeat
 	rec.PartitionDirection = h.cfg.s07Direction()
+	rec.BrokerCut = h.cfg.s07BrokerCutRecord()
 	clientsStarted := false
 	var p *netfault.Partition
 	defer func() {
@@ -2164,6 +2203,7 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 			r := p.Record()
 			rec.Partition = &r
 		}
+		h.keepS07BrokerCut(rec)
 		if result.Measurements == nil || result.Limits == nil {
 			v := judgeS07(rec, h.s07Limits())
 			result.Measurements, result.Limits = v.Measurements, v.Limits
@@ -2183,7 +2223,7 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 		return result
 	}
 	var err error
-	if p, err = h.prepareS07(ctx, rec); err != nil {
+	if p, err = h.prepareS07WithBrokers(ctx, rec); err != nil {
 		if len(rec.ForeignTargets) > 0 {
 			result.NeverEvents = s07NeverEvents(rec)
 			return end(evidence.Fail, "%v", err)
@@ -2215,15 +2255,23 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 	if err := h.startS07Probes(ctx); err != nil {
 		return end(evidence.Blocked, "start the new-connection writes: %v", err)
 	}
+	cutLogs := h.s07CutEngineLogs(ctx, rec)
+	defer cutLogs.wait()
 	stopWatch := h.removeOnEnd(ctx, rec, p)
 	defer stopWatch()
+	stopBrokersWatch := rec.BrokerCut.removeOnEnd(ctx, h, rec)
+	defer stopBrokersWatch()
+	cut := &s07Cut{Partition: p, h: h, rec: rec, brokers: rec.BrokerCut}
 	outcome := faults.Run(ctx, faults.Scenario{
-		Fault: &s07Cut{Partition: p, h: h, rec: rec},
-		Limits: faults.Limits{Confirm: s07PrepareBound, Outcome: h.cfg.PartitionHold + s07ConfirmSlack +
-			h.cfg.s07RestartHold(), Cleanup: s07CleanupBound, Poll: h.cfg.Poll},
-		Before: func(ctx context.Context) error { return h.beforeS07(ctx, rec, p) },
+		Fault:  cut,
+		Limits: h.s07FaultLimits(rec),
+		Before: func(ctx context.Context) error { return h.beforeS07Cut(ctx, rec, cut) },
 		Check: func(ctx context.Context) (bool, error) {
-			done, err := h.whileCut(ctx, rec, p)
+			// The capture starts right after the sweep, before the reads of
+			// the path and the Brokers, and runs under the scenario's ctx.
+			done, err := h.whileCutThen(ctx, rec, p, cutLogs.start)
+			// A limit that passed during those reads still gets the check.
+			cutLogs.start()
 			if ctx.Err() != nil {
 				return false, nil
 			}
@@ -2231,6 +2279,7 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 		},
 	})
 	stopWatch()
+	stopBrokersWatch()
 	h.recordS07Outcome(rec, outcome)
 	if err := h.writeTimeline(s07File(variant, "timeline.jsonl"), outcome.Timeline); err != nil {
 		return end(evidence.Fail, "write the timeline: %v", err)
@@ -2403,6 +2452,7 @@ func (h *haRun) finishS07(ctx context.Context, rec *s07Record, result *evidence.
 		h.readS07EndRoles(ctx, rec)
 		h.checkS07Data(ctx, rec)
 		h.observeS07Health(ctx, rec)
+		h.captureS07SettledEngineLogs(ctx, last)
 	} else {
 		h.snapshotS07Rows(ctx, last)
 		h.captureS07EngineLogs(ctx, last)
@@ -2412,7 +2462,8 @@ func (h *haRun) finishS07(ctx context.Context, rec *s07Record, result *evidence.
 		h.judgeS07Probes(second, s07PathClosedAt(second))
 	}
 	noteS07RestartWrites(rec, offset)
-	v := judgeS07(rec, h.s07Limits())
+	h.finishS07BrokerCut(rec, offset)
+	v := s07BrokerCutVerdict(rec, judgeS07(rec, h.s07Limits()))
 	result.Measurements, result.Limits, result.NeverEvents = v.Measurements, v.Limits, v.NeverEvents
 	result.TimeLimitOnly, result.ExceededLimits, result.NoPromotion = v.TimeLimitOnly, v.ExceededLimits, v.NoPromotion
 	result.NoTriggerMasterKept = v.NoTriggerMasterKept
@@ -2465,6 +2516,27 @@ func s07PathClosedAt(rec *s07Record) *time.Time {
 	return &at
 }
 
+// s07PathClosedProvenAt is s07PathClosedAt taken from when the reads that saw
+// the path closed had returned, not from when the observation that made them
+// began: a closure is not proven before its read returned. It is what
+// s07LowerRankClosureBound judges and rwPathClosedWithin measures. The
+// earlier s07PathClosedAt stays the start of "after the path was seen closed"
+// for the writes, which it makes no shorter. A record without the read times
+// falls back to s07PathClosedAt.
+func s07PathClosedProvenAt(rec *s07Record) *time.Time {
+	at := s07PathClosedAt(rec)
+	if at == nil {
+		return nil
+	}
+	for _, read := range []*time.Time{rec.RWPodsGoneReadAt, rec.RWEndpointsEmptyReadAt} {
+		if read != nil && read.Add(s07ProbeSlack).After(*at) {
+			v := read.Add(s07ProbeSlack)
+			at = &v
+		}
+	}
+	return at
+}
+
 // checkS07Data applies the data rules of the run's whole history to every
 // member, read directly and not through a Broker, records what is missing
 // and what differs from the final master (s07EndMaster), and resolves the
@@ -2507,6 +2579,9 @@ func (h *haRun) checkS07Data(ctx context.Context, rec *s07Record) {
 		rec.note("unknown_outcomes_unresolved", err.Error())
 	} else {
 		d.LaggingByMember, d.ConflictingByMember = classifyS07Rows(master, rows)
+		if rec.BrokerCut != nil {
+			rec.BrokerCut.afterRows = rows
+		}
 		// Counted whenever the run set a current token: a release on it may
 		// still be read after the data check (noteS07RunRelease), and the
 		// counts are applied only once one was.
@@ -2716,6 +2791,7 @@ type s07CutFile struct {
 	// injection that failed part way holds only the members it reached.
 	DropRules         []netfault.RuleTime `json:"dropRules,omitempty"`
 	DropRulesComplete bool                `json:"dropRulesComplete,omitempty"`
+	BrokerCut         *s07BrokerCutFile   `json:"brokerCut,omitempty"`
 }
 
 // s07Cut is the partition with the cut state written around its injection
@@ -2728,6 +2804,28 @@ type s07Cut struct {
 	// is the partition itself. Tests set it to make an injection fail after
 	// some members' rules were installed.
 	drops s07Drops
+	// brokers is, with -partition-broker-cut, the read-write Brokers' cut off
+	// the original master, injected after the member cut and removed with
+	// it; nil otherwise.
+	brokers *s07BrokerCut
+}
+
+// Name says what the cut drops.
+func (c *s07Cut) Name() string {
+	if c.brokers == nil {
+		return c.Partition.Name()
+	}
+	return c.Partition.Name() + "; " + c.brokers.name()
+}
+
+// Confirm confirms the member cut and then, with -partition-broker-cut, the
+// Brokers' cut.
+func (c *s07Cut) Confirm(ctx context.Context) (bool, error) {
+	held, err := c.Partition.Confirm(ctx)
+	if err != nil || !held || c.brokers == nil {
+		return held, err
+	}
+	return c.brokers.confirm(ctx)
 }
 
 // s07Drops is what installs and removes a cut's drop rules.
@@ -2750,16 +2848,38 @@ func (c *s07Cut) dropper() s07Drops {
 // have installed some members' rules and not the others'.
 func (c *s07Cut) Inject(ctx context.Context) error {
 	now := time.Now().UTC()
-	c.writeState(func(f *s07CutFile) { f.InjectRequestedAt = &now })
+	c.writeState(func(f *s07CutFile) {
+		f.InjectRequestedAt = &now
+		if b := c.brokers; b != nil {
+			f.BrokerCut = &s07BrokerCutFile{Master: b.Master, MasterIP: b.MasterIP, Brokers: slices.Clone(b.Brokers)}
+		}
+	})
 	err := c.dropper().Inject(ctx)
 	rules := c.dropper().Record().RuleTimes
 	c.writeState(func(f *s07CutFile) { f.DropRules, f.DropRulesComplete = rules, err == nil })
+	if err == nil && c.brokers != nil {
+		err = c.brokers.inject(ctx)
+	}
 	return err
 }
 
 // Remove removes the cut and writes how that went, with when each drop rule
 // was taken away.
+//
+// With -partition-broker-cut, the Brokers' drop rules are taken away first,
+// at once, and their full removal, with its probes, follows the member
+// cut's; every failure is returned.
 func (c *s07Cut) Remove(ctx context.Context) error {
+	var brokers error
+	if c.brokers != nil {
+		started := time.Now().UTC()
+		c.rec.mu.Lock()
+		if c.brokers.DropRulesRemovalStartedAt == nil {
+			c.brokers.DropRulesRemovalStartedAt = &started
+		}
+		c.rec.mu.Unlock()
+		brokers = c.brokers.removeDrops(ctx)
+	}
 	err := c.dropper().Remove(ctx)
 	now := time.Now().UTC()
 	rules := c.dropper().Record().RuleTimes
@@ -2771,6 +2891,14 @@ func (c *s07Cut) Remove(ctx context.Context) error {
 		}
 		f.RemovedAt, f.RemoveError = &now, ""
 	})
+	// The full removal takes the drop rules away again and reads them back,
+	// so a first removal that failed and was then completed is no failure.
+	if c.brokers != nil {
+		if left := c.brokers.remove(ctx, c.h, c.rec); left != nil {
+			err = errors.Join(err, fmt.Errorf("remove the read-write Brokers' cut off %s: %w", c.brokers.Master,
+				errors.Join(brokers, left)))
+		}
+	}
 	return err
 }
 

@@ -171,14 +171,19 @@ func TestQuarantineNoActiveMaster(t *testing.T) {
 	}
 }
 
-// One active master whose only unverified members rank below it and are not
-// the last resolved primary starts no quarantine (rule 3).
+// An unverified member ranked below the one active master, and not the last
+// resolved primary, starts a quarantine (rule 2 names every unverified
+// member, whatever its rank: ADR-0005, section 8, decided on 2026-12-08 UTC).
+// A slave cut off from its peers and the Operator can become a second active
+// server about a minute into the cut (#126).
 func TestQuarantineLowerRankedUnverifiedMember(t *testing.T) {
 	s := newQuarantineScenario(t, q0)
 	s.verifiedAll(q1)
 	d := s.pass(testNow, map[string]RoleObservation{q0: activeMasterAt(testNow), q1: slaveAt(testNow), q2: noAnswerAt(testNow)})
-	if d.Quarantine != nil {
-		t.Fatalf("quarantine = %+v, want none", d.Quarantine)
+	if q := d.Quarantine; q == nil || q.Reason != databasev1alpha1.WriteQuarantinedMemberUnverified ||
+		q.ObservedMaster != q0 || !slices.Equal(memberNamesOf(q.Members), []string{q2}) || d.Change != quarantineStarted {
+		t.Fatalf("decision = %+v, want a started %s quarantine beside %s naming %s", d,
+			databasev1alpha1.WriteQuarantinedMemberUnverified, q0, q2)
 	}
 	if !slices.Equal(d.Unverified, []string{q2}) || !slices.Equal(d.ActiveMasters, []string{q0}) {
 		t.Errorf("unverified %v, active masters %v; want [%s] and [%s]", d.Unverified, d.ActiveMasters, q2, q0)
@@ -525,10 +530,12 @@ func TestQuarantineNonce(t *testing.T) {
 // Two non-master answers that far apart still verify a member; answers 40 s
 // apart, as across a stop of the Operator, are not uninterrupted and start
 // over. The member is then pending, not named: its answer after the gap is a
-// non-master one, and the next pass verifies it (#931).
+// non-master one, and the next pass verifies it (#931). qc-2 answers as a
+// slave as well, and is pending with qc-0: without an answer it would start a
+// quarantine on its own, whatever its rank (rule 2 since 2026-12-08 UTC).
 func TestQuarantineVerificationGapStartsOver(t *testing.T) {
 	obs := func(now time.Time) map[string]RoleObservation {
-		return map[string]RoleObservation{q0: slaveAt(now), q1: activeMasterAt(now), q2: noAnswerAt(now)}
+		return map[string]RoleObservation{q0: slaveAt(now), q1: activeMasterAt(now), q2: slaveAt(now)}
 	}
 	s := newQuarantineScenario(t, q1)
 	s.pass(testNow, obs(testNow))

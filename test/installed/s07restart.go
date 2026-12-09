@@ -175,8 +175,10 @@ type s07RestartStatus struct {
 }
 
 // validateS07Restart refuses -partition-operator-restart without a partition
-// variant whose quarantine it can restart the Operator under: the control
-// must not quarantine.
+// variant whose quarantine it can restart the Operator under. The
+// lower-ranked cut quarantines since the decision of 2026-12-08 UTC, but the
+// restart's steps and checks were written and tested for the other cuts
+// only, so it is not offered there yet.
 func (c HAConfig) validateS07Restart() error {
 	switch {
 	case !c.PartitionOperatorRestart:
@@ -184,8 +186,8 @@ func (c HAConfig) validateS07Restart() error {
 	case !c.partitionFault():
 		return errors.New("-partition-operator-restart needs an S07 partition fault")
 	case c.Fault == FaultPartitionSlaveIsolated:
-		return errors.New("-partition-operator-restart restarts the Operator while a quarantine is enforced; " +
-			FaultPartitionSlaveIsolated + " is the control, which must not quarantine")
+		return errors.New("-partition-operator-restart is not offered with " + FaultPartitionSlaveIsolated +
+			": its steps and checks were not written and tested for the lower-ranked cut")
 	}
 	return nil
 }

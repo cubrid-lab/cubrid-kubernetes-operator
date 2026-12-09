@@ -168,7 +168,10 @@ const (
 // cluster did not settle after the cut was removed, kept before the run
 // namespace is deleted. It is reported and never judged.
 type s07EngineLogs struct {
-	At      time.Time                       `json:"at"`
+	At time.Time `json:"at"`
+	// Reason says why a capture of -partition-engine-logs was taken; the
+	// capture made because the cluster did not settle has none.
+	Reason  string                          `json:"reason,omitempty"`
 	Members map[string]*s07MemberEngineLogs `json:"members"`
 }
 
@@ -227,6 +230,12 @@ func s07LogKind(rel string) string {
 // readings are due by the end of the second pass and take at most
 // s07ApplyInfoBound after it.
 func (h *haRun) captureS07EngineLogs(ctx context.Context, rec *s07Record) {
+	rec.UnsettledEngineLogs = h.readS07EngineLogs(ctx, rec.dir()+"/engine-logs", h.members)
+}
+
+// readS07EngineLogs makes the capture of captureS07EngineLogs on members and
+// keeps its files under dir in S07's evidence directory.
+func (h *haRun) readS07EngineLogs(ctx context.Context, dir string, members []string) *s07EngineLogs {
 	ctx, cancel := context.WithTimeout(ctx, s07EngineLogCaptureBound())
 	defer cancel()
 	c := &s07EngineLogs{At: time.Now().UTC(), Members: map[string]*s07MemberEngineLogs{}}
@@ -234,34 +243,34 @@ func (h *haRun) captureS07EngineLogs(ctx context.Context, rec *s07Record) {
 	start := time.Now()
 	readings := map[string][]s07Reading{}
 	share := func(end time.Time, i int) (context.Context, context.CancelFunc) {
-		return context.WithTimeout(ctx, time.Until(end)/time.Duration(len(h.members)-i))
+		return context.WithTimeout(ctx, time.Until(end)/time.Duration(len(members)-i))
 	}
-	for i, pod := range h.members {
+	for i, pod := range members {
 		memberCtx, cancelMember := share(start.Add(s07EngineLogBound/2), i)
 		c.Members[pod] = &s07MemberEngineLogs{Sources: []s07EngineLogSource{}}
-		readings[pod] = h.readS07Appliers(memberCtx, rec.dir(), pod, c.Members[pod], &read)
+		readings[pod] = h.readS07Appliers(memberCtx, dir, pod, c.Members[pod], &read)
 		cancelMember()
 	}
-	for i, pod := range h.members {
+	for i, pod := range members {
 		memberCtx, cancelMember := share(start.Add(s07EngineLogBound), i)
-		h.captureS07Member(memberCtx, rec.dir(), pod, c.Members[pod], &read)
+		h.captureS07Member(memberCtx, dir, pod, c.Members[pod], &read)
 		cancelMember()
 	}
-	h.readS07AppliersAgain(ctx, rec.dir(), c, readings, &read)
-	rec.UnsettledEngineLogs = c
+	h.readS07AppliersAgain(ctx, dir, members, c, readings, &read)
+	return c
 }
 
 // s07Keep runs one command of the capture on pod, stores what it printed as
 // name in the member's engine-logs directory and adds the source to m. It
 // returns the output as read.
-func (h *haRun) s07Keep(ctx context.Context, variant, pod string, m *s07MemberEngineLogs, read *int64,
+func (h *haRun) s07Keep(ctx context.Context, dir, pod string, m *s07MemberEngineLogs, read *int64,
 	origin, name string, lines int, head bool, command func(room int64) []string) string {
 	if origin == s07OriginListing {
 		// The listing is needed to know which logs exist; like the
 		// diagnostic log bundle's, it is bounded on its own.
 		read = new(int64)
 	}
-	s, out := h.s07EngineSource(ctx, pod, s07File(variant, "engine-logs/"+pod+"/"+name), lines, head, read,
+	s, out := h.s07EngineSource(ctx, pod, s07File(dir, pod+"/"+name), lines, head, read,
 		command)
 	s.Origin = origin
 	m.Sources = append(m.Sources, s)
@@ -272,9 +281,9 @@ func (h *haRun) s07Keep(ctx context.Context, variant, pod string, m *s07MemberEn
 // applyinfo reading of each copied log it names, and returns the readings to
 // take again. A member whose heartbeat status names no copied log has one
 // unreadable applyinfo source that says why.
-func (h *haRun) readS07Appliers(ctx context.Context, variant, pod string, m *s07MemberEngineLogs,
+func (h *haRun) readS07Appliers(ctx context.Context, dir, pod string, m *s07MemberEngineLogs,
 	read *int64) []s07Reading {
-	beat := h.s07Keep(ctx, variant, pod, m, read, s07OriginHeartbeat, "heartbeat-status-verbose.txt", 0, true,
+	beat := h.s07Keep(ctx, dir, pod, m, read, s07OriginHeartbeat, "heartbeat-status-verbose.txt", 0, true,
 		func(room int64) []string {
 			return []string{"sh", "-c", s07HeartbeatVerbose, s07EngineLogArg0, strconv.FormatInt(room+1, 10)}
 		})
@@ -289,7 +298,7 @@ func (h *haRun) readS07Appliers(ctx context.Context, variant, pod string, m *s07
 	}
 	var readings []s07Reading
 	for _, l := range copied {
-		s := h.s07ApplyInfoReading(ctx, variant, pod, l, "first", read)
+		s := h.s07ApplyInfoReading(ctx, dir, pod, l, "first", read)
 		m.Sources = append(m.Sources, s)
 		if s.Status != s07NotRead {
 			readings = append(readings, s07Reading{s07CopiedLog: l, At: *s.At})
@@ -302,11 +311,11 @@ func (h *haRun) readS07Appliers(ctx context.Context, variant, pod string, m *s07
 // read once, no earlier than s07ApplyInfoInterval after its first. They end
 // within s07ApplyInfoBound of the time the last of them is due, each member
 // within an equal share of what is left of it.
-func (h *haRun) readS07AppliersAgain(ctx context.Context, variant string, c *s07EngineLogs,
+func (h *haRun) readS07AppliersAgain(ctx context.Context, dir string, members []string, c *s07EngineLogs,
 	readings map[string][]s07Reading, read *int64) {
 	var pods []string
 	due := time.Now()
-	for _, pod := range h.members {
+	for _, pod := range members {
 		for _, r := range readings[pod] {
 			if at := r.At.Add(s07ApplyInfoInterval); at.After(due) {
 				due = at
@@ -332,7 +341,7 @@ func (h *haRun) readS07AppliersAgain(ctx context.Context, variant string, c *s07
 		m := c.Members[pod]
 		for _, r := range readings[pod] {
 			wait(memberCtx, r.At.Add(s07ApplyInfoInterval))
-			m.Sources = append(m.Sources, h.s07ApplyInfoReading(memberCtx, variant, pod, r.s07CopiedLog, "second",
+			m.Sources = append(m.Sources, h.s07ApplyInfoReading(memberCtx, dir, pod, r.s07CopiedLog, "second",
 				read))
 		}
 		cancelMember()
@@ -341,10 +350,10 @@ func (h *haRun) readS07AppliersAgain(ctx context.Context, variant string, c *s07
 
 // s07ApplyInfoReading reads cubrid applyinfo for one copied log of pod and
 // records when the reading was started.
-func (h *haRun) s07ApplyInfoReading(ctx context.Context, variant, pod string, l s07CopiedLog, reading string,
+func (h *haRun) s07ApplyInfoReading(ctx context.Context, dir, pod string, l s07CopiedLog, reading string,
 	read *int64) s07EngineLogSource {
 	at := time.Now().UTC()
-	file := s07File(variant, "engine-logs/"+pod+"/applyinfo-"+l.Peer+"-"+reading+".txt")
+	file := s07File(dir, pod+"/applyinfo-"+l.Peer+"-"+reading+".txt")
 	s, _ := h.s07EngineSource(ctx, pod, file, 0, true, read, func(room int64) []string {
 		return []string{"sh", "-c", s07ApplyInfo, s07EngineLogArg0, strconv.FormatInt(room+1, 10), databaseName, l.Dir}
 	})
@@ -355,9 +364,9 @@ func (h *haRun) s07ApplyInfoReading(ctx context.Context, variant, pod string, l 
 // captureS07Member reads the member's other sources into m: its server's HA
 // mode, its TCP sockets, the listing of its $CUBRID/log and the HA logs the
 // listing names; read counts the bytes the capture has read on all members.
-func (h *haRun) captureS07Member(ctx context.Context, variant, pod string, m *s07MemberEngineLogs, read *int64) {
+func (h *haRun) captureS07Member(ctx context.Context, dir, pod string, m *s07MemberEngineLogs, read *int64) {
 	keep := func(origin, name string, lines int, head bool, command func(room int64) []string) string {
-		return h.s07Keep(ctx, variant, pod, m, read, origin, name, lines, head, command)
+		return h.s07Keep(ctx, dir, pod, m, read, origin, name, lines, head, command)
 	}
 	keep(s07OriginHAMode, "changemode.txt", 0, true, func(room int64) []string {
 		return []string{"sh", "-c", s07HAMode, s07EngineLogArg0, strconv.FormatInt(room+1, 10), databaseName}

@@ -90,6 +90,10 @@ type rebuildInput struct {
 	// Quarantine is the write quarantine in force after this pass's
 	// decision, nil for none.
 	Quarantine *databasev1alpha1.WriteQuarantine
+	// Terminations are status.memberTerminations after this pass's write
+	// quarantine decision: the members that rule 2 does not name only because
+	// the kubelet confirmed their former Pod's end (coveredUntil).
+	Terminations []databasev1alpha1.MemberTermination
 	// Identities are the members' Pods read after the probes in this pass.
 	Identities map[string]memberIdentity
 	// Unstable are the members whose Pod UID differs between the reads
@@ -196,12 +200,46 @@ func recordDataClaims(in rebuildInput) (claims, former []databasev1alpha1.Member
 	return out, former
 }
 
+// coveredUntil is when the cover of member's confirmed Pod end ends, zero
+// when no record in in.Terminations covers it at in.Now. The write
+// quarantine step keeps a record there only while the member is spared by
+// that cover (decideWriteQuarantine, quarantineDecision.Confirmed); the time
+// is checked as well, so that a record a pass that could not be read kept
+// covers no longer than quarantineStartBound.
+func (in rebuildInput) coveredUntil(member string) time.Time {
+	for _, t := range in.Terminations {
+		if end := t.ConfirmedAt.Add(quarantineStartBound); t.Name == member && !in.Now.After(end) {
+			return end
+		}
+	}
+	return time.Time{}
+}
+
+// coverRefusal says why member is not rebuilt while the cover of its
+// confirmed Pod end spares it a write quarantine, "" when no cover does.
+// Unless the member is verified before the cover ends, rule 2 names it then,
+// and that quarantine would fail a rebuild whose restore had started; the
+// rebuild is offered after that quarantine is released (ADR-0005, section
+// 8, decided by the maintainer on 2026-12-08 UTC, #126).
+func coverRefusal(in rebuildInput, member string) string {
+	end := in.coveredUntil(member)
+	if end.IsZero() {
+		return ""
+	}
+	return fmt.Sprintf("%s is spared a write quarantine only by the %s cover after the kubelet confirmed its former "+
+		"Pod's end (status.memberTerminations); unless it is verified as a slave before then, a write quarantine "+
+		"for %s starts when the cover ends at %s. Wait for that quarantine, release it, and request the rebuild "+
+		"with the token offered after the release", member, quarantineStartBound, member,
+		end.UTC().Format(time.RFC3339))
+}
+
 // rebuildRefusal says why member cannot be rebuilt in this pass, "" when it
 // can. A rebuild discards what the member's storage holds and copies the
 // database from the current primary, so it is refused while a write
-// quarantine is in force, for the current primary, without exactly one other
-// active master, and for a member whose claim and volume are not shown to be a
-// replacement that never held the database (ADR-0005): neither may be in a
+// quarantine is in force, while the cover of the member's confirmed Pod end
+// spares it one (coverRefusal), for the current primary, without exactly one
+// other active master, and for a member whose claim and volume are not shown
+// to be a replacement that never held the database (ADR-0005): neither may be in a
 // member's current or former record, and once the former records are full
 // nothing is shown to be one. The Operator never
 // deletes a claim: an administrator provides the replacement. The last
@@ -224,6 +262,8 @@ func rebuildRefusal(in rebuildInput, member string) string {
 	case in.Quarantine != nil:
 		return fmt.Sprintf("a write quarantine (%s) is in force; a rebuild does not pick between members' data "+
 			"while it is, and is offered again once it is released", in.Quarantine.Reason)
+	case coverRefusal(in, member) != "":
+		return coverRefusal(in, member)
 	case in.Active != nil:
 		return fmt.Sprintf("the rebuild of %s (operation %s) is in progress; one member is rebuilt at a time",
 			in.Active.Member, in.Active.OperationID)
@@ -366,12 +406,13 @@ func rebuildOffers(in rebuildInput) ([]databasev1alpha1.MemberRebuildOffer, erro
 
 // rebuildWithdrawal says why the accepted rebuild in.Active no longer
 // describes what the administrator approved, "" while it does: a write
-// quarantine is in force, the member answers as a master, its Pod, claim or
+// quarantine is in force, the cover of the member's confirmed Pod end spares
+// it one (coverRefusal), the member answers as a master, its Pod, claim or
 // volume changed, it became the last resolved primary although the request
 // did not name the source, it could no longer be offered a rebuild
 // (rebuildRefusal), or the primary or the primary's Pod changed. A
-// quarantine in the status withdraws it even in a pass that could not be
-// read. Otherwise such a pass keeps it, and so does one that observed no
+// quarantine or a cover in the status withdraws it even in a pass that could
+// not be read. Otherwise such a pass keeps it, and so does one that observed no
 // healthy primary among the other members while nothing else refuses it.
 func rebuildWithdrawal(in rebuildInput) string {
 	a := in.Active
@@ -382,6 +423,8 @@ func rebuildWithdrawal(in rebuildInput) string {
 	// read: it may be stale, but withdrawing restores nothing.
 	case in.Quarantine != nil:
 		return fmt.Sprintf("a write quarantine (%s) is in force", in.Quarantine.Reason)
+	case coverRefusal(in, a.Member) != "":
+		return coverRefusal(in, a.Member)
 	case in.Unknown:
 		return ""
 	}
@@ -563,9 +606,10 @@ func (r *CubridClusterReconciler) notedIdentities(ctx context.Context, cluster *
 // read before the probes, or the error of that read. The Pods read after the
 // probes are the ones the write quarantine read in this pass
 // (noteIdentities), and the decision follows the quarantine in force after
-// it. quarantineErr is the failure of that quarantine step: the status may
-// then still hold the quarantine of an earlier pass, so the pass counts as
-// one that could not be read, as a failed read of the Pods or claims does.
+// it and the confirmed Pod ends it left in status.memberTerminations.
+// quarantineErr is the failure of that quarantine step: the status may then
+// still hold the quarantine of an earlier pass, so the pass counts as one
+// that could not be read, as a failed read of the Pods or claims does.
 //
 // An accepted request is recorded in status.memberRebuild with its operation
 // ID, and the annotation is removed by the next pass, which finds its token
@@ -590,7 +634,8 @@ func (r *CubridClusterReconciler) reconcileMemberRebuild(ctx context.Context, cl
 	}
 	// The failure of the quarantine step is returned by that step.
 	in := rebuildInput{Now: now, Members: members, CurrentPrimary: cluster.Status.CurrentPrimary,
-		LastResolvedPrimary: lastResolved, Quarantine: cluster.Status.WriteQuarantine, Identities: ids,
+		LastResolvedPrimary: lastResolved, Quarantine: cluster.Status.WriteQuarantine,
+		Terminations: cluster.Status.MemberTerminations, Identities: ids,
 		Unstable: unstable, Claims: claims, Unknown: unknown != nil || quarantineErr != nil, Observations: obs,
 		DataClaims: cluster.Status.MemberDataClaims, FormerDataClaims: cluster.Status.FormerDataClaims,
 		Offers: cluster.Status.MemberRebuildOffers, Active: cluster.Status.MemberRebuild, Nonce: newQuarantineNonce}
