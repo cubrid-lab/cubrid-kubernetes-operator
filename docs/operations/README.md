@@ -531,7 +531,7 @@ spec:
 CLIENT_NS="$NS"        # or the namespace spec.networkPolicy.clients admits
 # A Pod that failed once does not restart. Keep what an earlier run recorded, then delete it:
 kubectl -n "$CLIENT_NS" get pod broker-client -o jsonpath='{.status.phase}{"\n"}' 2>/dev/null &&
-  kubectl -n "$CLIENT_NS" logs broker-client > broker-client-previous.log 2>&1
+  kubectl -n "$CLIENT_NS" logs broker-client > "broker-client-$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1
 kubectl -n "$CLIENT_NS" delete pod broker-client --ignore-not-found
 kubectl -n "$CLIENT_NS" apply -f <your-broker-client>.yaml
 kubectl -n "$CLIENT_NS" get pod broker-client -w     # until Completed or Error; stop with Ctrl-C
