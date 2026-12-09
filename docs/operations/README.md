@@ -384,6 +384,7 @@ Drop the check table afterwards, unless you need it for the
 [restore procedure](backup-restore.md#7-procedure-restore-into-a-new-cluster):
 
 ```sh
+if [ "$MODE" = ha ]; then POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"; else POD="$CLUSTER-0"; fi
 if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ] && [ -n "$POD" ]; then
   kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c \
     'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "DROP TABLE install_check;" "$1@$(hostname)"' _ "<database>"
@@ -528,6 +529,7 @@ spec:
 
 ```sh
 CLIENT_NS="$NS"        # or the namespace spec.networkPolicy.clients admits
+kubectl -n "$CLIENT_NS" delete pod broker-client --ignore-not-found   # a Pod that failed once does not restart
 kubectl -n "$CLIENT_NS" apply -f <your-broker-client>.yaml
 kubectl -n "$CLIENT_NS" get pod broker-client -w     # until Completed or Error; stop with Ctrl-C
 kubectl -n "$CLIENT_NS" logs broker-client
@@ -782,7 +784,9 @@ master stays the only active master. Wait for that. A manual release accepts
 that acknowledged writes may be lost.
 
 **Prerequisites.** `NS`, `CLUSTER`, `DB` and `MEMBER` (for example
-`<cluster>-1`) are set; you may commit one marker row to the database.
+`<cluster>-1`) are set; you may commit one marker row to the database. If the cluster names a DBA
+password Secret, follow [DBA password](dba-password.md) for every `csql` command
+below; they assume an empty password.
 
 **Commands.** First read, without changing anything:
 
@@ -792,7 +796,9 @@ kubectl -n "$NS" get pvc "data-$MEMBER" -o jsonpath='{.metadata.uid}{"\t"}{.spec
 kubectl -n "$NS" get cubridcluster "$CLUSTER" \
   -o jsonpath='{range .status.memberDataClaims[*]}{.name}{"\t"}{.claimUID}{"\t"}{.volumeName}{"\n"}{end}'
 
-# 2. Roles, readiness, replication and the time of each observation.
+# 2. Roles, readiness, replication and the time of each observation. The first
+#    line is the cluster's own; stop when it is empty or older than 60 seconds.
+kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.lastObservedTime}{"\n"}'
 kubectl -n "$NS" get cubridcluster "$CLUSTER" \
   -o jsonpath='{range .status.instances[*]}{.name}{"\t"}{.role}{"\t"}{.ready}{"\t"}{.lastObservedTime}{"\t"}{.replication.delayedPages}{"\t"}{.replication.failCount}{"\n"}{end}'
 kubectl -n "$NS" get cubridcluster "$CLUSTER" \
