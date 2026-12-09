@@ -149,6 +149,9 @@ type s10Fake struct {
 	// starts no quarantine and makes no offer after those reads.
 	offerFirst                           int
 	noOfferAfterRelease, neverQuarantine bool
+	// offerWithQuarantine offers the rebuild in the same status as the
+	// quarantine, as an Operator that does not hold offers back would.
+	offerWithQuarantine bool
 	// anotherRelease plays, on the run's release token, an Operator that had
 	// already recorded the slave testMemberHA0 beside the target under a new
 	// token and an administrator who released that revision: the release
@@ -423,6 +426,11 @@ func (s *s10Fake) operator(t *testing.T) func(context.Context, client.WithWatch,
 			cluster.Status.MemberRebuildOffers = nil
 		case (outranks || !s.oldRule) && !s.released:
 			s.quarantine(cluster)
+			if s.offerWithQuarantine {
+				cluster.Status.MemberRebuildOffers = []databasev1alpha1.MemberRebuildOffer{{Member: s.member,
+					PodUID: s.member + "-new", ClaimUID: newClaim, VolumeName: "pv-new-" + s.member,
+					Source: s.master, Token: testOfferToken}}
+			}
 		case annotations[rebuildMemberAnnotation] != "" && !s.finished:
 			value := annotations[rebuildMemberAnnotation]
 			s.requests = append(s.requests, value)
@@ -957,6 +965,25 @@ func TestRunS10FailsWhenARebuildIsOfferedWithoutTheManualRelease(t *testing.T) {
 	requireNoTokenInEvidence(t, cfg.EvidenceDir)
 }
 
+// An offer published in the same status as the target's write quarantine was
+// made while writes were quarantined: S10 fails, and nothing is released or
+// requested, so a release cannot make the offer look valid afterwards.
+func TestRunS10FailsOnAnOfferPublishedWithTheQuarantine(t *testing.T) {
+	cfg := testS10Config(t)
+	cfg.RebuildLimit = time.Hour
+	f, fake := newS10Fixture(t, cfg, testHAPrimary)
+	fake.offerWithQuarantine = true
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() passed with an offer made while the quarantine was in force")
+	}
+	_, _, s10 := s10Scenarios(t, cfg.EvidenceDir)
+	if s10.Result != evidence.Fail || !strings.Contains(s10.Reason, "while the write quarantine") ||
+		len(fake.requests) != 0 || fake.released {
+		t.Fatalf("S10 = %+v, requests %v, released %t: want failed with nothing requested or released", s10,
+			fake.requests, fake.released)
+	}
+}
+
 // A quarantine that is not released leaves no offer: S10 is blocked, and
 // nothing is requested.
 func TestRunS10IsBlockedWhenNoRebuildIsOffered(t *testing.T) {
@@ -1032,11 +1059,10 @@ func TestRunS10EndedDuringTheRebuildIsBlocked(t *testing.T) {
 }
 
 // A quarantine that records a member beside the target is not released: the
-// release would accept losing that member's writes. The run waits, as the Kind
-// rebuild step does, for s10OtherMembersGrace without a break in case the next
-// role probe of the other member answers; when the other member stays
-// recorded, S10 is blocked, and nothing is released or requested, whether the
-// target outranks the master or ranks below it.
+// release would accept losing that member's writes. The Operator keeps the
+// other member recorded until a release, so the run releases nothing and
+// requests nothing, whether the target outranks the master or ranks below it;
+// S10 is blocked once s10OtherMembersGrace has passed without a break.
 func TestRunS10DoesNotReleaseAQuarantineOfAnotherMember(t *testing.T) {
 	for _, tc := range []struct{ master, other string }{
 		{testMemberLast, testHAPrimary}, {testHAPrimary, testMemberHA0}} {

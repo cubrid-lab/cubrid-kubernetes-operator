@@ -837,7 +837,8 @@ No new fencing, architecture, CRD field or engine change comes with it.
 answers, so 90 s after its old Pod's confirmed end it is named, and no
 rebuild is offered while a quarantine is in force. A person must release the
 quarantine first, as the rules already required for a member that outranks
-M. A quarantine that starts during an accepted rebuild, for example for
+M, once that time has passed: a release inside the 90 s gives the member no
+exemption and a second quarantine follows. A quarantine that starts during an accepted rebuild, for example for
 another member or after the exemption ends with an Operator restart or
 leader change, withdraws the rebuild if its restore has not started. After
 the restore started it fails the rebuild: that data claim is never offered

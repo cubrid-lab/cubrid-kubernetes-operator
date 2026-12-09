@@ -802,6 +802,17 @@ func memberRebuildStep(r *haRun) {
 					StopTrying(fmt.Sprintf("the Operator offers the rebuild of %s on its new claim %s while a "+
 						"write quarantine is in force: %s", member, newClaimUID, quarantineSummary(q))).Now()
 				}
+				// A member whose former Pod's end the kubelet confirmed is
+				// spared a quarantine by a 90 s cover and is given no
+				// exemption by a release made inside it, so a release then
+				// is followed by a second quarantine when the cover ends.
+				// The documented procedure releases after the cover: the
+				// record leaves status.memberTerminations.
+				covered := slices.ContainsFunc(c.Status.MemberTerminations, func(t databasev1alpha1.MemberTermination) bool {
+					return t.Name == member
+				})
+				g.Expect(covered).To(BeFalse(), "the cover of the confirmed end of %s's former Pod has not ended: %s",
+					member, quarantineSummary(q))
 				// A manual release accepts, for every member the
 				// quarantine records, that writes only that member
 				// acknowledged may be lost. The step accepts that

@@ -766,6 +766,13 @@ TOKEN=$(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.writeQua
 kubectl -n "$NS" annotate cubridcluster <name> database.cubrid.io/release-write-quarantine="$TOKEN" --overwrite
 ```
 
+A member whose former Pod's end the kubelet confirmed (a record in
+`status.memberTerminations`) is spared a quarantine for 90 seconds, and a
+release accepted inside that time gives it no exemption: the quarantine
+starts again for it when the 90 seconds end, and needs a second release.
+After replacing a member's storage, release once its record has left
+`status.memberTerminations`.
+
 The Operator acts on it in the next observation of the roles:
 
 - It reads the cluster from the API server, past its cache, and compares the

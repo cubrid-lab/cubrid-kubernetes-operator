@@ -812,6 +812,17 @@ func (h *haRun) s10WaitOffer(ctx context.Context, rec *s10Record) (string, error
 			unmet = err.Error()
 		case cluster.Status.WriteQuarantine != nil:
 			q := cluster.Status.WriteQuarantine
+			// The Operator decides the quarantine and the offers in the same
+			// pass and writes them in one status, so an offer for the new
+			// claim in a read that shows a quarantine was published while
+			// writes were quarantined. A later withdrawal by a quarantine is
+			// allowed; both at once are not.
+			if slices.ContainsFunc(cluster.Status.MemberRebuildOffers, func(o databasev1alpha1.MemberRebuildOffer) bool {
+				return o.Member == rec.Member && o.ClaimUID == rec.NewClaim.UID
+			}) {
+				return "", s10Wrong{fmt.Errorf("the Operator offers the rebuild of %s on its new claim while the "+
+					"write quarantine %s is in force", rec.Member, q.GenerationID)}
+			}
 			// An offer seen before this quarantine of the target started was
 			// withdrawn by it; only an offer seen without one counts.
 			if slices.ContainsFunc(q.Members, func(m databasev1alpha1.WriteQuarantineMember) bool {

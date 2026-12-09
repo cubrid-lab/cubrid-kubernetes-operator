@@ -2061,11 +2061,23 @@ func (h *haRun) removeOnEnd(ctx context.Context, rec *s07Record, p *netfault.Par
 // partition was held for PartitionHold, the restart's step ended, and the
 // cut is confirmed again.
 func (h *haRun) whileCut(ctx context.Context, rec *s07Record, p *netfault.Partition) (bool, error) {
+	return h.whileCutThen(ctx, rec, p, nil)
+}
+
+// whileCutThen is whileCut that calls afterSweep, when set, as soon as the
+// sweep of this pass returned: the reads of the managed path and the Brokers
+// that follow take time, and the engine logs of the cut-off member are
+// captured only while the cut holds.
+func (h *haRun) whileCutThen(ctx context.Context, rec *s07Record, p *netfault.Partition,
+	afterSweep func()) (bool, error) {
 	now := time.Now().UTC()
 	if rec.FaultConfirmedAt == nil {
 		rec.FaultConfirmedAt = &now
 	}
 	h.sweepS07(ctx, rec, now, true)
+	if afterSweep != nil {
+		afterSweep()
+	}
 	h.observeS07Path(ctx, rec, now, true, now.Sub(*rec.FaultConfirmedAt) >= primaryResolvedGrace)
 	h.sampleS07BrokerStatus(ctx, rec, now)
 	if rec.OperatorRestartAsked {
@@ -2255,9 +2267,10 @@ func (h *haRun) runS07(ctx context.Context) (result evidence.Scenario) {
 		Limits: h.s07FaultLimits(rec),
 		Before: func(ctx context.Context) error { return h.beforeS07Cut(ctx, rec, cut) },
 		Check: func(ctx context.Context) (bool, error) {
-			done, err := h.whileCut(ctx, rec, p)
-			// The sweep is checked also when the check's limit passed during
-			// the reads after it: the capture runs under the scenario's ctx.
+			// The capture starts right after the sweep, before the reads of
+			// the path and the Brokers, and runs under the scenario's ctx.
+			done, err := h.whileCutThen(ctx, rec, p, cutLogs.start)
+			// A limit that passed during those reads still gets the check.
 			cutLogs.start()
 			if ctx.Err() != nil {
 				return false, nil
