@@ -845,6 +845,31 @@ again, the member is stopped, and a new empty claim is needed. Excepting the
 rebuild target from the rule was considered and rejected: after a forced Pod
 deletion the old database process may still run elsewhere.
 
+*Amendment: no rebuild inside the cover of a confirmed Pod end* (decided by
+the maintainer on 2026-12-08 UTC, recorded in #126). Before the quarantine
+starts, the member is spared it only by the 90 s cover after its old Pod's
+confirmed end, and the rule above did not stop a rebuild then: a rebuild
+could be offered and accepted inside the cover, and the quarantine that
+started when the cover ended failed it once its restore had started. So
+while a member is spared a quarantine only by that cover (it has a record in
+`status.memberTerminations`; a manual release's exemption is no such
+cover), the Operator offers no rebuild for it, refuses a request for it, and
+withdraws its accepted rebuild whose restore has not started, also in an
+observation that could not be read. The refusal says that, unless the member
+is verified as a slave first, a quarantine for it starts when the cover ends,
+and that it is to be released before the rebuild is requested. A member
+verified inside the cover loses the record and is not refused by this
+amendment; such a member normally needs no rebuild. The cover is read from
+the status the quarantine step wrote in the same observation, so an Operator
+restart or a change of leader keeps it. A cover for another member, and a
+quarantine deferred for a pending answer (#931), do not stop the rebuild.
+Rule 2, the cover, verification, release and the rules for a restore that
+started are unchanged; a restore an earlier Operator started inside the
+cover still fails when the cover ends. This only refuses more, and needs no
+change of the API. `coverRefusal` in `internal/controller/memberrebuild.go`
+applies it, and `TestRebuildIsNotOfferedInsideTheConfirmedEndCover` in
+`internal/controller/quarantine_any_member_test.go` pins it.
+
 *What it might have changed in the observed runs.* The Operator could not
 read the cut-off slave, so the rule would have started a quarantine when the
 member became unverified. In the cut runs of a higher-ranked member, that

@@ -1583,6 +1583,16 @@ A member is listed only when all of these hold in the latest observation:
   a deletion the Operator did not see confirmed. Every rebuild therefore
   needs a manual release before it is offered, and the release exempts the
   member only for the Operator process that accepted it;
+- the member is not inside the 90-second cover after the kubelet confirmed
+  its old Pod's end (it has no record in `status.memberTerminations`). Rule 2
+  does not name it then, but unless it is verified as a slave first, a write
+  quarantine for it starts when the cover ends, and that quarantine would
+  fail a rebuild whose restore had started. Wait for that quarantine, release
+  it, and request the rebuild with the token offered after the release. A
+  request inside the cover is refused with a message saying so (ADR-0005,
+  section 8, amended by the maintainer on 2026-12-08 UTC, #126). A member
+  verified inside the cover loses the record and is not refused for it; it
+  normally needs no rebuild;
 - no other rebuild is in progress (`status.memberRebuild` is empty);
 - the member is not the current primary and does not report itself master;
 - every other member answers, freshly and consistently, and exactly one of
@@ -1603,7 +1613,8 @@ A member is listed only when all of these hold in the latest observation:
   the status may still show the quarantine of an earlier pass, so a request
   in that pass is refused ("the write quarantine step failed"), the offers
   stay as they were, nothing is recorded, and an accepted rebuild is kept
-  unless the status shows a quarantine. A failure that persists, such as a
+  unless the status shows a quarantine or a record of the member inside the
+  cover of its confirmed Pod end. A failure that persists, such as a
   Node read the Operator is forbidden, refuses every request until it is
   fixed; the reconcile error and the Operator's log name it.
 
@@ -1744,7 +1755,8 @@ acceptance exists only once the status that records it is written:
 - If the removal itself fails, the annotation stays inert, because its token
   is consumed, and every later observation tries to remove it again.
 
-An accepted rebuild is withdrawn when a write quarantine starts, when the
+An accepted rebuild is withdrawn when a write quarantine starts, while the
+member is inside the cover of its old Pod's confirmed end (above), when the
 member answers as a master, when its Pod, claim or volume, the source or the
 source's Pod changes, or when the member could no longer be offered a
 rebuild for any of the reasons above (for example its claim is seen holding
@@ -1757,7 +1769,8 @@ among the other members keeps it, unless a write quarantine is in force or
 the member became the last resolved primary while its request did not name
 the source. An observation whose Pods or claims could not be read, or whose
 write quarantine step failed, also keeps it, unless the status shows a write
-quarantine: that withdraws it even then.
+quarantine, or a record of the member inside the cover of its confirmed Pod
+end: either withdraws it even then.
 
 **The copy of an accepted rebuild.** The Operator copies the database from
 the accepted `source` to the member, one step per observation, and records

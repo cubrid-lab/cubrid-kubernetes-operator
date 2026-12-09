@@ -2791,7 +2791,10 @@ What the run does:
    end of the wait without a quarantine of the target that the run released
    (`writeQuarantineReleasedManually` is then `false`). An offer seen before
    a quarantine of the target started does not count: that quarantine
-   withdrew it; an offer seen once stays counted when later reads show
+   withdrew it. Since the amendment of ADR-0005 section 8 on 2026-12-08 UTC
+   the Operator publishes no offer while the cover of the target's confirmed
+   Pod end spares it a quarantine, so such an offer comes only from an
+   Operator built before it; an offer seen once stays counted when later reads show
    neither the offer nor a quarantine. No offer blocks it. The release of
    step 4 counts only when `status.lastWriteQuarantineRelease` records it
    under the token the run set and names the target alone with its new Pod;
