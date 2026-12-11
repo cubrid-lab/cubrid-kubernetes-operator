@@ -1,0 +1,385 @@
+package evidence
+
+import (
+	"encoding/json"
+	"encoding/xml"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// structuredCredentialCase is a diagnostic that holds a synthetic credential,
+// as a failure reason or an Event message may quote it.
+type structuredCredentialCase struct {
+	diagnostic string
+	// secret is what must not reach a file. It is registered with the
+	// Redactor in one run of each case, and left to the patterns in another.
+	secret string
+	// fromStart is set for the tail of a private key: everything before its
+	// end marker may be a part of the key, so the redaction takes the string
+	// from its start, and only that string.
+	fromStart bool
+}
+
+// structuredCredentialCases are the diagnostics that a redaction of the
+// serialized file used to break (#254): a pattern that runs to the next space
+// or colon, or to the end or from the start of the text, also took the quote
+// that closed the JSON string or the rest of the XML document. The last four
+// are controls that end inside their string.
+var structuredCredentialCases = map[string]structuredCredentialCase{
+	"a curl command whose last argument is -u user:password": {
+		diagnostic: "curl -sf -u admin:synthetic-curl-pass-1", secret: "synthetic-curl-pass-1"},
+	"a JDBC URL that ends at its password": {
+		diagnostic: "jdbc:cubrid:db-host:33000:demodb:dba:synthetic-jdbc-pass-2", secret: "synthetic-jdbc-pass-2"},
+	"a private key whose end marker was cut off": {
+		diagnostic: "key: -----BEGIN PRIVATE KEY-----\nSYNTHETICKEYHEADBODY3", secret: "SYNTHETICKEYHEADBODY3"},
+	"a private key whose begin marker was cut off": {
+		diagnostic: "SYNTHETICKEYTAILBODY4\n-----END PRIVATE KEY-----", secret: "SYNTHETICKEYTAILBODY4", fromStart: true},
+	"a curl command with an argument after -u user:password": {
+		diagnostic: "curl -u admin:synthetic-curl-pass-5 -sf http://x", secret: "synthetic-curl-pass-5"},
+	"a JDBC URL with its closing colon": {
+		diagnostic: "jdbc:cubrid:db-host:33000:demodb:dba:synthetic-jdbc-pass-6:", secret: "synthetic-jdbc-pass-6"},
+	"a bearer header": {
+		diagnostic: "Authorization: Bearer synthetic-bearer-7", secret: "synthetic-bearer-7"},
+	"a whole private key": {
+		diagnostic: "-----BEGIN PRIVATE KEY-----\nSYNTHETICKEYWHOLEBODY8\n-----END PRIVATE KEY-----",
+		secret:     "SYNTHETICKEYWHOLEBODY8"},
+}
+
+func forEachStructuredCredential(t *testing.T, run func(t *testing.T, c structuredCredentialCase, r *Redactor)) {
+	for name, c := range structuredCredentialCases {
+		for _, registered := range []bool{false, true} {
+			label := name + ", found by its form"
+			r := NewRedactor()
+			if registered {
+				label = name + ", registered"
+				r = NewRedactor(c.secret)
+			}
+			t.Run(label, func(t *testing.T) { run(t, c, r) })
+		}
+	}
+}
+
+// kept reports whether a redacted text still starts with prefix, or for the
+// tail of a private key, is redacted from its start.
+func (c structuredCredentialCase) kept(text, prefix string) bool {
+	if c.fromStart {
+		return strings.HasPrefix(text, redacted)
+	}
+	return strings.HasPrefix(text, prefix)
+}
+
+func requireNoSecret(t *testing.T, dir, secret string, r *Redactor) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(data), secret) {
+			t.Errorf("%s holds the synthetic credential:\n%s", path, data)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leaks, err := r.Leaks(dir); err != nil || len(leaks) > 0 {
+		t.Errorf("Leaks = %v, %v", leaks, err)
+	}
+}
+
+// A failure reason that quotes a credential is redacted inside its own string:
+// summary.json and junit.xml still decode, the failed verdict, its reason and
+// the scenario beside it stay, and the credential is gone. This holds for a
+// concluded run and for a checkpoint (#254).
+func TestSummaryKeepsItsVerdictWhenAReasonQuotesACredential(t *testing.T) {
+	const prefix = "the probe failed: "
+	forEachStructuredCredential(t, func(t *testing.T, c structuredCredentialCase, r *Redactor) {
+		for _, checkpoint := range []bool{false, true} {
+			dir := t.TempDir()
+			summary := Summary{RunID: testRunName, Lane: kind, Problems: []string{prefix + c.diagnostic},
+				Notes: []string{"a note: " + c.diagnostic},
+				Scenarios: []Scenario{
+					{ID: s03, Variant: abrupt, Result: Fail, Reason: prefix + c.diagnostic},
+					{ID: s07, Result: Blocked, Reason: notProven},
+				}}
+			var err error
+			if checkpoint {
+				err = summary.Checkpoint(dir, r, kind, time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC))
+			} else {
+				err = summary.Write(dir, r)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			data, err := os.ReadFile(filepath.Join(dir, "summary.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got Summary
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("summary.json does not decode: %v\n%s", err, data)
+			}
+			if got.Passed || len(got.Scenarios) != 2 || len(got.Problems) != 1 || len(got.Notes) != 1 {
+				t.Fatalf("summary.json lost its verdict or an entry:\n%s", data)
+			}
+			if sc := got.Scenarios[0]; sc.Result != Fail || !c.kept(sc.Reason, prefix) {
+				t.Errorf("the failed scenario = %+v, want a fail with its reason", sc)
+			}
+			if sc := got.Scenarios[1]; sc.Result != Blocked || sc.Reason != notProven {
+				t.Errorf("the scenario beside it = %+v, want it unchanged", sc)
+			}
+
+			report, err := os.ReadFile(filepath.Join(dir, "junit.xml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var suite junitSuite
+			if err := xml.Unmarshal(report, &suite); err != nil {
+				t.Fatalf("junit.xml does not decode: %v\n%s", err, report)
+			}
+			if suite.Failures < 1 || suite.Errors < 1 || len(suite.Cases) != 3 {
+				t.Fatalf("junit.xml lost its verdict or a case:\n%s", report)
+			}
+			if f := suite.Cases[0].Failure; f == nil || !c.kept(f.Message, prefix) {
+				t.Errorf("the failed case = %+v, want a failure with its reason", suite.Cases[0])
+			}
+			if e := suite.Cases[1].Error; e == nil || !strings.Contains(e.Message, notProven) {
+				t.Errorf("the case beside it = %+v, want it unchanged", suite.Cases[1])
+			}
+			requireNoSecret(t, dir, c.secret, r)
+		}
+	})
+}
+
+// An Event whose message quotes a credential is redacted inside its message:
+// the source's file keeps it and the Event beside it, whole and decodable,
+// the index counts both and the bytes stored are the bytes of the file, and
+// observations.jsonl still decodes line by line (#254).
+func TestSnapshotKeepsEverySiblingWhenAnEventQuotesACredential(t *testing.T) {
+	const sibling = "row count of table t1 is 3 on the slave, 4 on the master"
+	forEachStructuredCredential(t, func(t *testing.T, c structuredCredentialCase, r *Redactor) {
+		dir := t.TempDir()
+		f := newFakeState()
+		message, err := json.Marshal("could not reach the broker: " + c.diagnostic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.lists[StateEvents] = testStateList(
+			`{"metadata":{"name":"mismatch","uid":"mismatch"},"reason":"SQLRowMismatch","message":"`+sibling+`",`+
+				`"lastTimestamp":"2026-11-06T09:01:00Z","involvedObject":{"kind":"Pod","name":"ha-1"}}`,
+			`{"metadata":{"name":"diag","uid":"diag"},"reason":"ProbeFailed","message":`+string(message)+`,`+
+				`"lastTimestamp":"2026-11-06T09:02:00Z","involvedObject":{"kind":"Pod","name":"ha-0"}}`)
+		b := NewStateBundle(dir, testLogScenario, r, f, testStatePlan(), DefaultStateLimits(),
+			NewLogBudget(1<<30, time.Hour), testStateSince)
+		b.Checkpoint(t.Context(), LogsAfterVerdict)
+
+		source := stateSource(t, readStateIndex(t, dir), LogsAfterVerdict, StateEvents)
+		if source.Status != LogCollected || source.Stored != 2 || source.File == "" {
+			t.Fatalf("the Events source = %+v, want both Events collected", source)
+		}
+		var stored int64
+		for _, s := range b.checkpoint().Sources {
+			if s.File == "" {
+				continue
+			}
+			info, err := os.Stat(filepath.Join(dir, s.File))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored += info.Size()
+		}
+		if stored != b.stored {
+			t.Errorf("the index accounts %d bytes, the files hold %d", b.stored, stored)
+		}
+
+		data, err := os.ReadFile(filepath.Join(dir, source.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var file struct {
+			Items []stateEvent `json:"items"`
+		}
+		if err := json.Unmarshal(data, &file); err != nil {
+			t.Fatalf("the Events file does not decode: %v\n%s", err, data)
+		}
+		if len(file.Items) != 2 || file.Items[0].Reason != "SQLRowMismatch" || file.Items[0].Message != sibling ||
+			file.Items[1].Reason != "ProbeFailed" ||
+			!c.kept(file.Items[1].Message, "could not reach the broker: ") {
+			t.Errorf("the Events file lost an Event or its text:\n%s", data)
+		}
+		readStateObservations(t, dir)
+		err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".json") {
+				return err
+			}
+			if data, err := os.ReadFile(path); err != nil || !json.Valid(data) {
+				t.Errorf("%s is not valid JSON: %v\n%s", path, err, data)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoSecret(t, dir, c.secret, r)
+	})
+}
+
+// A raw log, and a file named .json that does not hold JSON, keep the
+// conservative redaction of a part of a private key: everything from a begin
+// marker without its end, or up to an end marker without its begin, is gone.
+func TestWriteFileKeepsTheRawRedactionOfAPartialKey(t *testing.T) {
+	for _, rel := range []string{"pod.log", "broken.json", "broken.xml"} {
+		for _, text := range []string{
+			"before\n-----BEGIN PRIVATE KEY-----\nSYNTHETICPARTIALBODY9\nnext line SYNTHETICPARTIALLINE9\n",
+			"SYNTHETICPARTIALBODY9\nnext line SYNTHETICPARTIALLINE9\n-----END PRIVATE KEY-----\nafter\n",
+		} {
+			dir := t.TempDir()
+			if err := NewRedactor().WriteFile(dir, rel, []byte(text)); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, rel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(data), "SYNTHETICPARTIAL") {
+				t.Errorf("%s keeps a part of the key:\n%s", rel, data)
+			}
+		}
+	}
+}
+
+// A member named like a credential has its value replaced whole, also when it
+// is a number, so that the document stays JSON. An object or array under such
+// a name is kept and redacted inside.
+func TestWriteFileRedactsCredentialMembersOfJSON(t *testing.T) {
+	dir := t.TempDir()
+	in := `{"password":"synthetic-member-10","dbPassword":12345678,"token":{"note":"password=synthetic-member-11"},` +
+		`"passwordFile":"/etc/x","secret":"","list":["Bearer synthetic-member-12"]}` + "\n"
+	if err := NewRedactor().WriteFile(dir, "x.json", []byte(in)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "x.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("x.json does not decode: %v\n%s", err, data)
+	}
+	for _, secret := range []string{"synthetic-member", "12345678"} {
+		if strings.Contains(string(data), secret) {
+			t.Errorf("x.json holds %q:\n%s", secret, data)
+		}
+	}
+	if got["passwordFile"] != "/etc/x" || got["secret"] != "" || got["password"] != redacted {
+		t.Errorf("x.json = %s", data)
+	}
+}
+
+// splitSecret is a synthetic credential that a string after its prefix holds.
+const splitSecret = "SYNTHETICSPLITKEYLINE1"
+
+// splitKeyLines is a synthetic private key laid out one line per string or
+// element, as a structured log or a list of lines may hold it.
+var splitKeyLines = []string{"-----BEGIN PRIVATE KEY-----", "SYNTHETICSPLITKEYLINE1aaaaaaaaaaaaaaaaaaaa",
+	"SYNTHETICSPLITKEYLINE2bbbbbbbbbbbbbbbbbbbb", "SYNTHETICSPLITKEYLINE3", "-----END PRIVATE KEY-----"}
+
+// A private key split over sibling strings or elements loses every line
+// between its markers, also when one marker was cut off, as the redaction of
+// the raw text did. A credential whose name or prefix ends one string and
+// whose value is the next string loses that value. The document still
+// decodes, and the failed verdict and the facts beside the key stay.
+func TestWriteFileRedactsACredentialSplitOverSiblingStrings(t *testing.T) {
+	const verdict, fact = "fail", "row count of table t1 is 3 on the slave, 4 on the master"
+	layouts := map[string][]string{
+		"a whole key":                      splitKeyLines,
+		"a key whose end marker was cut":   splitKeyLines[:4],
+		"a key whose begin marker was cut": splitKeyLines[1:],
+		"a key with its first line beside its begin marker": {
+			"-----BEGIN PRIVATE KEY-----\nSYNTHETICSPLITKEYLINE1aaaaaaaaaaaaaaaaaaaa",
+			"SYNTHETICSPLITKEYLINE2bbbbbbbbbbbbbbbbbbbb", "SYNTHETICSPLITKEYLINE3\n-----END PRIVATE KEY-----"},
+		"a curl command whose password is the next string": {"curl -sf -u admin:", splitSecret},
+		"a JDBC URL whose password is the next string": {
+			"jdbc:cubrid:db-host:33000:demodb:dba:", splitSecret},
+		"a bearer header whose token is the next string": {"Authorization: Bearer ", splitSecret},
+	}
+	for name, lines := range layouts {
+		t.Run(name+" in JSON", func(t *testing.T) {
+			lineJSON, err := json.Marshal(lines)
+			if err != nil {
+				t.Fatal(err)
+			}
+			objects := make([]string, len(lines))
+			for i, l := range lines {
+				quoted, _ := json.Marshal(l)
+				objects[i] = `{"line":` + string(quoted) + `}`
+			}
+			in := `{"result":"` + verdict + `","lines":` + string(lineJSON) + `,"objects":[` +
+				strings.Join(objects, ",") + `],"fact":"` + fact + `"}` + "\n"
+			dir := t.TempDir()
+			if err := NewRedactor().WriteFile(dir, "x.json", []byte(in)); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "x.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Result  string              `json:"result"`
+				Lines   []string            `json:"lines"`
+				Objects []map[string]string `json:"objects"`
+				Fact    string              `json:"fact"`
+			}
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("x.json does not decode: %v\n%s", err, data)
+			}
+			if got.Result != verdict || got.Fact != fact || len(got.Lines) != len(lines) ||
+				len(got.Objects) != len(lines) {
+				t.Errorf("x.json lost the verdict, a fact or an element:\n%s", data)
+			}
+			if strings.Contains(string(data), "SYNTHETICSPLIT") {
+				t.Errorf("x.json keeps a part of the credential:\n%s", data)
+			}
+		})
+		t.Run(name+" in XML", func(t *testing.T) {
+			var b strings.Builder
+			b.WriteString(xml.Header + `<run result="` + verdict + `">` + "\n")
+			for _, l := range lines {
+				b.WriteString("  <line>")
+				_ = xml.EscapeText(&b, []byte(l))
+				b.WriteString("</line>\n")
+			}
+			b.WriteString("  <fact>" + fact + "</fact>\n</run>\n")
+			dir := t.TempDir()
+			if err := NewRedactor().WriteFile(dir, "x.xml", []byte(b.String())); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "x.xml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Result string   `xml:"result,attr"`
+				Lines  []string `xml:"line"`
+				Fact   string   `xml:"fact"`
+			}
+			if err := xml.Unmarshal(data, &got); err != nil {
+				t.Fatalf("x.xml does not decode: %v\n%s", err, data)
+			}
+			if got.Result != verdict || got.Fact != fact || len(got.Lines) != len(lines) {
+				t.Errorf("x.xml lost the verdict, a fact or an element:\n%s", data)
+			}
+			if strings.Contains(string(data), "SYNTHETICSPLIT") {
+				t.Errorf("x.xml keeps a part of the credential:\n%s", data)
+			}
+		})
+	}
+}

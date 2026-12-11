@@ -588,7 +588,12 @@ func (b *StateBundle) encode(items []stateItem, room int64) ([]json.RawMessage, 
 		if err != nil {
 			break
 		}
-		clean := b.redactor.Redact(data)
+		// Redacted a string at a time, so that the object stays JSON and the
+		// file holds the bytes counted here (#254).
+		clean, ok := b.redactor.redactJSON(data)
+		if !ok {
+			break
+		}
 		if room -= int64(len(clean)) + 1; room < 0 {
 			break
 		}
@@ -809,7 +814,11 @@ func (b *StateBundle) writeObservations() {
 		if err != nil {
 			continue
 		}
-		data = append(b.redactor.Redact(data), '\n')
+		clean, ok := b.redactor.redactJSON(data)
+		if !ok {
+			continue
+		}
+		data = append(clean, '\n')
 		if room -= int64(len(data)); room < 0 {
 			break
 		}
