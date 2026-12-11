@@ -267,3 +267,51 @@ func TestRegisterRestoreTarget_ConcurrentWritersLoseNoRegistration(t *testing.T)
 		}
 	}
 }
+
+// Undoing a restore target in the same order as reclaimIncomplete: the
+// registration goes first, while the ownership marker still proves whose the
+// directory is, and the directory then leaves the database's name in one
+// rename before it is removed. A removal that stops partway, as a crash
+// during the undo would, must never leave the database registered without its
+// marker: the image's entrypoint would start such a database, and every later
+// restore would refuse the target for good.
+func TestRegisterRestoreTarget_UndoStoppedPartwayLeavesNoUnmarkedRegistration(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, databasesTxt)
+	if err := os.WriteFile(file, []byte(otherDatabaseLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	undo, err := registerRestoreTarget(dir, dbName, "host-0", crashOldOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The removal takes the marker first and stops there.
+	real := removeTree
+	t.Cleanup(func() { removeTree = real })
+	removed := false
+	removeTree = func(root *os.Root, name string) error {
+		removed = true
+		if strings.Contains(readFile(t, file), dbName+"\t") {
+			t.Errorf("removing %s began while %s was still registered", name, dbName)
+		}
+		if _, err := root.Lstat(dbName); !os.IsNotExist(err) {
+			t.Errorf("removing %s began while the directory still had the database's name (lstat: %v)", name, err)
+		}
+		if err := root.Remove(filepath.Join(name, ownershipMarker)); err != nil {
+			t.Errorf("remove the marker inside %s: %v", name, err)
+		}
+		return errors.New("stopped partway")
+	}
+	undo()
+
+	if !removed {
+		t.Fatal("the undo removed the directory before it unregistered the database and moved the directory aside")
+	}
+	if got := readFile(t, file); got != otherDatabaseLine {
+		t.Errorf("databases.txt = %q, want only the other database's line", got)
+	}
+	if hasExistingDB(dir, dbName) {
+		t.Errorf("%s is still there under its name", filepath.Join(dir, dbName))
+	}
+}
