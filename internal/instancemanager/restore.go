@@ -500,14 +500,22 @@ func registerRestoreTarget(targetDir, database, host, owner string) (undo func()
 	// removed. A removal stopped partway, as a crash would stop it, may take
 	// the marker before the volumes, and a directory still registered under
 	// its name without its marker is one the entrypoint starts and every
-	// later restore refuses. The move aside goes on even when the
-	// unregistration failed: once the directory has left the name in one
-	// rename, a removal stopped partway can no longer leave an unmarked
-	// directory under it. When the move aside or its sync fails, the rest is
-	// left to reclaimIncomplete, which the next attempt runs: the directory
-	// is then still marked under its name, or already moved aside.
+	// later restore refuses. When the unregistration fails and the database
+	// is still registered, or that cannot be read, the directory stays marked
+	// under its name: the entrypoint never starts a marked database, and the
+	// next attempt's reclaimIncomplete unregisters and removes it. Moving it
+	// aside then would leave the database registered with no directory and no
+	// marker, which every later restore refuses. When the line is gone
+	// although the write reported a failure (its directory sync failed), the
+	// move aside goes on. When the move aside or its sync fails, the rest is
+	// left to reclaimIncomplete as well: the directory is then still marked
+	// under its name, or already moved aside.
 	undoLocked := func(root *os.Root) {
-		_ = unregisterDatabaseLocked(root, database, !existed)
+		if err := unregisterDatabaseLocked(root, database, !existed); err != nil {
+			if still, rerr := registeredInDatabasesTxt(targetDir, database); rerr != nil || still {
+				return
+			}
+		}
 		tomb := reclaimDir(database)
 		if err := root.Rename(database, tomb); err != nil {
 			return

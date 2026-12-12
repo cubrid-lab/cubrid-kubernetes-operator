@@ -315,3 +315,44 @@ func TestRegisterRestoreTarget_UndoStoppedPartwayLeavesNoUnmarkedRegistration(t 
 		t.Errorf("%s is still there under its name", filepath.Join(dir, dbName))
 	}
 }
+
+// When the undo cannot unregister the database, the database must stay as a
+// marked directory under its name, which the entrypoint never starts and the
+// next attempt's reclaimIncomplete removes. Moving it aside anyway would leave
+// the database registered with no directory and no marker, which every later
+// restore refuses for good.
+func TestRegisterRestoreTarget_UndoThatCannotUnregisterKeepsTheMarkedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, databasesTxt)
+	if err := os.WriteFile(file, []byte(otherDatabaseLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	undo, err := registerRestoreTarget(dir, dbName, "host-0", crashOldOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	realRename, realRemove := renameMetadata, removeTree
+	t.Cleanup(func() { renameMetadata, removeTree = realRename, realRemove })
+	renameMetadata = func(root *os.Root, oldname, newname string) error {
+		if newname == databasesTxt {
+			return errors.New("the rename of databases.txt failed")
+		}
+		return realRename(root, oldname, newname)
+	}
+	removeTree = func(root *os.Root, name string) error {
+		t.Errorf("the undo removed %s although %s is still registered", name, dbName)
+		return realRemove(root, name)
+	}
+	undo()
+
+	if got := readFile(t, file); !strings.Contains(got, dbName+"\t") {
+		t.Fatalf("databases.txt = %q, want %s still registered after the failed unregistration", got, dbName)
+	}
+	if _, err := os.Stat(filepath.Join(dir, dbName, ownershipMarker)); err != nil {
+		t.Errorf("the marked directory of %s must stay under its name: %v", dbName, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, reclaimDir(dbName))); !os.IsNotExist(err) {
+		t.Errorf("the directory was moved aside although %s is still registered (lstat: %v)", dbName, err)
+	}
+}
