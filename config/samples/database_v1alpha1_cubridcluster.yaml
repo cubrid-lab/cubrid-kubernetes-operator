@@ -1,6 +1,7 @@
 # A single-member CubridCluster (ADR-0001: HA disabled, one promotable member).
-# The operator needs its Instance Manager token Secret before it creates DB Pods;
-# see config/manager/manager.yaml.
+# The operator creates the cluster's Instance Manager token Secret,
+# <cluster>-im-token, itself before the first DB Pod (reconcileIMTokenSecret in
+# internal/controller/cubridcluster_controller.go, ADR-0003); no manual step.
 # Clients connect through the Broker Services: cubridcluster-sample-rw:33000
 # (reads and writes) and cubridcluster-sample-ro:33001 (reads of the same one
 # server; writes are refused with -581, docs/poc/RESULTS.md POC-33).
