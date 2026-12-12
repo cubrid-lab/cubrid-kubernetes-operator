@@ -350,12 +350,23 @@ func (r *CubridClusterReconciler) copyForRebuild(ctx context.Context, cluster *d
 	// The reading goes into a copy already begun before the source is
 	// checked, so that a change of master it shows is kept when the source
 	// does not resolve in this pass (#1226), as the HA bootstrap does.
+	// Such a pass keeps any change of master the reading shows, but never
+	// counts as a verified reading: only a pass whose source resolves
+	// confirms the source as the only active master, and the bootstrap's
+	// check would also count a master whose server is not active yet. Passes
+	// that wait above, and passes whose Pods, claims or quarantine could not
+	// be read, record nothing.
 	holders := rebuildHolders(*in, a.Member)
+	source, why := rebuildSource(*in, a.Member)
 	gap := false
 	if a.Copy != nil {
+		verified := a.Copy.LastVerifiedAt
 		gap = recordSeedReading(a.Copy, holders, obs, in.Now, false, false)
+		if source != a.Source {
+			a.Copy.LastVerifiedAt = verified
+		}
 	}
-	if source, why := rebuildSource(*in, a.Member); source != a.Source {
+	if source != a.Source {
 		return wait("the source is not observed as the only active master: " + why)
 	}
 	if a.Member == in.CurrentPrimary || isMasterAnswer(obs[a.Member], in.Now) {
