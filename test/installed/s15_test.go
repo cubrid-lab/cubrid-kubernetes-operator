@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -37,6 +38,7 @@ import (
 	databasev1alpha1 "github.com/cubrid-lab/cubrid-kubernetes-operator/api/v1alpha1"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/faults"
+	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/workload"
 )
 
 // The tests in this file cover the node drain lane of the installed HA
@@ -133,6 +135,8 @@ func quarantineS15(rec *s15Record) {
 	rec.WriteQuarantineReason = string(databasev1alpha1.WriteQuarantinedMemberUnverified)
 	rec.ReadWriteClosedAt = at(rec.CordonedAt, 33)
 	rec.WriteQuarantineReleasedAt = at(rec.CordonedAt, 190)
+	rec.WriteQuarantines = []s15Quarantine{{Reason: rec.WriteQuarantineReason, From: *rec.WriteQuarantinedAt,
+		Until: rec.WriteQuarantineReleasedAt}}
 	rec.SQLContinuedAt = nil
 }
 
@@ -249,10 +253,10 @@ func TestJudgeS15(t *testing.T) {
 			want:   evidence.Blocked, reason: faults.ReasonMeasurementMissing},
 		"a client never recovered": {
 			change: func(_ *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
-				c.notRecovered = []string{"s15r1"}
+				c.notRecovered = s15Clients[:1]
 				return c
 			},
-			want: evidence.Fail, reason: "s15r1"},
+			want: evidence.Fail, reason: s15Clients[0]},
 		// The SQL history of the client that held one connection open is
 		// mandatory evidence, unlike its connection diagnostics: without it the
 		// run cannot show that no acknowledged write of that client was lost,
@@ -299,7 +303,7 @@ func TestJudgeS15(t *testing.T) {
 				r.WriteQuarantineReason = string(databasev1alpha1.WriteQuarantinedMultipleMasters)
 				return c
 			},
-			want: evidence.Fail, reason: "WriteQuarantinedMultipleMasters"},
+			want: evidence.Fail, reason: string(databasev1alpha1.WriteQuarantinedMultipleMasters)},
 		"write quarantine for another reason while writes went on": {
 			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
 				t := r.SQLContinuedAt.Add(time.Minute)
@@ -307,7 +311,7 @@ func TestJudgeS15(t *testing.T) {
 				r.WriteQuarantineReason = string(databasev1alpha1.WriteQuarantinedMultipleMasters)
 				return c
 			},
-			want: evidence.Fail, reason: "WriteQuarantinedMultipleMasters"},
+			want: evidence.Fail, reason: string(databasev1alpha1.WriteQuarantinedMultipleMasters)},
 		"write quarantine recorded but the read-write path never seen closed": {
 			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
 				quarantineS15(r)
@@ -329,6 +333,42 @@ func TestJudgeS15(t *testing.T) {
 				return c
 			},
 			want: evidence.Fail, reason: "acknowledged after the write quarantine"},
+		"quarantine reason changed after the first read": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				first := r.WriteQuarantines[0]
+				changed := first.From.Add(20 * time.Second)
+				first.Until = &changed
+				r.WriteQuarantines = []s15Quarantine{first, {Reason: string(databasev1alpha1.WriteQuarantinedMultipleMasters),
+					From: changed, Until: r.WriteQuarantineReleasedAt}}
+				return c
+			},
+			want: evidence.Fail, reason: string(databasev1alpha1.WriteQuarantinedMultipleMasters)},
+		"quarantine released before the uncordon and started again": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				early, again := r.CordonedAt.Add(40*time.Second), r.CordonedAt.Add(50*time.Second)
+				r.WriteQuarantines = []s15Quarantine{
+					{Reason: r.WriteQuarantineReason, From: *r.WriteQuarantinedAt, Until: &early},
+					{Reason: r.WriteQuarantineReason, From: again, Until: r.WriteQuarantineReleasedAt}}
+				return c
+			},
+			want: evidence.Fail, reason: "before the node was uncordoned"},
+		"quarantine released before the uncordon": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				early := r.CordonedAt.Add(40 * time.Second)
+				r.WriteQuarantineReleasedAt, r.WriteQuarantines[0].Until = &early, &early
+				return c
+			},
+			want: evidence.Fail, reason: "before the node was uncordoned"},
+		"a writing client acknowledged after the write quarantine closed the read-write path": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				r.ClientsAcknowledgedAfterClosure = []string{"s15r1 op-7"}
+				return c
+			},
+			want: evidence.Fail, reason: "operations of the clients"},
 		"master node drained with the read-write path closed and no write acknowledged": {
 			variant: FaultDrainMasterNode,
 			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
@@ -435,29 +475,65 @@ func s15DrainRecord() *s15Record {
 		SecondMember: testMemberHA0, Evictions: []s15Eviction{}}
 }
 
-// The run evicts only the Pods of its own cluster in its own namespace: a Pod
-// of another namespace, or of another release in the run's namespace, is
-// refused before the API is asked, and recorded as an attempt that must fail
-// the result.
-func TestS15QuarantineSeenRecordsTheFirstQuarantineAndItsRelease(t *testing.T) {
+// A quarantine, each change of its reason and each release are recorded;
+// a quarantine seen again after a release clears the release.
+func TestS15QuarantineSeenRecordsEveryQuarantineAndItsRelease(t *testing.T) {
 	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
+	unverified := &databasev1alpha1.WriteQuarantine{Reason: databasev1alpha1.WriteQuarantinedMemberUnverified}
 	rec := &s15Record{}
 	rec.quarantineSeen(nil, t0)
-	if rec.WriteQuarantinedAt != nil || rec.WriteQuarantineReleasedAt != nil {
+	if rec.WriteQuarantinedAt != nil || rec.WriteQuarantineReleasedAt != nil || len(rec.WriteQuarantines) != 0 {
 		t.Fatalf("no quarantine seen yet, got %+v", rec)
 	}
-	q := &databasev1alpha1.WriteQuarantine{Reason: databasev1alpha1.WriteQuarantinedMemberUnverified}
-	rec.quarantineSeen(q, t0.Add(time.Second))
-	rec.quarantineSeen(&databasev1alpha1.WriteQuarantine{Reason: databasev1alpha1.WriteQuarantinedMasterChanged},
-		t0.Add(2*time.Second))
-	if !rec.WriteQuarantinedAt.Equal(t0.Add(time.Second)) ||
+	rec.quarantineSeen(unverified, sec(1))
+	rec.quarantineSeen(unverified, sec(2))
+	rec.quarantineSeen(&databasev1alpha1.WriteQuarantine{Reason: databasev1alpha1.WriteQuarantinedMasterChanged}, sec(3))
+	if !rec.WriteQuarantinedAt.Equal(sec(1)) ||
 		rec.WriteQuarantineReason != string(databasev1alpha1.WriteQuarantinedMemberUnverified) {
 		t.Fatalf("first quarantine = %v %q, want the first one seen", rec.WriteQuarantinedAt, rec.WriteQuarantineReason)
 	}
-	rec.quarantineSeen(nil, t0.Add(3*time.Second))
-	rec.quarantineSeen(nil, t0.Add(4*time.Second))
-	if rec.WriteQuarantineReleasedAt == nil || !rec.WriteQuarantineReleasedAt.Equal(t0.Add(3*time.Second)) {
+	if len(rec.WriteQuarantines) != 2 || !rec.WriteQuarantines[0].Until.Equal(sec(3)) ||
+		rec.otherQuarantineReason() != string(databasev1alpha1.WriteQuarantinedMasterChanged) {
+		t.Fatalf("quarantines = %+v, want the change of reason recorded", rec.WriteQuarantines)
+	}
+	rec.quarantineSeen(nil, sec(4))
+	rec.quarantineSeen(nil, sec(5))
+	if rec.WriteQuarantineReleasedAt == nil || !rec.WriteQuarantineReleasedAt.Equal(sec(4)) {
 		t.Fatalf("release = %v, want the first read without a quarantine", rec.WriteQuarantineReleasedAt)
+	}
+	rec.quarantineSeen(unverified, sec(6))
+	if rec.WriteQuarantineReleasedAt != nil || len(rec.WriteQuarantines) != 3 {
+		t.Fatalf("after a new quarantine: release %v, quarantines %+v; want no release and three entries",
+			rec.WriteQuarantineReleasedAt, rec.WriteQuarantines)
+	}
+}
+
+// Only an operation that started after the closure and was acknowledged
+// before the release breaks the closed path; earlier starts, later
+// acknowledgements and unanswered operations do not.
+func TestAcknowledgedWhileClosedNamesOnlyOperationsStartedAfterTheClosure(t *testing.T) {
+	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
+	ev := func(n int, op, event string) workload.Event { return workload.Event{T: sec(n), OpID: op, Event: event} }
+	events := map[string][]workload.Event{
+		"s15r1": {
+			ev(5, "before", workload.Attempted), ev(12, "before", workload.Acknowledged),
+			ev(20, "during", workload.Attempted), ev(21, "during", workload.Acknowledged),
+			ev(30, "failed", workload.Attempted), ev(31, "failed", workload.Failed),
+			ev(95, "late", workload.Attempted), ev(101, "late", workload.Acknowledged),
+		},
+		"s15r2":    {ev(40, "second", workload.Attempted), ev(41, "second", workload.Acknowledged)},
+		"unlisted": {ev(40, "ignored", workload.Attempted), ev(41, "ignored", workload.Acknowledged)},
+	}
+	released := sec(100)
+	got := acknowledgedWhileClosed(events, s15Clients, sec(10), &released)
+	if want := []string{"s15r1 during", "s15r2 second"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	got = acknowledgedWhileClosed(events, s15Clients[:1], sec(10), nil)
+	if want := []string{"s15r1 during", "s15r1 late"}; !slices.Equal(got, want) {
+		t.Fatalf("with no release got %v, want %v", got, want)
 	}
 }
 
@@ -475,6 +551,10 @@ func TestJudgeS15MeasuresRecoveryFromTheUncordonWhenTheQuarantineClosedWrites(t 
 	}
 }
 
+// The run evicts only the Pods of its own cluster in its own namespace: a Pod
+// of another namespace, or of another release in the run's namespace, is
+// refused before the API is asked, and recorded as an attempt that must fail
+// the result.
 func TestS15EvictsOnlyItsOwnPods(t *testing.T) {
 	lab := &s15Lab{}
 	own := s15Pod("cubrid-lab-ha", testDrainTarget, testDrainNode)
