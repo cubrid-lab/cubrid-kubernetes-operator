@@ -436,3 +436,143 @@ func TestWriteFileRedactsACredentialSplitOverSiblingStrings(t *testing.T) {
 		})
 	}
 }
+
+// slaveRowCount is a failure reason that holds no credential.
+const slaveRowCount = "row count of table t1 is 3 on the slave"
+
+// A registered credential that a JSON document holds as a number, under a
+// member that is not named like a credential, is replaced as the redaction
+// of the raw text replaced it: the number becomes the string "[REDACTED]",
+// so that the document stays JSON and the credential does not reach the file
+// (#254). A number that holds no credential, and the literals, stay.
+func TestWriteFileRedactsARegisteredCredentialWrittenAsANumber(t *testing.T) {
+	const secret = "918273645"
+	for rel, in := range map[string]string{
+		"member.json":   `{"pin":` + secret + `,"count":3,"ready":true,"note":null}` + "\n",
+		"array.json":    `{"pins":[1,` + secret + `,-2.5e3],"count":3,"ready":true,"note":null}` + "\n",
+		"lines.jsonl":   `{"pin":` + secret + `,"count":3,"ready":true,"note":null}` + "\n" + secret + "\n",
+		"inside.json":   `{"pin":1` + secret + `0,"count":3,"ready":true,"note":null}` + "\n",
+		"negative.json": `{"pin":-` + secret + `,"count":3,"ready":true,"note":null}` + "\n",
+	} {
+		t.Run(rel, func(t *testing.T) {
+			dir := t.TempDir()
+			r := NewRedactor(secret)
+			if err := r.WriteFile(dir, rel, []byte(in)); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, rel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(data), secret) {
+				t.Errorf("%s holds the credential:\n%s", rel, data)
+			}
+			dec := json.NewDecoder(strings.NewReader(string(data)))
+			var first map[string]any
+			if err := dec.Decode(&first); err != nil {
+				t.Fatalf("%s does not decode: %v\n%s", rel, err, data)
+			}
+			if first["count"] != 3.0 || first["ready"] != true || first["note"] != nil {
+				t.Errorf("%s changed a value that holds no credential:\n%s", rel, data)
+			}
+			if leaks, err := r.Leaks(dir); err != nil || len(leaks) != 0 {
+				t.Errorf("Leaks = %v, %v", leaks, err)
+			}
+		})
+	}
+}
+
+// An XML attribute named like a credential has its value replaced whole, as
+// a JSON member of that name has, and the text of a directive or of a
+// processing instruction is redacted like any other text. The document still
+// decodes, and an attribute that holds no credential stays (#254).
+func TestWriteFileRedactsCredentialAttributesAndDirectivesOfXML(t *testing.T) {
+	in := xml.Header +
+		`<!DOCTYPE run [<!ENTITY e "password=synthetic-directive-13">]>` + "\n" +
+		`<?probe token=synthetic-procinst-14?>` + "\n" +
+		`<run result="fail">` + "\n" +
+		`  <db host="ha-0" password="synthetic-attribute-15" dbPassword="synthetic-attribute-16"` +
+		` passwordFile="/etc/x"/>` + "\n" +
+		`  <fact>` + slaveRowCount + `</fact>` + "\n" +
+		`</run>` + "\n"
+	dir := t.TempDir()
+	if err := NewRedactor().WriteFile(dir, "x.xml", []byte(in)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "x.xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "synthetic-") {
+		t.Errorf("x.xml keeps a credential:\n%s", data)
+	}
+	var got struct {
+		Result string `xml:"result,attr"`
+		DB     struct {
+			Host         string `xml:"host,attr"`
+			Password     string `xml:"password,attr"`
+			PasswordFile string `xml:"passwordFile,attr"`
+		} `xml:"db"`
+		Fact string `xml:"fact"`
+	}
+	if err := xml.Unmarshal(data, &got); err != nil {
+		t.Fatalf("x.xml does not decode: %v\n%s", err, data)
+	}
+	if got.Result != "fail" || got.DB.Host != "ha-0" || got.DB.PasswordFile != "/etc/x" ||
+		got.DB.Password != redacted || got.Fact != slaveRowCount {
+		t.Errorf("x.xml = %s", data)
+	}
+}
+
+// A failure reason that ends with the start of a credential, such as
+// "password=" or "token:", does not take the next scenario's id or verdict:
+// the scenarios are siblings in one array of summary.json, and each object is
+// a record of its own. The reason is still redacted, and the next scenario
+// keeps its id, result and reason in summary.json and junit.xml (#254).
+func TestSummaryKeepsTheNextScenarioWhenAReasonEndsWithACredentialPrefix(t *testing.T) {
+	for _, ending := range []string{"password=", "token:", "Authorization: Bearer ", "curl -sf -u admin:",
+		"jdbc:cubrid:ha-0:33000:demodb:dba:"} {
+		t.Run(ending, func(t *testing.T) {
+			dir := t.TempDir()
+			summary := Summary{RunID: testRunName, Lane: kind, Scenarios: []Scenario{
+				{ID: s03, Variant: abrupt, Result: Fail, Reason: "the probe failed with " + ending},
+				{ID: s07, Result: Fail, Reason: slaveRowCount},
+				{ID: s06, Result: Blocked, Reason: notProven},
+			}}
+			if err := summary.Write(dir, NewRedactor()); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "summary.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got Summary
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("summary.json does not decode: %v\n%s", err, data)
+			}
+			if len(got.Scenarios) != 3 {
+				t.Fatalf("summary.json lost a scenario:\n%s", data)
+			}
+			if sc := got.Scenarios[1]; sc.ID != s07 || sc.Result != Fail ||
+				sc.Reason != slaveRowCount {
+				t.Errorf("the next scenario = %+v, want it unchanged\n%s", sc, data)
+			}
+			if sc := got.Scenarios[2]; sc.ID != s06 || sc.Result != Blocked || sc.Reason != notProven {
+				t.Errorf("the last scenario = %+v, want it unchanged\n%s", sc, data)
+			}
+			report, err := os.ReadFile(filepath.Join(dir, "junit.xml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var suite junitSuite
+			if err := xml.Unmarshal(report, &suite); err != nil {
+				t.Fatalf("junit.xml does not decode: %v\n%s", err, report)
+			}
+			if len(suite.Cases) != 3 || !strings.Contains(suite.Cases[1].Name, s07) ||
+				suite.Cases[1].Failure == nil ||
+				!strings.Contains(suite.Cases[1].Failure.Message, "row count of table t1") {
+				t.Errorf("junit.xml changed the next case:\n%s", report)
+			}
+		})
+	}
+}
