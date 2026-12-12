@@ -322,6 +322,55 @@ func TestRebuildQuarantineBeforeTheRestoreStartsNone(t *testing.T) {
 	}
 }
 
+// A pass that cannot resolve the rebuild source still records what its
+// reading shows: here the source answers as a slave while another member gives
+// no answer. A later pass that sees the source as the only active master again,
+// within the reading gap, then withdraws the rebuild instead of restoring a
+// backup that may have been taken across that change of master (#1226).
+func TestRebuildCopyKeepsAChangeOfMasterSeenWhileTheSourceIsUnresolved(t *testing.T) {
+	f := newRebuildCopyFixture(t)
+	f.seed.backupState = instancemanager.OpRunningBackup
+	got, _, _ := f.pass()
+	if a := got.Status.MemberRebuild; a == nil || a.Copy == nil || a.Copy.BackupOperationID == "" {
+		t.Fatalf("the first pass starts the backup of the rebuild, got %+v", a)
+	}
+
+	// 10 s later: the source answers as a slave and the other slave gives no
+	// answer, so no source resolves.
+	f.cluster, f.now = got, f.now.Add(10*time.Second)
+	demoted := answersSlave
+	demoted.ObservedAt = f.now
+	unknown := answersUnknown
+	unknown.ObservedAt = f.now
+	f.obs = map[string]RoleObservation{cpSource: demoted, cpSlave: doesNotAnswer, cpTarget: unknown}
+	got, _, _ = f.pass()
+	if got.Status.MemberRebuild == nil {
+		t.Fatalf("a pass without a resolved source keeps the rebuild, got %+v", got.Status.LastMemberRebuild)
+	}
+
+	// 10 s later: the source is the only active master again and the backup
+	// has completed. The readings are 20 s apart, under the reading gap.
+	f.cluster, f.now = got, f.now.Add(10*time.Second)
+	f.seed.backupState = instancemanager.OpCompleted
+	master := answersMaster
+	master.LogEnd = &databasev1alpha1.LogAddress{Page: cpSourceLogEndPage, Offset: cpSourceLogEndOffset}
+	f.obs = map[string]RoleObservation{cpSource: master, cpSlave: answersSlave, cpTarget: answersUnknown}
+	for m, o := range f.obs {
+		o.ObservedAt = f.now
+		f.obs[m] = o
+	}
+	got, _, _ = f.pass()
+	if len(f.seed.restoreOn) != 0 {
+		t.Fatalf("no restore starts after the source was seen as a slave during the copy, got %v", f.seed.restoreOn)
+	}
+	last := got.Status.LastMemberRebuild
+	if got.Status.MemberRebuild != nil || last == nil || last.State != databasev1alpha1.MemberRebuildWithdrawn ||
+		!strings.Contains(last.Message, cpSource+" reported itself slave") {
+		t.Fatalf("the rebuild is withdrawn for the change of master seen while the source was unresolved, got %+v %+v",
+			got.Status.MemberRebuild, last)
+	}
+}
+
 // The target's claim, read again immediately before the restore, decides:
 // a claim that changed since the pass read it means no restore call (#1043).
 func TestRebuildClaimChangeJustBeforeTheRestoreStartsNone(t *testing.T) {
