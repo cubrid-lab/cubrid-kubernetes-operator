@@ -527,7 +527,7 @@ func (b *StateBundle) store(list StateList, items []stateItem, room int64, sourc
 			return
 		}
 		rel := b.rel(b.checkpoint().Name + "/" + fileName(list.Source) + ".json")
-		if err := b.redactor.WriteFile(b.dir, rel, append(clean, '\n')); err != nil {
+		if err := b.redactor.writeObjects(b.dir, rel, append(clean, '\n')); err != nil {
 			b.setProblem(err)
 			source.Status, source.Reason = LogUnavailable, "the file could not be written: "+
 				indexReason(b.redactor, err.Error())

@@ -853,6 +853,21 @@ type jsonString struct {
 // the strings is kept byte for byte. ok is false when data is not JSON; the
 // caller then redacts it as raw text.
 func (r *Redactor) redactJSON(data []byte) (clean []byte, ok bool) {
+	return r.redactJSONStrings(data, r.redactSiblings)
+}
+
+// redactEach redacts each string on its own, as Redact does.
+func (r *Redactor) redactEach(texts []structuredText) []string {
+	out := make([]string, len(texts))
+	for i, s := range texts {
+		out[i] = string(r.Redact([]byte(s.text)))
+	}
+	return out
+}
+
+// redactJSONStrings is redactJSON, with redact for the strings that are not
+// member names.
+func (r *Redactor) redactJSONStrings(data []byte, redact func([]structuredText) []string) (clean []byte, ok bool) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	for {
 		var value json.RawMessage
@@ -866,7 +881,7 @@ func (r *Redactor) redactJSON(data []byte) (clean []byte, ok bool) {
 	if !ok {
 		return nil, false
 	}
-	values := r.redactSiblings(texts)
+	values := redact(texts)
 	out := make([]byte, 0, len(data))
 	last, v := 0, 0
 	for _, s := range found {
@@ -1066,6 +1081,27 @@ func (r *Redactor) redactFile(rel string, data []byte) []byte {
 // previous content or the new one, never a part of it. A JSON or XML file is
 // redacted a string at a time (redactFile).
 func (r *Redactor) WriteFile(dir, rel string, data []byte) error {
+	return r.writeFile(dir, rel, data, r.redactFile)
+}
+
+// writeObjects is WriteFile for a JSON document whose objects were each
+// redacted already (redactJSON): each string is redacted again on its own,
+// but no string is redacted for what the string before it, in another
+// object, ends with. A second redaction across the objects would take a
+// value of an object that its own redaction kept, and change the bytes
+// that were counted (#254). Data that is not JSON is redacted as raw text.
+func (r *Redactor) writeObjects(dir, rel string, data []byte) error {
+	return r.writeFile(dir, rel, data, func(_ string, data []byte) []byte {
+		if clean, ok := r.redactJSONStrings(data, r.redactEach); ok {
+			return clean
+		}
+		return r.Redact(data)
+	})
+}
+
+// writeFile stores data at rel below dir, as WriteFile says, once redact has
+// redacted it.
+func (r *Redactor) writeFile(dir, rel string, data []byte, redact func(rel string, data []byte) []byte) error {
 	if !filepath.IsLocal(rel) {
 		return fmt.Errorf("evidence path %q is outside the run directory", rel)
 	}
@@ -1077,7 +1113,7 @@ func (r *Redactor) WriteFile(dir, rel string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	_, err = tmp.Write(r.redactFile(rel, data))
+	_, err = tmp.Write(redact(rel, data))
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}

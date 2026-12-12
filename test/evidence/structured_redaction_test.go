@@ -232,6 +232,59 @@ func TestSnapshotKeepsEverySiblingWhenAnEventQuotesACredential(t *testing.T) {
 	})
 }
 
+// The objects of a snapshot are redacted one at a time, and the file that
+// holds them is not redacted a second time across them. A Pod whose status
+// message ends with a JDBC URL up to its password, as with the empty password
+// of dba, does not take the name of the Pod listed after it: that Pod keeps
+// its name in the file and in the index, and the bytes stored are the bytes
+// counted (#254).
+func TestSnapshotKeepsTheNextObjectWhenAnObjectEndsWithACredentialPrefix(t *testing.T) {
+	const message = "could not connect with jdbc:cubrid:ha-0:33000:demodb:dba:"
+	dir := t.TempDir()
+	f := newFakeState()
+	f.lists[StatePods] = testStateList(
+		`{"metadata":{"name":"`+testMaster+`","uid":"uid-0"},"spec":{"nodeName":"node-a"},`+
+			`"status":{"phase":"Pending","message":"`+message+`"}}`,
+		`{"metadata":{"name":"`+testSlave+`","uid":"uid-1"},"spec":{"nodeName":"node-b"},"status":{"phase":"Running"}}`)
+	b := NewStateBundle(dir, testLogScenario, NewRedactor(), f,
+		ClusterStatePlan("system", "ns", "ha", []string{testMaster, testSlave}), DefaultStateLimits(),
+		NewLogBudget(1<<30, time.Hour), testStateSince)
+	b.Checkpoint(t.Context(), LogsAfterVerdict)
+
+	source := stateSource(t, readStateIndex(t, dir), LogsAfterVerdict, StatePods)
+	if source.Status != LogCollected || source.Stored != 2 || len(source.Objects) != 2 {
+		t.Fatalf("the Pods source = %+v, want both Pods collected", source)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, source.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Items []statePod `json:"items"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatalf("the Pods file does not decode: %v\n%s", err, data)
+	}
+	if len(file.Items) != 2 || file.Items[0].Status.Message != message || file.Items[1].Metadata.Name != testSlave ||
+		file.Items[1].Spec.NodeName != "node-b" {
+		t.Errorf("the Pods file changed a Pod the index names:\n%s", data)
+	}
+	var stored int64
+	for _, s := range b.checkpoint().Sources {
+		if s.File == "" {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(dir, s.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored += info.Size()
+	}
+	if stored != b.stored {
+		t.Errorf("the index accounts %d bytes, the files hold %d", b.stored, stored)
+	}
+}
+
 // A raw log, and a file named .json that does not hold JSON, keep the
 // conservative redaction of a part of a private key: everything from a begin
 // marker without its end, or up to an end marker without its begin, is gone.
