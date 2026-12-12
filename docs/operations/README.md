@@ -126,6 +126,8 @@ Use an explicitly selected kubeconfig/context. The following commands are
 kubectl config current-context
 kubectl cluster-info
 kubectl version
+kubectl get nodes -L kubernetes.io/arch    # node count, readiness and architecture
+kubectl get storageclass                   # name, provisioner, reclaim policy, default class
 NS="<namespace>"
 CLUSTER="<cubridcluster-name>"
 kubectl -n "$NS" get cubridcluster "$CLUSTER" -o yaml
@@ -134,6 +136,30 @@ kubectl -n "$NS" get svc "$CLUSTER-rw" "$CLUSTER-ro" -o wide
 kubectl -n "$NS" get pdb
 kubectl -n "$NS" get pvc
 ```
+
+The image a Pod specification names can be a tag; the digest a running
+container actually uses is reported by the container runtime in the Pod's
+`status.containerStatuses[].imageID` (Kubernetes `ContainerStatus` API). These
+reads are also read-only. The first prints the manager Pod's container
+images (label `control-plane: controller-manager` from
+[`config/manager/manager.yaml`](../../config/manager/manager.yaml)); the second
+prints each database member's `cubrid` container, which runs the Instance
+Manager image (label `app.kubernetes.io/component: database`, set by
+`labelsFor` in
+[`cubridcluster_controller.go`](../../internal/controller/cubridcluster_controller.go)):
+
+```sh
+kubectl -n cubrid-kubernetes-operator-system get pods -l control-plane=controller-manager \
+  -o jsonpath='{range .items[*]}{.metadata.name}{range .status.containerStatuses[*]}{"\t"}{.name}{"\t"}{.image}{"\t"}{.imageID}{end}{"\n"}{end}'
+kubectl -n "$NS" get pods -l "app.kubernetes.io/instance=$CLUSTER,app.kubernetes.io/component=database" \
+  -o jsonpath='{range .items[*]}{.metadata.name}{range .status.containerStatuses[*]}{"\t"}{.name}{"\t"}{.image}{"\t"}{.imageID}{end}{"\n"}{end}'
+```
+
+Record `imageID` as printed. The runtime may write it in another form than
+the Pod specification's reference (for example `<repository>@sha256:<digest>`);
+compare the `sha256:` digest with the intended one and record a difference
+instead of treating it as a match. An empty value means the container has not
+started, not a digest.
 
 Confirm those commands resolve the *intended* cluster before taking any
 action. Capture evidence without dumping tokens, Secrets, passwords,
@@ -188,6 +214,22 @@ needs `IM_IMG`.
   access.
 - A StorageClass that can bind `spec.storage.data.size` volumes. Decide the
   size now; it cannot change ([data volume sizing](data-volume-sizing.md)).
+- For an HA cluster, a backup or a restore: an S3-compatible object store
+  that the member Pods can reach, a bucket that already exists in it, and an
+  access key and secret key that can write to that bucket. The repository
+  neither installs nor documents the installation of an object store, and
+  the Operator creates no bucket and deletes no object; set the store up, and
+  remove backup objects later, with the store's own tools. What the cluster
+  needs from it is `spec.objectStorage` in
+  [`cubridcluster_types.go`](../../api/v1alpha1/cubridcluster_types.go):
+  `endpoint` as `host[:port]` without a scheme, `region` when the store needs
+  one, `insecure: true` for plain HTTP on a development store only (the
+  member verifies the store's certificate otherwise; see
+  [the backup guide, section 1](backup-restore.md#1-identify-the-backup-and-the-recovery-target)),
+  `bucket` (required for HA) and `credentialsSecretRef`. The Kind HA bootstrap
+  test starts a throwaway S3 mock for itself (`test/e2e/ha_bootstrap_test.go`);
+  it keeps nothing and checks no credentials, so it is not a store for this
+  procedure.
 - A CNI that enforces NetworkPolicy if you rely on the policies
   ([network access](network-access.md)).
 
@@ -332,7 +374,9 @@ Expected result:
 - `kubectl -n cubrid-kubernetes-operator-system get deployment
   cubrid-kubernetes-operator-controller-manager` shows `1/1` ready, and
   `kubectl -n cubrid-kubernetes-operator-system get deployment -o yaml` has
-  `--instance-manager-image=<your IM_IMG>` in the manager's `args`.
+  `--instance-manager-image=<your IM_IMG>` in the manager's `args`. Record
+  the digests the manager and member Pods actually run with the `imageID`
+  reads in [section 1](#1-preflight--before-touching-a-cluster).
 - The cluster's `Ready`, `BrokerReady` and `RoutingReady` Conditions are
   `True` (`kubectl -n "$NS" get cubridcluster "$CLUSTER" -o
   jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\n"}{end}'`),
@@ -411,6 +455,11 @@ artifact location together. `not_run` or `blocked` is never `pass`.
 **Exit criterion:** a second maintainer performs the entire path from the
 document without unstated setup (#127). Until then it is a *candidate*
 procedure, not a verified customer installation guide.
+For v0.1.0, the maintainer decided on 2026-12-07 UTC on
+[#127](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/127#issuecomment-7467885161)
+to perform the reproduction personally; that reviewer is not a second person
+from outside the project, so this criterion is not met in its original sense
+and the release notes and the final review must disclose that limitation.
 
 ### Check access through the Broker Services
 
@@ -536,7 +585,11 @@ kubectl -n "$CLIENT_NS" delete pod broker-client --ignore-not-found
 kubectl -n "$CLIENT_NS" apply -f <your-broker-client>.yaml
 kubectl -n "$CLIENT_NS" get pod broker-client -w     # until Completed or Error; stop with Ctrl-C
 kubectl -n "$CLIENT_NS" logs broker-client
+kubectl -n "$CLIENT_NS" get pod broker-client -o jsonpath='{.status.containerStatuses[0].imageID}{"\n"}'   # the python image digest this run used
 ```
+
+`python:3.12-slim` is a tag that can move, so record the printed digest with
+the log; it is not pinned to the candidate.
 
 **Expected result.** The Pod ends `Completed` (phase `Succeeded`), and its
 log has, in this order, `write through -rw committed`, `read through -ro:`

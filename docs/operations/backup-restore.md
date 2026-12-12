@@ -1,8 +1,13 @@
 # Inspecting backups and restoring into a new cluster
 
-This is a proposed operator reference, reviewed against source commit
-`a220ce4e614a20ee1d7b68a4cc4c81c9d8443961`. These steps have not been run
-against a release candidate or independently reproduced. The
+This is a proposed operator reference. It was first reviewed against source
+commit `a220ce4e614a20ee1d7b68a4cc4c81c9d8443961`; the procedures in sections
+6 and 7 were added and revised after that. On 2026-12-12 UTC every Condition
+reason this page names was found in the source of the v0.1.0 candidate commit
+`ae43ed43caa493c1b6c87beaf5d511de683e5bc0`, and the later source change to
+the lifetime of Instance Manager operation records (#1117) was added to
+[section 3](#deadlines-and-a-lost-response). That check read the source only. These steps have not been run against a release candidate or
+independently reproduced. The
 [validation inventory](../../ROADMAP.md#implementation-and-validation-inventory)
 records actual results; this page supplies no new Kind or VM evidence.
 Use the [operations preflight](README.md#1-preflight--before-touching-a-cluster)
@@ -175,7 +180,12 @@ budget and the actual operation result when investigating a timeout.
 A client or HTTP timeout does not prove that the underlying operation ended.
 The controller reuses a stable idempotency key and looks up existing work
 where applicable. The same key and request return the stored operation;
-the same key with a different request conflicts. A new backup CR has a new
+the same key with a different request conflicts. That holds while the
+Instance Manager keeps the operation record: a finished record that nobody
+read for 30 days, counted from its end, its last read or the manager's last
+start, is removed at the next start request, and a request under its key then
+starts a new operation
+([ADR-0003](../adr/0003-instance-manager.md), `internal/instancemanager/opstore.go`). A new backup CR has a new
 UID/key. A controller-authorized recovery retry uses a new attempt key.
 Manually choosing a new key would bypass that continuity.
 
@@ -289,18 +299,31 @@ and [runbook reproduction](https://github.com/cubrid-lab/cubrid-kubernetes-opera
   primary key, or it is not replicated. On an HA cluster first confirm
   exactly one active master, then write to the Pod named by
   `status.currentPrimary`, which is an observation, never assuming ordinal 0
-  is the master. For a standalone cluster the one member is `$CLUSTER-0`:
+  is the master. For a standalone cluster the one member is `$CLUSTER-0`.
+  Direct `csql` bypasses the write quarantine, so, as for every direct write
+  in the [operations guide](README.md#2-install-and-verify-sql--candidate-procedure-not-yet-signed-off),
+  the block first reads `status.writeQuarantine` and runs nothing when it is
+  set or cannot be read, or when no member is named. That read is a
+  point-in-time check:
 
   ```sh
-  POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"   # HA; standalone: POD="$CLUSTER-0"
-  kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c '
-    export PATH="$CUBRID/bin:$PATH"
-    csql -u dba -c "CREATE TABLE install_check (id INT PRIMARY KEY, note VARCHAR(40));" "'"$DB"'@$(hostname)" &&
-    csql -u dba -c "INSERT INTO install_check VALUES (1, '"'"'before backup'"'"');" "'"$DB"'@$(hostname)"'
+  MODE=standalone   # set MODE=ha on an HA cluster
+  if [ "$MODE" = ha ]; then POD="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"; else POD="$CLUSTER-0"; fi
+  if Q="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ] && [ -n "$POD" ]; then
+    kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c '
+      export PATH="$CUBRID/bin:$PATH"
+      csql -u dba -c "CREATE TABLE install_check (id INT PRIMARY KEY, note VARCHAR(40));" "'"$DB"'@$(hostname)" &&
+      csql -u dba -c "INSERT INTO install_check VALUES (1, '"'"'before backup'"'"');" "'"$DB"'@$(hostname)"'
+  else
+    echo "STOP: nothing was run; a write quarantine is set or could not be read, or no member is named: '$Q' '$POD'"
+  fi
   ```
 
-  Skip the `CREATE` if the table exists from the install check (then insert
-  a row of your own). With a DBA password Secret, follow
+  If the table exists from the install check, which already holds the row
+  `1`, `'installed'`, remove the `CREATE` statement and its `&&`, and insert
+  the row with another id, for example `(2, 'before backup')`; the table then
+  holds both rows. Note which rows the table holds before the backup: the
+  restore check compares them. With a DBA password Secret, follow
   [DBA password](dba-password.md).
 
 **Commands.** Copy the
@@ -454,14 +477,61 @@ and `Restoring` (and `SeedingReplicas` for HA) to `Complete`;
 `BootstrapReady` and `Ready` are `True` (HA also `HAReady` and
 `ReplicationHealthy`); `status.bootstrap.mode` is `Recovery` and
 `status.bootstrap.manifestUri` equals the backup's artifact URI. The SQL
-check prints exactly the rows committed before the backup (the sample table:
-one row, `1` and `'before backup'`) on every member, which is stronger than
-the phase and than row counts. Then commit a new row on the standalone Pod
-`$BR_RECOVERY-0` or, for HA, on the master observed in
-`status.currentPrimary` after confirming exactly one active master. Read
-the new row back on every member within the convergence limit
-([section 5](#5-establish-a-usable-restore-independently)). Keep any `-199`
-or `-111` output, even with the expected rows.
+check prints exactly the rows committed before the backup on every member,
+which is stronger than the phase and than row counts. With the commands of
+[section 6](#6-procedure-create-a-backup), that is one row, `1` and
+`'before backup'`, when section 6 created the table, or the two rows `1`,
+`'installed'` and the row you inserted (for example `2`, `'before backup'`)
+when the table came from the install check. Keep any `-199` or `-111` output,
+even with the expected rows.
+
+Then commit a new row on the standalone Pod `$BR_RECOVERY-0` or, for HA, on
+the master observed in `status.currentPrimary`, and read it back on every
+member within the convergence limit
+([section 5](#5-establish-a-usable-restore-independently)). For HA, first
+read the Conditions with the commands in
+[section 2](#2-read-progress-without-changing-it) and continue only when
+`PrimaryResolved` (every member observed, exactly one master) and `HAReady`
+are `True`. As in section 6, the write runs nothing while a write quarantine
+is set or cannot be read, or when no member is named. It writes to a new
+table, `restore_check`, with a value of this run, so that an older row cannot
+pass for it:
+
+```sh
+RUN="after-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+members=$(kubectl -n "$NS" get cubridcluster "$BR_RECOVERY" -o jsonpath='{.spec.topology.promotableMembers}')
+case "$members" in
+  1) POD="$BR_RECOVERY-0"; ORDINALS="0" ;;
+  3) POD="$(kubectl -n "$NS" get cubridcluster "$BR_RECOVERY" -o jsonpath='{.status.currentPrimary}')"; ORDINALS="0 1 2" ;;
+  *) POD=; ORDINALS= ;;
+esac
+WROTE=
+if Q="$(kubectl -n "$NS" get cubridcluster "$BR_RECOVERY" -o jsonpath='{.status.writeQuarantine}')" && [ -z "$Q" ] && [ -n "$POD" ]; then
+  kubectl -n "$NS" exec "$POD" -c cubrid -- bash -c '
+  export PATH="$CUBRID/bin:$PATH"
+  csql -u dba -c "CREATE TABLE restore_check (id INT PRIMARY KEY, note VARCHAR(40));" "$1@$(hostname)" &&
+  csql -u dba -c "INSERT INTO restore_check VALUES (1, '"'"'$2'"'"');" "$1@$(hostname)"' _ "$DB" "$RUN" && WROTE=1
+fi
+
+if [ -n "$WROTE" ]; then
+  for ordinal in $ORDINALS; do
+    printf '%s\n' "$BR_RECOVERY-$ordinal"
+    kubectl -n "$NS" exec "$BR_RECOVERY-$ordinal" -c cubrid -- bash -c \
+      'export PATH="$CUBRID/bin:$PATH"; csql -u dba -c "SELECT id, note FROM restore_check WHERE note = '"'"'$2'"'"';" "$1@$(hostname)"' \
+      _ "$DB" "$RUN" || echo "FAILED: could not read $BR_RECOVERY-$ordinal"
+  done
+else
+  echo "STOP: this run wrote no row (a quarantine, no named member, an unexpected topology, a failed write, or a restore_check table left by an earlier run); nothing is read"
+fi
+```
+
+Each member prints the row `1` and this run's `after-restore-` value. A slave
+may need some seconds to apply it; repeat only the read, never the write. The
+[scenario contract](../testing/scenario-contract.md) sets the convergence
+limit, `replication_limit`, to 30 seconds for Kind on a GitHub-hosted runner
+and leaves it unset for the VM lab; this page adds no number, so record the
+time between the write and each member's read. The same `-199` and `-111`
+rule applies.
 
 **If it fails.** The initial restore has at most three attempts; the retry,
 waiting and terminal reasons, and what each one means, are in
