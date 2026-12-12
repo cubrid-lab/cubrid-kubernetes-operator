@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -93,6 +94,28 @@ var (
 	s15OutcomeBound = 5 * time.Minute
 	s15CleanupBound = 2 * time.Minute
 	s15RejoinBound  = 10 * time.Minute
+)
+
+// s15Quarantine is one write quarantine the cluster's status showed, with
+// one reason, from when it was first seen until it was no longer seen.
+type s15Quarantine struct {
+	GenerationID string     `json:"generationID,omitempty"`
+	Reason       string     `json:"reason"`
+	From         time.Time  `json:"from"`
+	Until        *time.Time `json:"until,omitempty"`
+	// Ended says how the entry ended: s15QuarantineReleased when a read saw
+	// no quarantine, s15QuarantineReasonChanged when the same quarantine
+	// (same generation) was seen with another reason, s15QuarantineReplaced
+	// when a read saw another generation. A replaced quarantine was released
+	// between two reads at a time the run did not see, so Until is only when
+	// the replacement was first seen.
+	Ended string `json:"ended,omitempty"`
+}
+
+const (
+	s15QuarantineReleased      = "released"
+	s15QuarantineReasonChanged = "reasonChanged"
+	s15QuarantineReplaced      = "replacedByNewGeneration"
 )
 
 // s15Eviction is one eviction request and the API server's answer.
@@ -226,6 +249,28 @@ type s15Record struct {
 	// read-write Service was first acknowledged while the member was missing.
 	SQLContinuedAt *time.Time `json:"sqlContinuedAt,omitempty"`
 	Probes         []s15Probe `json:"newConnectionProbes"`
+	// WriteQuarantinedAt is when the cluster's status was first seen with a
+	// write quarantine after the eviction, with its reason. ReadWriteClosedAt
+	// is when the read-write Service was then first seen without an endpoint:
+	// the managed write path closed. WriteQuarantineReleasedAt is when, after
+	// that, the status was first seen without a quarantine.
+	WriteQuarantinedAt        *time.Time `json:"writeQuarantinedAt,omitempty"`
+	WriteQuarantineReason     string     `json:"writeQuarantineReason,omitempty"`
+	ReadWriteClosedAt         *time.Time `json:"readWriteClosedAt,omitempty"`
+	WriteQuarantineReleasedAt *time.Time `json:"writeQuarantineReleasedAt,omitempty"`
+	// WriteQuarantines is every write quarantine the status showed after
+	// the eviction, in order: a new entry for each quarantine and for each
+	// change of its reason, closed when the status no longer showed it.
+	WriteQuarantines []s15Quarantine `json:"writeQuarantines,omitempty"`
+	// AcknowledgedAfterClosure names each write through a new connection
+	// that started after the read-write path closed and was acknowledged
+	// before the quarantine was released: the contract's never-event.
+	AcknowledgedAfterClosure []string `json:"acknowledgedAfterClosure,omitempty"`
+	// ClientsAcknowledgedAfterClosure names each operation of the clients
+	// that keep writing through the read-write Service that started after
+	// the path closed and was acknowledged before the release: the same
+	// never-event, read from the clients' histories.
+	ClientsAcknowledgedAfterClosure []string `json:"clientsAcknowledgedAfterClosure,omitempty"`
 	// NewMaster and PromotedAt are the member CUBRID promoted after the
 	// master's node was drained; MasterMoved names a master that changed
 	// while a slave's node was drained.
@@ -798,6 +843,12 @@ func (h *haRun) observeEndpoints(ctx context.Context, rec *s15Record) {
 			rec.Endpoints = append(rec.Endpoints, s15Endpoints{T: time.Now().UTC(), Service: service,
 				Endpoints: endpoints})
 		}
+		if service == haClusterName+"-rw" && len(endpoints) == 0 && rec.WriteQuarantinedAt != nil &&
+			rec.ReadWriteClosedAt == nil && rec.WriteQuarantineReleasedAt == nil {
+			now := time.Now().UTC()
+			rec.ReadWriteClosedAt = &now
+			rec.note("read_write_closed", service+" has no endpoint during the write quarantine")
+		}
 	}
 }
 
@@ -1001,8 +1052,9 @@ func (h *haRun) beforeS15(ctx context.Context, rec *s15Record) error {
 // whileDrained observes the cluster while the drained member is missing: its
 // replacement Pending behind its volume, the cluster degraded, the roles of
 // the two members that run, the second member's eviction refused by the
-// budget, and a write through a new connection to the read-write Service
-// acknowledged. It holds once each was seen. A refused first eviction, a
+// budget, and either a write through a new connection to the read-write
+// Service acknowledged or, for drain-slave-node, the read-write path closed
+// by a write quarantine. It holds once each was seen. A refused first eviction, a
 // second eviction allowed, a replacement scheduled elsewhere and a master
 // that moves when it must not are errors.
 func (h *haRun) whileDrained(ctx context.Context, rec *s15Record) (bool, error) {
@@ -1016,6 +1068,7 @@ func (h *haRun) whileDrained(ctx context.Context, rec *s15Record) (bool, error) 
 		return false, err
 	}
 	h.observeDegraded(ctx, rec, now)
+	h.observeQuarantine(ctx, rec, now)
 	rolesKnown, err := h.observeSurvivors(ctx, rec, now)
 	if err != nil {
 		return false, err
@@ -1032,8 +1085,128 @@ func (h *haRun) whileDrained(ctx context.Context, rec *s15Record) (bool, error) 
 		h.newConnectionProbe(ctx, rec)
 	}
 	done := rec.DegradedAt != nil && rec.SecondEviction != "" && rec.SecondEviction != evictionThrottled &&
-		rec.SQLContinuedAt != nil && (rec.Variant == FaultDrainSlaveNode || rec.NewMaster != "")
+		(rec.SQLContinuedAt != nil || rec.closedByQuarantine()) &&
+		(rec.Variant == FaultDrainSlaveNode || rec.NewMaster != "")
 	return done, nil
+}
+
+// closedByQuarantine reports whether, for drain-slave-node, a write
+// quarantine closed the read-write path while the member was missing. With
+// no spare node the replacement stays Pending and cannot answer, so ADR-0005
+// names it unverified and closes the managed path until it returns (#1220);
+// the contract accepts that outcome in place of writes going on.
+func (rec *s15Record) closedByQuarantine() bool {
+	return rec.Variant == FaultDrainSlaveNode && rec.ReadWriteClosedAt != nil
+}
+
+// observeQuarantine records the write quarantine the cluster's status shows
+// after the eviction: each quarantine, each change of its reason and each
+// release.
+func (h *haRun) observeQuarantine(ctx context.Context, rec *s15Record, now time.Time) {
+	cluster := &databasev1alpha1.CubridCluster{}
+	if err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: haClusterName}, cluster); err != nil {
+		return
+	}
+	rec.quarantineSeen(cluster.Status.WriteQuarantine, now)
+}
+
+// quarantineSeen records what one read of the cluster's write quarantine
+// showed. WriteQuarantinedAt and WriteQuarantineReason keep the first
+// quarantine; WriteQuarantineReleasedAt is the latest release and is
+// cleared when a quarantine is seen again, so it is set at the end only if
+// the last read showed none. Every quarantine and change of reason is kept
+// in WriteQuarantines.
+func (rec *s15Record) quarantineSeen(q *databasev1alpha1.WriteQuarantine, now time.Time) {
+	var open *s15Quarantine
+	if n := len(rec.WriteQuarantines); n > 0 && rec.WriteQuarantines[n-1].Until == nil {
+		open = &rec.WriteQuarantines[n-1]
+	}
+	switch {
+	case q != nil && (open == nil || open.GenerationID != q.GenerationID || open.Reason != string(q.Reason)):
+		if open != nil {
+			open.Until, open.Ended = &now, s15QuarantineReasonChanged
+			if open.GenerationID != q.GenerationID {
+				open.Ended = s15QuarantineReplaced
+			}
+		}
+		rec.WriteQuarantines = append(rec.WriteQuarantines,
+			s15Quarantine{GenerationID: q.GenerationID, Reason: string(q.Reason), From: now})
+		if rec.WriteQuarantinedAt == nil {
+			rec.WriteQuarantinedAt, rec.WriteQuarantineReason = &now, string(q.Reason)
+		}
+		rec.WriteQuarantineReleasedAt = nil
+		rec.note("write_quarantined", string(q.Reason))
+	case q == nil && open != nil:
+		open.Until, open.Ended = &now, s15QuarantineReleased
+		rec.WriteQuarantineReleasedAt = &now
+		rec.note("write_quarantine_released", "")
+	}
+}
+
+// otherQuarantineReason is the first reason other than an unverified member
+// among the quarantines recorded, or "".
+func (rec *s15Record) otherQuarantineReason() string {
+	for _, q := range rec.WriteQuarantines {
+		if q.Reason != string(databasev1alpha1.WriteQuarantinedMemberUnverified) {
+			return q.Reason
+		}
+	}
+	if rec.WriteQuarantinedAt != nil &&
+		rec.WriteQuarantineReason != string(databasev1alpha1.WriteQuarantinedMemberUnverified) {
+		return rec.WriteQuarantineReason
+	}
+	return ""
+}
+
+// releasedBeforeUncordon is the first time a quarantine was seen released,
+// or seen replaced by another generation, before the node was uncordoned,
+// or nil. The replacement cannot answer while its node is cordoned, so such
+// a release reopened the managed path next to a member that was not
+// verified. A change of reason within one generation is not a release.
+func (rec *s15Record) releasedBeforeUncordon() *time.Time {
+	for _, q := range rec.WriteQuarantines {
+		if q.Until != nil && q.Ended != s15QuarantineReasonChanged &&
+			(rec.UncordonedAt == nil || q.Until.Before(*rec.UncordonedAt)) {
+			return q.Until
+		}
+	}
+	return nil
+}
+
+// replacedUnseen is when a quarantine was first seen replaced by another
+// generation, or nil. The release between the two reads was not seen, so
+// the run cannot show that the read-write path stayed closed until the
+// uncordon.
+func (rec *s15Record) replacedUnseen() *time.Time {
+	for _, q := range rec.WriteQuarantines {
+		if q.Ended == s15QuarantineReplaced {
+			return q.Until
+		}
+	}
+	return nil
+}
+
+// acknowledgedWhileClosed names the operations of the clients ids that
+// started after closed and were acknowledged before released (no bound when
+// released is nil). Times are on the client's clock.
+func acknowledgedWhileClosed(events map[string][]workload.Event, ids []string, closed time.Time,
+	released *time.Time) []string {
+	var named []string
+	for _, id := range ids {
+		started := map[string]time.Time{}
+		for _, e := range events[id] {
+			switch e.Event {
+			case workload.Attempted:
+				started[e.OpID] = e.T
+			case workload.Acknowledged:
+				at, ok := started[e.OpID]
+				if ok && at.After(closed) && (released == nil || e.T.Before(*released)) {
+					named = append(named, id+" "+e.OpID)
+				}
+			}
+		}
+	}
+	return named
 }
 
 // observePending records when the member's replacement, another Pod of the
@@ -1221,9 +1394,15 @@ func (h *haRun) newConnectionProbe(ctx context.Context, rec *s15Record) {
 	}
 	rec.Probes = append(rec.Probes, probe)
 	rec.note("new_connection_write", id+": "+probe.Outcome)
-	if probe.Outcome == workload.Acknowledged {
-		rec.SQLContinuedAt = &probe.AnsweredAt
+	if probe.Outcome != workload.Acknowledged {
+		return
 	}
+	if closed := rec.ReadWriteClosedAt; closed != nil && rec.WriteQuarantineReleasedAt == nil &&
+		probe.StartedAt.After(*closed) {
+		rec.AcknowledgedAfterClosure = append(rec.AcknowledgedAfterClosure, id)
+		return
+	}
+	rec.SQLContinuedAt = &probe.AnsweredAt
 }
 
 // waitRejoin waits, after the node was made schedulable again, for the
@@ -1270,6 +1449,7 @@ func (h *haRun) rejoined(ctx context.Context, rec *s15Record) (bool, string, err
 		}
 		return false, "the cluster" + unread + err.Error(), nil
 	}
+	rec.quarantineSeen(cluster.Status.WriteQuarantine, time.Now().UTC())
 	members, unmet, err := h.memberIdentities(ctx, cluster)
 	if err != nil || unmet != "" {
 		return false, unmet, err
@@ -1306,6 +1486,13 @@ func (h *haRun) rejoined(ctx context.Context, rec *s15Record) (bool, string, err
 	}
 	return true, "", nil
 }
+
+// The values of the failoverFrom measurement: where the clients' recovery is
+// measured from.
+const (
+	s15FailoverFromEviction = "member eviction"
+	s15FailoverFromUncordon = "uncordon"
+)
 
 // s15Limits are the contract's limits S15 is judged by; zero is unset.
 type s15Limits struct{ Failover, Drain, Stable time.Duration }
@@ -1349,6 +1536,14 @@ func s15NeverEvents(rec *s15Record) []string {
 		never = append(never, "a member other than the drained one was replaced or restarted: "+
 			strings.Join(rec.OthersChanged, "; "))
 	}
+	if len(rec.AcknowledgedAfterClosure) > 0 {
+		never = append(never, "writes through new connections were acknowledged after the write quarantine "+
+			"closed the read-write path: "+strings.Join(rec.AcknowledgedAfterClosure, ", "))
+	}
+	if len(rec.ClientsAcknowledgedAfterClosure) > 0 {
+		never = append(never, "operations of the clients writing through the read-write Service were "+
+			"acknowledged after the write quarantine closed it: "+strings.Join(rec.ClientsAcknowledgedAfterClosure, ", "))
+	}
 	return never
 }
 
@@ -1370,6 +1565,14 @@ func s15Measurements(rec *s15Record, clients *clientAnswers) map[string]any {
 	since("sqlContinuedWithin", evicted, rec.SQLContinuedAt)
 	since("promotedWithin", evicted, rec.PromotedAt)
 	since("rejoinWithin", rec.UncordonedAt, rec.RejoinedAt)
+	since("writeQuarantinedWithin", evicted, rec.WriteQuarantinedAt)
+	since("readWriteClosedWithin", evicted, rec.ReadWriteClosedAt)
+	since("writeQuarantineReleasedWithin", rec.UncordonedAt, rec.WriteQuarantineReleasedAt)
+	m["writeQuarantineReason"] = cmpOr(rec.WriteQuarantineReason, "none seen")
+	m["failoverFrom"] = s15FailoverFromEviction
+	if rec.closedByQuarantine() && rec.UncordonedAt != nil {
+		m["failoverFrom"] = s15FailoverFromUncordon
+	}
 	m["secondEvictionOutcome"] = cmpOr(rec.SecondEviction, evidence.Unknown)
 	m["finalMaster"] = cmpOr(rec.FinalMaster, evidence.Unknown)
 	failover, stable, notAcknowledged := any(evidence.Unknown), any(evidence.Unknown), any(evidence.Unknown)
@@ -1427,17 +1630,59 @@ func s15Broken(rec *s15Record, clients *clientAnswers, limits s15Limits) string 
 		return "CUBRID promoted no remaining member after the master's node was drained"
 	case rec.Variant == FaultDrainMasterNode && rec.FinalMaster != "" && rec.FinalMaster != rec.NewMaster:
 		return fmt.Sprintf("the master changed a second time, from %s to %s", rec.NewMaster, rec.FinalMaster)
-	case rec.SQLContinuedAt == nil:
-		return fmt.Sprintf("no write through a new connection to %s-rw was acknowledged while %s was missing",
-			haClusterName, rec.TargetPod.Pod)
+	case s15WritesBroken(rec) != "":
+		return s15WritesBroken(rec)
 	case rec.RejoinedAt == nil:
 		return fmt.Sprintf("member %s did not rejoin after its node was made schedulable again", rec.TargetPod.Pod)
+	case s15QuarantineReleaseBroken(rec) != "":
+		return s15QuarantineReleaseBroken(rec)
 	case clients != nil && (len(clients.notRecovered) > 0 || clients.stableMeasured &&
 		limits.Stable > 0 && clients.shortestStable < limits.Stable):
 		return fmt.Sprintf("the clients %v were not acknowledged again, or not for stable_period %s "+
 			"(shortest %s)", clients.notRecovered, limits.Stable, clients.shortestStable.Round(time.Millisecond))
 	}
 	return ""
+}
+
+// s15QuarantineReleaseBroken names how the write quarantine's release broke
+// S15's expectation, or "": a quarantine must be released once the member
+// rejoined and, when it closed the read-write path, not before the node was
+// uncordoned, while the member still could not answer.
+func s15QuarantineReleaseBroken(rec *s15Record) string {
+	switch {
+	case rec.WriteQuarantinedAt != nil && rec.WriteQuarantineReleasedAt == nil:
+		return fmt.Sprintf("the write quarantine was not released after member %s rejoined", rec.TargetPod.Pod)
+	case rec.closedByQuarantine() && rec.releasedBeforeUncordon() != nil:
+		return fmt.Sprintf("the write quarantine was released at %s, before the node was uncordoned, while "+
+			"member %s could not answer", rec.releasedBeforeUncordon().Format(time.RFC3339), rec.TargetPod.Pod)
+	}
+	return ""
+}
+
+// s15WritesBroken names how the managed write path broke S15's expectation
+// while the member was missing, or "": writes through new connections must
+// have gone on or, for drain-slave-node, a write quarantine for the
+// unverified member must have closed the read-write path. A quarantine for
+// any other reason breaks it either way.
+func s15WritesBroken(rec *s15Record) string {
+	switch {
+	case rec.otherQuarantineReason() != "":
+		return fmt.Sprintf("a write quarantine with reason %s was recorded, not only because the drained "+
+			"member could not be verified", rec.otherQuarantineReason())
+	case rec.closedByQuarantine():
+		return ""
+	case rec.Variant == FaultDrainSlaveNode && rec.WriteQuarantinedAt != nil:
+		// A quarantine that never closed the read-write path is not taken as
+		// the writes-continued path either, even when a write through a new
+		// connection was acknowledged: the evidence cannot show which path
+		// the run took.
+		return fmt.Sprintf("the write quarantine was recorded, but %s-rw was never seen without an endpoint "+
+			"while %s was missing", haClusterName, rec.TargetPod.Pod)
+	case rec.SQLContinuedAt != nil:
+		return ""
+	}
+	return fmt.Sprintf("no write through a new connection to %s-rw was acknowledged while %s was missing",
+		haClusterName, rec.TargetPod.Pod)
 }
 
 // judgeS15 judges what an S15 run recorded once its steps ended. A
@@ -1480,6 +1725,12 @@ func judgeS15(rec *s15Record, clients *clientAnswers, limits s15Limits) s15Verdi
 	case s15HistoryProblem(rec.OpenConnection) != "":
 		v.Result, v.Reason = evidence.Blocked, s15HistoryProblem(rec.OpenConnection)
 		return v
+	case rec.closedByQuarantine() && rec.replacedUnseen() != nil:
+		v.Result = evidence.Blocked
+		v.Reason = fmt.Sprintf("a write quarantine was replaced by a new generation between two reads (first seen "+
+			"at %s), so when the earlier one was released and whether %s-rw stayed closed until the uncordon "+
+			"is not known", rec.replacedUnseen().Format(time.RFC3339), haClusterName)
+		return v
 	}
 	if clients == nil {
 		bounds[0].Unmeasured, bounds[2].Unmeasured = true, true
@@ -1494,7 +1745,13 @@ func judgeS15(rec *s15Record, clients *clientAnswers, limits s15Limits) s15Verdi
 	}
 	judged := faults.Judge(bounds...)
 	v.Result, v.Reason = judged.Result, judged.Reason
-	if v.Result == evidence.Pass {
+	if v.Result == evidence.Pass && rec.closedByQuarantine() {
+		v.Reason = fmt.Sprintf("the drain of node %s evicted %s alone, the PodDisruptionBudget refused %s, the "+
+			"replacement stayed Pending behind its volume, the write quarantine closed %s-rw because the member "+
+			"could not be verified and no write was acknowledged after it closed, the member rejoined after the "+
+			"uncordon with master %s, the quarantine was released and the clients recovered",
+			rec.TargetNode, rec.TargetPod.Pod, rec.SecondMember, haClusterName, rec.FinalMaster)
+	} else if v.Result == evidence.Pass {
 		v.Reason = fmt.Sprintf("the drain of node %s evicted %s alone, the PodDisruptionBudget refused %s, the "+
 			"replacement stayed Pending behind its volume, the cluster reported it degraded, writes through new "+
 			"connections went on, the member rejoined after the uncordon with master %s, and the clients recovered",
@@ -1520,6 +1777,9 @@ func s15Missing(rec *s15Record) string {
 		return "no promotion was seen"
 	case rec.SecondEviction == "" || rec.SecondEviction == evictionThrottled:
 		return "the second eviction was not answered"
+	case rec.SQLContinuedAt == nil && rec.Variant == FaultDrainSlaveNode:
+		return "no write through a new connection was acknowledged and the read-write path was not seen " +
+			"closed by a write quarantine"
 	case rec.SQLContinuedAt == nil:
 		return "no write through a new connection was acknowledged"
 	}
@@ -1681,10 +1941,35 @@ func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.
 	if h.rec.Client != nil {
 		clientFaultAt = faultAt.Add(time.Duration(rec.ClockOffsets[h.rec.Client.Node] * float64(time.Second)))
 	}
-	h.readOpenConnection(ctx, rec, clientFaultAt)
+	openEvents := h.readOpenConnection(ctx, rec, clientFaultAt)
 	answers, err := h.collectBackgroundClients(ctx, s15Clients, clientFaultAt)
 	if err != nil {
 		return end(evidence.Fail, "collect the clients: %v", err)
+	}
+	if rec.closedByQuarantine() && rec.UncordonedAt != nil {
+		// The quarantine refuses writes by design until the member returns,
+		// so the clients' recovery is measured from the uncordon, the end of
+		// the planned outage, not from the eviction.
+		answers.recover(s15Clients, rec.UncordonedAt.Add(clientFaultAt.Sub(faultAt)))
+	}
+	if closed := rec.ReadWriteClosedAt; closed != nil {
+		offset := clientFaultAt.Sub(faultAt)
+		var released *time.Time
+		if r := rec.WriteQuarantineReleasedAt; r != nil {
+			at := r.Add(offset)
+			released = &at
+		}
+		// The client that holds one connection open is checked too: an empty
+		// EndpointSlice does not by itself end the Broker sessions already
+		// open, so an acknowledgement on that connection while the path is
+		// closed is the same never-event.
+		events := maps.Clone(answers.events)
+		if events == nil {
+			events = map[string][]workload.Event{}
+		}
+		events[s15OpenClient] = openEvents
+		rec.ClientsAcknowledgedAfterClosure = acknowledgedWhileClosed(events,
+			append(slices.Clone(s15Clients), s15OpenClient), closed.Add(offset), released)
 	}
 	rec.ClientsRead = true
 	*clients = &answers
@@ -1739,13 +2024,13 @@ func s15OnlyOpenClientRows(report *workload.Report) bool {
 // where it would break the data rules for every client. The bytes read are
 // kept whenever the history is not complete. The client's connection
 // diagnostics are kept as optional evidence.
-func (h *haRun) readOpenConnection(ctx context.Context, rec *s15Record, faultAt time.Time) {
+func (h *haRun) readOpenConnection(ctx context.Context, rec *s15Record, faultAt time.Time) []workload.Event {
 	o := &s15OpenConnection{}
 	rec.OpenConnection = o
 	raw, err := h.clientRun(ctx, "cat /tmp/"+s15OpenClient+".jsonl")
 	if err != nil {
 		o.ReadError = err.Error()
-		return
+		return nil
 	}
 	text := raw[:strings.LastIndex(raw, "\n")+1]
 	events, err := workload.ReadEvents(strings.NewReader(text))
@@ -1796,6 +2081,7 @@ func (h *haRun) readOpenConnection(ctx context.Context, rec *s15Record, faultAt 
 			o.Diagnostics = file
 		}
 	}
+	return events
 }
 
 // endS15Clients stops the clients that S15 started when it did not, and
