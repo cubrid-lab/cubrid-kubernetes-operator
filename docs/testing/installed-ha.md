@@ -1027,13 +1027,19 @@ select the same runs.
      cannot answer, so the Operator names the member unverified and closes
      `-rw` (ADR-0005 section 8, #1220). The run records the first quarantine
      the cluster's status shows (`writeQuarantinedAt`,
-     `writeQuarantineReason`), every quarantine and change of its reason with
-     when it started and ended (`writeQuarantines`), and when `<cluster>-rw`
+     `writeQuarantineReason`), every quarantine generation and change of its
+     reason with when it started and ended and how (`writeQuarantines`:
+     released, reason changed, or replaced by a new generation between two
+     reads), and when `<cluster>-rw`
      then has no endpoint (`readWriteClosedAt`), and goes on probing. A
      quarantine seen again after a release clears `writeQuarantineReleasedAt`.
      Any recorded quarantine whose reason is not
      `WriteQuarantinedMemberUnverified` fails S15, and so does a release
-     before the node is uncordoned, while the member still cannot answer. A
+     before the node is uncordoned, while the member still cannot answer; a
+     generation first seen replaced before the uncordon counts as such a
+     release. A generation replaced between two reads after the uncordon
+     blocks S15 on the closed path, because the release between those reads
+     was not seen. A
      probe that started after the closure and was acknowledged before the
      release is the never-event `acknowledgedAfterClosure`; an operation of
      the reconnecting clients `s15r1` and `s15r2`, or of the client `s15open`
