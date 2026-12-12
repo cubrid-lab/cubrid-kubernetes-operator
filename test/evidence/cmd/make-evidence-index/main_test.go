@@ -219,3 +219,67 @@ func TestBuildMarksAnUnreadableFileUnavailable(t *testing.T) {
 	}
 	t.Fatal("missing file left out of the index")
 }
+
+// The verifier accepts an indexed file only when its path is local to the
+// bundle and already clean. An evidence path in a summary that leaves the bundle
+// directory, or is not in clean form, must therefore be refused here, instead
+// of reading and hashing a file from outside the bundle into the index.
+func TestBuildRefusesAnEvidencePathThatIsNotLocalAndClean(t *testing.T) {
+	for _, path := range []string{"../outside.txt", "S00/../S00/evidence.txt", "./S00/evidence.txt", "/etc/hostname"} {
+		t.Run(path, func(t *testing.T) {
+			root := t.TempDir()
+			dir := writeBundle(t, root, runA, evidence.Pass)
+			if err := os.WriteFile(filepath.Join(root, "outside.txt"), []byte("not part of the bundle\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			summary := filepath.Join(dir, "summary.json")
+			data, err := os.ReadFile(summary)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := strings.Replace(string(data), `"S00/evidence.txt"`, `"`+path+`"`, 1)
+			if changed == string(data) {
+				t.Fatal("the summary does not list the evidence file this test replaces")
+			}
+			if err := os.WriteFile(summary, []byte(changed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			sources := writeSources(t, t.TempDir(), map[string]string{runA: testSource})
+			got, err := build(root, sources, testCandidate)
+			if err == nil || !strings.Contains(err.Error(), "not a clean path inside the bundle") {
+				t.Fatalf("build with evidence path %q = (%d runs, %v), want a refusal naming the path", path, len(got.Runs), err)
+			}
+		})
+	}
+}
+
+func TestBuildMarksEvidenceOutsideTheOpenedBundleUnavailable(t *testing.T) {
+	root := t.TempDir()
+	dir := writeBundle(t, root, runA, evidence.Pass)
+	source := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(source, []byte("not included in the bundle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const rel = "S00/evidence.txt"
+	target := filepath.Join(dir, rel)
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(source, target); err != nil {
+		t.Fatal(err)
+	}
+	sources := writeSources(t, t.TempDir(), map[string]string{runA: testSource})
+	got, err := build(root, sources, testCandidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range got.Runs[0].Files {
+		if f.Path == rel {
+			if f.State != "unavailable" || f.SHA256 != evidence.Unknown || f.Reason == "" {
+				t.Fatalf("evidence outside the bundle indexed as %+v", f)
+			}
+			return
+		}
+	}
+	t.Fatal("unavailable evidence was omitted from the index")
+}

@@ -218,13 +218,25 @@ func indexRun(dir, source string) (run, error) {
 		out.Scenarios = append(out.Scenarios, scenario{ID: sc.ID, Key: result.Key, Variant: sc.Variant,
 			Recorded: sc.Result, Judged: result.Judged, Evidence: ev})
 		for _, path := range ev {
+			// The verifier accepts an indexed path only when it is local to the
+			// bundle and already clean, so refuse any other path here rather than
+			// hash a file from outside the bundle into the index.
+			if !filepath.IsLocal(path) || filepath.Clean(path) != path {
+				return run{}, fmt.Errorf("scenario %s lists the evidence file %q, which is not a clean path inside the bundle",
+					sc.ID, path)
+			}
 			if !slices.Contains(paths, path) {
 				paths = append(paths, path)
 			}
 		}
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return run{}, fmt.Errorf("open evidence bundle: %w", err)
+	}
+	defer func() { _ = root.Close() }()
 	for _, path := range paths {
-		data, err := os.ReadFile(filepath.Join(dir, path))
+		data, err := root.ReadFile(path)
 		if err != nil {
 			out.Files = append(out.Files, indexedFile{Path: path, SHA256: "unknown", State: "unavailable",
 				Reason: "could not be read when the index was made: " + err.Error()})
