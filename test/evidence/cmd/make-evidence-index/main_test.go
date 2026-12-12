@@ -149,6 +149,43 @@ func TestBuildRefusesASourceWithoutItsBundle(t *testing.T) {
 	}
 }
 
+func TestBuildRefusesASourceThatNamesARegularFile(t *testing.T) {
+	root := t.TempDir()
+	writeBundle(t, root, runA, evidence.Pass)
+	if err := os.WriteFile(filepath.Join(root, "run-fail"), []byte("not a bundle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sources := writeSources(t, t.TempDir(), map[string]string{runA: testSource, "run-fail": testSource})
+	if _, err := build(root, sources, testCandidate); err == nil || !strings.Contains(err.Error(), "run-fail") {
+		t.Fatalf("build with a source for a regular file = %v, want a refusal naming it", err)
+	}
+}
+
+func TestBuildRefusesASourceThatOnlyAliasesABundle(t *testing.T) {
+	root := t.TempDir()
+	writeBundle(t, root, runA, evidence.Pass)
+	sources := writeSources(t, t.TempDir(), map[string]string{runA: testSource, runA + "/.": testSource})
+	if _, err := build(root, sources, testCandidate); err == nil || !strings.Contains(err.Error(), runA+"/.") {
+		t.Fatalf("build with an aliased source key = %v, want a refusal naming it", err)
+	}
+}
+
+func TestBuildIgnoresARegularFileThatNoSourceNames(t *testing.T) {
+	root := t.TempDir()
+	writeBundle(t, root, runA, evidence.Pass)
+	if err := os.WriteFile(filepath.Join(root, "README.txt"), []byte("notes\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sources := writeSources(t, t.TempDir(), map[string]string{runA: testSource})
+	out, err := build(root, sources, testCandidate)
+	if err != nil {
+		t.Fatalf("build beside an unrelated regular file: %v", err)
+	}
+	if len(out.Runs) != 1 || out.Runs[0].ID != runA {
+		t.Fatalf("indexed runs = %+v, want only %s", out.Runs, runA)
+	}
+}
+
 func TestBuildRefusesADirectoryNamedAfterAnotherRun(t *testing.T) {
 	root := t.TempDir()
 	dir := writeBundle(t, root, runA, evidence.Pass)
