@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -1081,7 +1082,7 @@ func (h *haRun) whileDrained(ctx context.Context, rec *s15Record) (bool, error) 
 // names it unverified and closes the managed path until it returns (#1220);
 // the contract accepts that outcome in place of writes going on.
 func (rec *s15Record) closedByQuarantine() bool {
-	return rec.Variant == FaultDrainSlaveNode && rec.SQLContinuedAt == nil && rec.ReadWriteClosedAt != nil
+	return rec.Variant == FaultDrainSlaveNode && rec.ReadWriteClosedAt != nil
 }
 
 // observeQuarantine records the write quarantine the cluster's status shows
@@ -1635,12 +1636,17 @@ func s15WritesBroken(rec *s15Record) string {
 	case rec.otherQuarantineReason() != "":
 		return fmt.Sprintf("a write quarantine with reason %s was recorded, not only because the drained "+
 			"member could not be verified", rec.otherQuarantineReason())
-	case rec.SQLContinuedAt != nil || rec.closedByQuarantine():
+	case rec.closedByQuarantine():
 		return ""
 	case rec.Variant == FaultDrainSlaveNode && rec.WriteQuarantinedAt != nil:
-		return fmt.Sprintf("the write quarantine was recorded, but %s-rw was not seen without an endpoint and "+
-			"no write through a new connection was acknowledged while %s was missing", haClusterName,
-			rec.TargetPod.Pod)
+		// A quarantine that never closed the read-write path is not taken as
+		// the writes-continued path either, even when a write through a new
+		// connection was acknowledged: the evidence cannot show which path
+		// the run took.
+		return fmt.Sprintf("the write quarantine was recorded, but %s-rw was never seen without an endpoint "+
+			"while %s was missing", haClusterName, rec.TargetPod.Pod)
+	case rec.SQLContinuedAt != nil:
+		return ""
 	}
 	return fmt.Sprintf("no write through a new connection to %s-rw was acknowledged while %s was missing",
 		haClusterName, rec.TargetPod.Pod)
@@ -1896,7 +1902,7 @@ func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.
 	if h.rec.Client != nil {
 		clientFaultAt = faultAt.Add(time.Duration(rec.ClockOffsets[h.rec.Client.Node] * float64(time.Second)))
 	}
-	h.readOpenConnection(ctx, rec, clientFaultAt)
+	openEvents := h.readOpenConnection(ctx, rec, clientFaultAt)
 	answers, err := h.collectBackgroundClients(ctx, s15Clients, clientFaultAt)
 	if err != nil {
 		return end(evidence.Fail, "collect the clients: %v", err)
@@ -1914,8 +1920,17 @@ func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.
 			at := r.Add(offset)
 			released = &at
 		}
-		rec.ClientsAcknowledgedAfterClosure = acknowledgedWhileClosed(answers.events, s15Clients,
-			closed.Add(offset), released)
+		// The client that holds one connection open is checked too: an empty
+		// EndpointSlice does not by itself end the Broker sessions already
+		// open, so an acknowledgement on that connection while the path is
+		// closed is the same never-event.
+		events := maps.Clone(answers.events)
+		if events == nil {
+			events = map[string][]workload.Event{}
+		}
+		events[s15OpenClient] = openEvents
+		rec.ClientsAcknowledgedAfterClosure = acknowledgedWhileClosed(events,
+			append(slices.Clone(s15Clients), s15OpenClient), closed.Add(offset), released)
 	}
 	rec.ClientsRead = true
 	*clients = &answers
@@ -1970,13 +1985,13 @@ func s15OnlyOpenClientRows(report *workload.Report) bool {
 // where it would break the data rules for every client. The bytes read are
 // kept whenever the history is not complete. The client's connection
 // diagnostics are kept as optional evidence.
-func (h *haRun) readOpenConnection(ctx context.Context, rec *s15Record, faultAt time.Time) {
+func (h *haRun) readOpenConnection(ctx context.Context, rec *s15Record, faultAt time.Time) []workload.Event {
 	o := &s15OpenConnection{}
 	rec.OpenConnection = o
 	raw, err := h.clientRun(ctx, "cat /tmp/"+s15OpenClient+".jsonl")
 	if err != nil {
 		o.ReadError = err.Error()
-		return
+		return nil
 	}
 	text := raw[:strings.LastIndex(raw, "\n")+1]
 	events, err := workload.ReadEvents(strings.NewReader(text))
@@ -2027,6 +2042,7 @@ func (h *haRun) readOpenConnection(ctx context.Context, rec *s15Record, faultAt 
 			o.Diagnostics = file
 		}
 	}
+	return events
 }
 
 // endS15Clients stops the clients that S15 started when it did not, and

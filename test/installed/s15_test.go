@@ -319,6 +319,24 @@ func TestJudgeS15(t *testing.T) {
 				return c
 			},
 			want: evidence.Fail, reason: "without an endpoint"},
+		"write acknowledged early, then a write quarantine never seen closing the read-write path": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				continued := r.CordonedAt.Add(20 * time.Second) // before the quarantine at +30 s
+				quarantineS15(r)
+				r.SQLContinuedAt, r.ReadWriteClosedAt = &continued, nil
+				return c
+			},
+			want: evidence.Fail, reason: "without an endpoint"},
+		"write acknowledged early, then the quarantine closed the path and was released before the uncordon": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				continued := r.CordonedAt.Add(20 * time.Second) // before the quarantine at +30 s
+				quarantineS15(r)
+				early := r.CordonedAt.Add(40 * time.Second)
+				r.SQLContinuedAt = &continued
+				r.WriteQuarantineReleasedAt, r.WriteQuarantines[0].Until = &early, &early
+				return c
+			},
+			want: evidence.Fail, reason: "uncordoned, while member"},
 		"write quarantine not released after the member rejoined": {
 			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
 				quarantineS15(r)

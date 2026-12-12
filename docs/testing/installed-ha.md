@@ -1036,12 +1036,16 @@ select the same runs.
      before the node is uncordoned, while the member still cannot answer. A
      probe that started after the closure and was acknowledged before the
      release is the never-event `acknowledgedAfterClosure`; an operation of
-     the reconnecting clients `s15r1` and `s15r2` that started after the
-     closure and was acknowledged before the release, on the clients' clock,
-     is the same never-event (`clientsAcknowledgedAfterClosure`). Either fails
-     S15. A write acknowledged after the quarantine started but before `-rw`
-     was seen without an endpoint makes the run take the writes-continued
-     path, and the record shows both times.
+     the reconnecting clients `s15r1` and `s15r2`, or of the client `s15open`
+     on the connection it holds open, that started after the closure and was
+     acknowledged before the release, on the clients' clock, is the same
+     never-event (`clientsAcknowledgedAfterClosure`): an empty EndpointSlice
+     alone does not show that the Broker sessions already open ended. Either
+     fails S15. Once `-rw` was seen without an endpoint the run takes this
+     closed path even if a write through a new connection was acknowledged
+     before the closure. A quarantine recorded while `-rw` was never seen
+     without an endpoint fails S15, even when writes through new connections
+     went on, because the record cannot show which path the run took.
 
    A budget that refused the member's eviction while every member was ready
    fails S15: ADR-0012 allows one.
