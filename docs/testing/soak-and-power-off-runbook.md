@@ -667,7 +667,7 @@ quarantine closed them for the drain instead
 [analysis](../reviews/vm-lab-failure-analysis-2026-12-11.md)). On 2026-12-12
 UTC the maintainer chose to keep the write-quarantine rule, to amend the
 expectation in draft PR #1231, and to accept the three failed runs as a known
-issue of v0.1.0. That decision is to be recorded on #126 before publishing.
+issue of v0.1.0 ([disposition on #126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7644359115)).
 
 **Do not rerun this variant on `ae43ed43` with either harness.**
 
