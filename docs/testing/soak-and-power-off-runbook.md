@@ -657,6 +657,42 @@ not a member's own size, so use the `du` table for member sizes.
 
 ---
 
+## (c) Slave-node drain with no spare node: no rerun on this candidate
+
+The three runs of the node drain scenario for a slave with no spare node
+(S15, `drain-slave-node`) on 2026-12-10 UTC failed by the expectation in force
+at `ae43ed43`: writes through `-rw` were expected to continue, and the write
+quarantine closed them for the drain instead
+([#126 results](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7580506307),
+[analysis](../reviews/vm-lab-failure-analysis-2026-12-11.md)). On 2026-12-12
+UTC the maintainer chose to keep the write-quarantine rule, to amend the
+expectation in draft PR #1231, and to accept the three failed runs as a known
+issue of v0.1.0. That decision is to be recorded on #126 before publishing.
+
+**Do not rerun this variant on `ae43ed43` with either harness.**
+
+- **With the candidate's own harness:** it still applies the old expectation,
+  so a run judges the same quarantine as a failure again. Rerunning until a
+  pass is against the repository rules, and a new failure adds nothing.
+- **With the harness of #1231:** it is built from a later commit. The
+  candidate verifier refuses a VM-lab record whose `harnessBuild.revision`
+  is not the candidate's commit (section 0.2, and
+  [release-candidate review](release-candidate-review.md)), and every
+  attempt on the candidate must be indexed (scenario contract, "Every attempt
+  is indexed"). Such a run could not count, and its refused record would be
+  one more No-Go input for the candidate.
+
+The three runs keep their `fail` records in the release evidence index, and
+the release decision for `ae43ed43` names them with the maintainer's
+disposition. Lab time goes to the power-off runs (section (b)) and the soak
+(section (a)).
+
+**On the next candidate**, after #1231 is merged: run both variants with the
+harness built at that candidate's commit. Record the first runs that take the
+quarantine path without `-failover-limit`, as baselines for recovery measured
+from the uncordon (`failoverFrom: uncordon`), before a judged run with a
+limit counts (scenario contract, S15).
+
 ## 5. What this runbook could not confirm
 
 1. **The VM power commands.** The script `scripts/vm-power-node.py` with
