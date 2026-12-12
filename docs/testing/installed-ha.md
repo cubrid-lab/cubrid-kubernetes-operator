@@ -881,7 +881,8 @@ and each of the three workers runs one member, so the evicted member has
 nowhere else to run. That is the contract's `no-spare-node` case, and the
 lane judges each variant by its expectations: the member's replacement stays
 `Pending`, the cluster reports that it is degraded, and SQL goes on through
-the remaining members. `drain-master-node` must also end as S03 `graceful`
+the remaining members. For `drain-slave-node` the write quarantine may close
+`-rw` instead, as step 5 describes. `drain-master-node` must also end as S03 `graceful`
 does, in what the lane checks: CUBRID promotes a slave, the master does not
 change a second time, no two members report themselves active masters in two
 consecutive sweeps, and no member other than the drained one is replaced or
@@ -1021,6 +1022,16 @@ select the same runs.
      one operation, client `s15n1`, `s15n2` and so on) must be acknowledged:
      SQL goes on through the remaining members. Each such write is recorded
      under `newConnectionProbes` and its lines go into `LAB01/history.jsonl`.
+   - for `drain-slave-node` only, the read-write path closed by the write
+     quarantine meets this expectation instead. The Pending replacement
+     cannot answer, so the Operator names the member unverified and closes
+     `-rw` (ADR-0005 section 8, #1220). The run records the first quarantine
+     the cluster's status shows (`writeQuarantinedAt`,
+     `writeQuarantineReason`) and when `<cluster>-rw` then has no endpoint
+     (`readWriteClosedAt`), and goes on probing. A quarantine whose reason is
+     not `WriteQuarantinedMemberUnverified` fails S15. A probe that started
+     after the closure and was acknowledged before the release is the
+     never-event `acknowledgedAfterClosure` and fails S15.
 
    A budget that refused the member's eviction while every member was ready
    fails S15: ADR-0012 allows one.
@@ -1033,7 +1044,9 @@ select the same runs.
    a cluster still converging, and fail S15 without waiting out the ten
    minutes. Every member other than the drained one must still be the
    same Pod with the same database container: one replaced or restarted is a
-   never-event (`otherMembersChanged`), as in S03.
+   never-event (`otherMembersChanged`), as in S03. When a write quarantine
+   was seen, the cluster's status must show it released by then
+   (`writeQuarantineReleasedAt`); otherwise S15 fails.
 7. The clients go on for `-stable-period`, then stop. Each reconnecting client
    must be acknowledged again without interruption for at least the stable
    period. What happened to the connection `s15open` held is recorded, not
@@ -1061,7 +1074,7 @@ by its limits with the rules of `faults.Judge`, as every scenario is:
 | Limit | Flag | Measured |
 |---|---|---|
 | `drain_limit` | `-drain-limit` (default `0`, unset) | `drainWithin`: from the cordon until the member's Pod and the run's Broker Pods left the node |
-| `failover_limit` | `-failover-limit` (unset unless given: its default of 30 seconds is the Kind value and is not used for S15) | `failoverWithin`: from the member's eviction request until the slower reconnecting client was acknowledged again without interruption, on the client's clock |
+| `failover_limit` | `-failover-limit` (unset unless given: its default of 30 seconds is the Kind value and is not used for S15) | `failoverWithin`: from the member's eviction request until the slower reconnecting client was acknowledged again without interruption, on the client's clock. When the write quarantine closed `-rw` during `drain-slave-node`, from the uncordon instead (`failoverFrom`: `uncordon`, otherwise `member eviction`) |
 | `stable_period` | `-stable-period` (default 30 seconds) | `shortestStableFor` |
 
 The contract records the VM-lab values for this lane, set from six baseline runs:
@@ -1077,6 +1090,9 @@ limit from a single run to obtain a pass; the contract's
 Other measurements, from the member's eviction request unless named:
 `podDeletedWithin`, `pendingWithin`, `degradedWithin`, `sqlContinuedWithin`,
 `promotedWithin` (`drain-master-node`), `rejoinWithin` (from the uncordon),
+`writeQuarantinedWithin`, `readWriteClosedWithin`,
+`writeQuarantineReleasedWithin` (from the uncordon), `writeQuarantineReason`,
+`failoverFrom`,
 `secondEvictionOutcome`, `finalMaster`, `openConnection` and
 `operationsNotAcknowledged`. A time that was not seen is `unknown`.
 

@@ -3995,8 +3995,26 @@ sequenceDiagram
   unavailable; draining the master's node ends as S03 `graceful`; with no
   spare node the Pod stays `Pending`, the cluster reports that it is degraded,
   and SQL continues on the remaining members.
+- **Slave drain with no spare node (2026-12-12 maintainer decision):** the
+  replacement of a drained slave that cannot be scheduled never answers, so
+  [ADR-0005](../adr/0005-failover-split-brain.md) section 8 names it
+  unverified and the write quarantine closes the managed `-rw` path until the
+  member returns ([#1220](https://github.com/cubrid-lab/cubrid-kubernetes-operator/pull/1220)).
+  For `drain-slave-node` either outcome meets the expectation: writes through
+  new `-rw` connections go on, or a `WriteQuarantinedMemberUnverified`
+  quarantine closes `-rw` (no endpoint) while the member is missing, no write
+  is acknowledged after the closure, the quarantine is released after the
+  member rejoined, and the clients recover. On the closed path the clients'
+  recovery is measured from the uncordon. The 1-minute VM-lab
+  `failover_limit` was set from runs measured from the eviction; it has no
+  baseline from the uncordon yet, so record the first runs of the closed path
+  as baselines (no `-failover-limit`) before a judged run counts. A quarantine with any other reason
+  fails the run. This is a disclosed limitation of v0.1.0: maintenance of a
+  slave's node with no spare node stops writes through the managed path.
+  `drain-master-node` keeps the expectation above.
 - **Must never happen:** two members evicted at once; an `acknowledged`
-  operation missing.
+  operation missing; a write through a new connection acknowledged after a
+  write quarantine closed `-rw` and before it was released.
 - **Data check:** all data rules on all members that are running.
 - **Limits:** `failover_limit`, `drain_limit`.
 - **VM-lab lane:** the installed HA command runs `drain-slave-node` and

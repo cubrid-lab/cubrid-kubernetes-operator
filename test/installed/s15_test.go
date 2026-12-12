@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	databasev1alpha1 "github.com/cubrid-lab/cubrid-kubernetes-operator/api/v1alpha1"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/faults"
 )
@@ -117,6 +118,22 @@ func passingS15Record(variant string) *s15Record {
 	// own: a run that cannot show it does not pass.
 	rec.OpenConnection = &s15OpenConnection{Acknowledged: 40, OpenAtEnd: true}
 	return rec
+}
+
+// quarantineS15 turns a passing record into a drain in which no write
+// through a new connection was acknowledged because the write quarantine
+// closed the read-write path while the member was missing, and released it
+// after the member rejoined.
+func quarantineS15(rec *s15Record) {
+	at := func(d *time.Time, s int) *time.Time {
+		v := d.Add(time.Duration(s) * time.Second)
+		return &v
+	}
+	rec.WriteQuarantinedAt = at(rec.CordonedAt, 30)
+	rec.WriteQuarantineReason = string(databasev1alpha1.WriteQuarantinedMemberUnverified)
+	rec.ReadWriteClosedAt = at(rec.CordonedAt, 33)
+	rec.WriteQuarantineReleasedAt = at(rec.CordonedAt, 190)
+	rec.SQLContinuedAt = nil
 }
 
 func passingS15Clients() *clientAnswers {
@@ -264,6 +281,61 @@ func TestJudgeS15(t *testing.T) {
 				return c
 			},
 			want: evidence.Fail, reason: "never seen Pending"},
+		// With no spare node the replacement stays Pending and cannot answer,
+		// so the write quarantine closes the managed write path until the
+		// member returns (ADR-0005, #1220). For drain-slave-node the contract
+		// accepts that in place of writes going on, if no write is
+		// acknowledged after the closure and the quarantine is released after
+		// the member rejoined.
+		"slave node drained with the read-write path closed by the write quarantine": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				return c
+			},
+			want: evidence.Pass, reason: "write quarantine closed"},
+		"write quarantine for another reason during a slave drain": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				r.WriteQuarantineReason = string(databasev1alpha1.WriteQuarantinedMultipleMasters)
+				return c
+			},
+			want: evidence.Fail, reason: "WriteQuarantinedMultipleMasters"},
+		"write quarantine for another reason while writes went on": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				t := r.SQLContinuedAt.Add(time.Minute)
+				r.WriteQuarantinedAt = &t
+				r.WriteQuarantineReason = string(databasev1alpha1.WriteQuarantinedMultipleMasters)
+				return c
+			},
+			want: evidence.Fail, reason: "WriteQuarantinedMultipleMasters"},
+		"write quarantine recorded but the read-write path never seen closed": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				r.ReadWriteClosedAt = nil
+				return c
+			},
+			want: evidence.Fail, reason: "without an endpoint"},
+		"write quarantine not released after the member rejoined": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				r.WriteQuarantineReleasedAt = nil
+				return c
+			},
+			want: evidence.Fail, reason: "not released"},
+		"write acknowledged after the write quarantine closed the read-write path": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				r.AcknowledgedAfterClosure = []string{"s15n3"}
+				return c
+			},
+			want: evidence.Fail, reason: "acknowledged after the write quarantine"},
+		"master node drained with the read-write path closed and no write acknowledged": {
+			variant: FaultDrainMasterNode,
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				return c
+			},
+			want: evidence.Fail, reason: "new connection"},
 		"connection diagnostics not kept": {
 			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
 				r.OpenConnection.Diagnostics = ""
@@ -367,6 +439,42 @@ func s15DrainRecord() *s15Record {
 // of another namespace, or of another release in the run's namespace, is
 // refused before the API is asked, and recorded as an attempt that must fail
 // the result.
+func TestS15QuarantineSeenRecordsTheFirstQuarantineAndItsRelease(t *testing.T) {
+	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	rec := &s15Record{}
+	rec.quarantineSeen(nil, t0)
+	if rec.WriteQuarantinedAt != nil || rec.WriteQuarantineReleasedAt != nil {
+		t.Fatalf("no quarantine seen yet, got %+v", rec)
+	}
+	q := &databasev1alpha1.WriteQuarantine{Reason: databasev1alpha1.WriteQuarantinedMemberUnverified}
+	rec.quarantineSeen(q, t0.Add(time.Second))
+	rec.quarantineSeen(&databasev1alpha1.WriteQuarantine{Reason: databasev1alpha1.WriteQuarantinedMasterChanged},
+		t0.Add(2*time.Second))
+	if !rec.WriteQuarantinedAt.Equal(t0.Add(time.Second)) ||
+		rec.WriteQuarantineReason != string(databasev1alpha1.WriteQuarantinedMemberUnverified) {
+		t.Fatalf("first quarantine = %v %q, want the first one seen", rec.WriteQuarantinedAt, rec.WriteQuarantineReason)
+	}
+	rec.quarantineSeen(nil, t0.Add(3*time.Second))
+	rec.quarantineSeen(nil, t0.Add(4*time.Second))
+	if rec.WriteQuarantineReleasedAt == nil || !rec.WriteQuarantineReleasedAt.Equal(t0.Add(3*time.Second)) {
+		t.Fatalf("release = %v, want the first read without a quarantine", rec.WriteQuarantineReleasedAt)
+	}
+}
+
+func TestJudgeS15MeasuresRecoveryFromTheUncordonWhenTheQuarantineClosedWrites(t *testing.T) {
+	rec := passingS15Record(FaultDrainSlaveNode)
+	quarantineS15(rec)
+	v := judgeS15(rec, passingS15Clients(), testS15Limits)
+	if v.Measurements["failoverFrom"] != s15FailoverFromUncordon || v.Measurements["readWriteClosedWithin"] != "32s" ||
+		v.Measurements["writeQuarantineReleasedWithin"] != "1m30s" {
+		t.Fatalf("measurements = %v", v.Measurements)
+	}
+	v = judgeS15(passingS15Record(FaultDrainSlaveNode), passingS15Clients(), testS15Limits)
+	if v.Measurements["failoverFrom"] != s15FailoverFromEviction {
+		t.Fatalf("failoverFrom = %v, want the member eviction when writes went on", v.Measurements["failoverFrom"])
+	}
+}
+
 func TestS15EvictsOnlyItsOwnPods(t *testing.T) {
 	lab := &s15Lab{}
 	own := s15Pod("cubrid-lab-ha", testDrainTarget, testDrainNode)
