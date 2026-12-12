@@ -146,6 +146,7 @@ func build(runRoot, sourcesPath string, cand candidate) (index, error) {
 	}
 	out := index{Version: "2", CreatedAt: time.Now().UTC().Truncate(time.Second), Candidate: cand}
 	var problems []error
+	bundleDirs := map[string]bool{} // directory names, matched exactly against the source keys
 	for _, entry := range entries {
 		if entry.Type().IsRegular() {
 			continue // the verifier also ignores regular files beside the bundles
@@ -154,6 +155,7 @@ func build(runRoot, sourcesPath string, cand candidate) (index, error) {
 			problems = append(problems, fmt.Errorf("%s is neither a bundle directory nor a regular file", entry.Name()))
 			continue
 		}
+		bundleDirs[entry.Name()] = true
 		dir := filepath.Join(runRoot, entry.Name())
 		source, ok := sources[entry.Name()]
 		if !ok {
@@ -172,8 +174,16 @@ func build(runRoot, sourcesPath string, cand candidate) (index, error) {
 		}
 		out.Runs = append(out.Runs, r)
 	}
+	// Every source key must name a bundle directory exactly. A path check alone
+	// would accept a regular file or an alias such as "run-a/." and silently
+	// drop that attempt from the index.
+	ids := make([]string, 0, len(sources))
 	for id := range sources {
-		if _, err := os.Stat(filepath.Join(runRoot, id)); err != nil {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		if !bundleDirs[id] {
 			problems = append(problems, fmt.Errorf("source given for %s, but no bundle directory has that name", id))
 		}
 	}
