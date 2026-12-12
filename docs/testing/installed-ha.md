@@ -1027,11 +1027,21 @@ select the same runs.
      cannot answer, so the Operator names the member unverified and closes
      `-rw` (ADR-0005 section 8, #1220). The run records the first quarantine
      the cluster's status shows (`writeQuarantinedAt`,
-     `writeQuarantineReason`) and when `<cluster>-rw` then has no endpoint
-     (`readWriteClosedAt`), and goes on probing. A quarantine whose reason is
-     not `WriteQuarantinedMemberUnverified` fails S15. A probe that started
-     after the closure and was acknowledged before the release is the
-     never-event `acknowledgedAfterClosure` and fails S15.
+     `writeQuarantineReason`), every quarantine and change of its reason with
+     when it started and ended (`writeQuarantines`), and when `<cluster>-rw`
+     then has no endpoint (`readWriteClosedAt`), and goes on probing. A
+     quarantine seen again after a release clears `writeQuarantineReleasedAt`.
+     Any recorded quarantine whose reason is not
+     `WriteQuarantinedMemberUnverified` fails S15, and so does a release
+     before the node is uncordoned, while the member still cannot answer. A
+     probe that started after the closure and was acknowledged before the
+     release is the never-event `acknowledgedAfterClosure`; an operation of
+     the reconnecting clients `s15r1` and `s15r2` that started after the
+     closure and was acknowledged before the release, on the clients' clock,
+     is the same never-event (`clientsAcknowledgedAfterClosure`). Either fails
+     S15. A write acknowledged after the quarantine started but before `-rw`
+     was seen without an endpoint makes the run take the writes-continued
+     path, and the record shows both times.
 
    A budget that refused the member's eviction while every member was ready
    fails S15: ADR-0012 allows one.

@@ -4003,18 +4003,24 @@ sequenceDiagram
   For `drain-slave-node` either outcome meets the expectation: writes through
   new `-rw` connections go on, or a `WriteQuarantinedMemberUnverified`
   quarantine closes `-rw` (no endpoint) while the member is missing, no write
-  is acknowledged after the closure, the quarantine is released after the
-  member rejoined, and the clients recover. On the closed path the clients'
+  through a new connection or by a client that keeps writing through `-rw`
+  is acknowledged after the closure, every quarantine recorded during the
+  run, including a reason change or a second quarantine, has that reason, the
+  quarantine is not released before the node is uncordoned and is released
+  after the member rejoined, and the clients recover. On the closed path the clients'
   recovery is measured from the uncordon. The 1-minute VM-lab
   `failover_limit` was set from runs measured from the eviction; it has no
   baseline from the uncordon yet, so record the first runs of the closed path
   as baselines (no `-failover-limit`) before a judged run counts. A quarantine with any other reason
-  fails the run. This is a disclosed limitation of v0.1.0: maintenance of a
+  fails the run. A write acknowledged after the quarantine started but before
+  `-rw` was seen without an endpoint makes the run take the writes-continued
+  path, which the run discloses. This is a disclosed limitation of v0.1.0: maintenance of a
   slave's node with no spare node stops writes through the managed path.
   `drain-master-node` keeps the expectation above.
 - **Must never happen:** two members evicted at once; an `acknowledged`
-  operation missing; a write through a new connection acknowledged after a
-  write quarantine closed `-rw` and before it was released.
+  operation missing; a write through a new connection, or by a client that
+  keeps writing through `-rw`, acknowledged after a write quarantine closed
+  `-rw` and before it was released.
 - **Data check:** all data rules on all members that are running.
 - **Limits:** `failover_limit`, `drain_limit`.
 - **VM-lab lane:** the installed HA command runs `drain-slave-node` and
