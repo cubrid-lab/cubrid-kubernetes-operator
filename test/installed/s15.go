@@ -99,10 +99,24 @@ var (
 // s15Quarantine is one write quarantine the cluster's status showed, with
 // one reason, from when it was first seen until it was no longer seen.
 type s15Quarantine struct {
-	Reason string     `json:"reason"`
-	From   time.Time  `json:"from"`
-	Until  *time.Time `json:"until,omitempty"`
+	GenerationID string     `json:"generationID,omitempty"`
+	Reason       string     `json:"reason"`
+	From         time.Time  `json:"from"`
+	Until        *time.Time `json:"until,omitempty"`
+	// Ended says how the entry ended: s15QuarantineReleased when a read saw
+	// no quarantine, s15QuarantineReasonChanged when the same quarantine
+	// (same generation) was seen with another reason, s15QuarantineReplaced
+	// when a read saw another generation. A replaced quarantine was released
+	// between two reads at a time the run did not see, so Until is only when
+	// the replacement was first seen.
+	Ended string `json:"ended,omitempty"`
 }
+
+const (
+	s15QuarantineReleased      = "released"
+	s15QuarantineReasonChanged = "reasonChanged"
+	s15QuarantineReplaced      = "replacedByNewGeneration"
+)
 
 // s15Eviction is one eviction request and the API server's answer.
 type s15Eviction struct {
@@ -1108,18 +1122,22 @@ func (rec *s15Record) quarantineSeen(q *databasev1alpha1.WriteQuarantine, now ti
 		open = &rec.WriteQuarantines[n-1]
 	}
 	switch {
-	case q != nil && (open == nil || open.Reason != string(q.Reason)):
+	case q != nil && (open == nil || open.GenerationID != q.GenerationID || open.Reason != string(q.Reason)):
 		if open != nil {
-			open.Until = &now
+			open.Until, open.Ended = &now, s15QuarantineReasonChanged
+			if open.GenerationID != q.GenerationID {
+				open.Ended = s15QuarantineReplaced
+			}
 		}
-		rec.WriteQuarantines = append(rec.WriteQuarantines, s15Quarantine{Reason: string(q.Reason), From: now})
+		rec.WriteQuarantines = append(rec.WriteQuarantines,
+			s15Quarantine{GenerationID: q.GenerationID, Reason: string(q.Reason), From: now})
 		if rec.WriteQuarantinedAt == nil {
 			rec.WriteQuarantinedAt, rec.WriteQuarantineReason = &now, string(q.Reason)
 		}
 		rec.WriteQuarantineReleasedAt = nil
 		rec.note("write_quarantined", string(q.Reason))
 	case q == nil && open != nil:
-		open.Until = &now
+		open.Until, open.Ended = &now, s15QuarantineReleased
 		rec.WriteQuarantineReleasedAt = &now
 		rec.note("write_quarantine_released", "")
 	}
@@ -1140,13 +1158,28 @@ func (rec *s15Record) otherQuarantineReason() string {
 	return ""
 }
 
-// releasedBeforeUncordon is the first time a quarantine was seen released
-// before the node was uncordoned, or nil. The replacement cannot answer
-// while its node is cordoned, so such a release reopened the managed path
-// next to a member that was not verified.
+// releasedBeforeUncordon is the first time a quarantine was seen released,
+// or seen replaced by another generation, before the node was uncordoned,
+// or nil. The replacement cannot answer while its node is cordoned, so such
+// a release reopened the managed path next to a member that was not
+// verified. A change of reason within one generation is not a release.
 func (rec *s15Record) releasedBeforeUncordon() *time.Time {
 	for _, q := range rec.WriteQuarantines {
-		if q.Until != nil && (rec.UncordonedAt == nil || q.Until.Before(*rec.UncordonedAt)) {
+		if q.Until != nil && q.Ended != s15QuarantineReasonChanged &&
+			(rec.UncordonedAt == nil || q.Until.Before(*rec.UncordonedAt)) {
+			return q.Until
+		}
+	}
+	return nil
+}
+
+// replacedUnseen is when a quarantine was first seen replaced by another
+// generation, or nil. The release between the two reads was not seen, so
+// the run cannot show that the read-write path stayed closed until the
+// uncordon.
+func (rec *s15Record) replacedUnseen() *time.Time {
+	for _, q := range rec.WriteQuarantines {
+		if q.Ended == s15QuarantineReplaced {
 			return q.Until
 		}
 	}
@@ -1691,6 +1724,12 @@ func judgeS15(rec *s15Record, clients *clientAnswers, limits s15Limits) s15Verdi
 		return v
 	case s15HistoryProblem(rec.OpenConnection) != "":
 		v.Result, v.Reason = evidence.Blocked, s15HistoryProblem(rec.OpenConnection)
+		return v
+	case rec.closedByQuarantine() && rec.replacedUnseen() != nil:
+		v.Result = evidence.Blocked
+		v.Reason = fmt.Sprintf("a write quarantine was replaced by a new generation between two reads (first seen "+
+			"at %s), so when the earlier one was released and whether %s-rw stayed closed until the uncordon "+
+			"is not known", rec.replacedUnseen().Format(time.RFC3339), haClusterName)
 		return v
 	}
 	if clients == nil {

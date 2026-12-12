@@ -4002,21 +4002,27 @@ sequenceDiagram
   member returns ([#1220](https://github.com/cubrid-lab/cubrid-kubernetes-operator/pull/1220)).
   For `drain-slave-node` either outcome meets the expectation: writes through
   new `-rw` connections go on, or a `WriteQuarantinedMemberUnverified`
-  quarantine closes `-rw` (no endpoint) while the member is missing, no write
-  through a new connection, by a client that keeps writing through `-rw` or
-  on a connection held open since before the drain is acknowledged after the
-  closure, every quarantine recorded during the
-  run, including a reason change or a second quarantine, has that reason, the
-  quarantine is not released before the node is uncordoned and is released
-  after the member rejoined, and the clients recover. On the closed path the clients'
-  recovery is measured from the uncordon. The 1-minute VM-lab
-  `failover_limit` was set from runs measured from the eviction; it has no
-  baseline from the uncordon yet, so record the first runs of the closed path
-  as baselines (no `-failover-limit`) before a judged run counts. A quarantine with any other reason
-  fails the run. Once `-rw` is seen closed the closed path is judged, even if a
-  write was acknowledged before the closure; a quarantine recorded while
-  `-rw` is never seen closed fails the run, even when writes went on. This is a disclosed limitation of v0.1.0: maintenance of a
-  slave's node with no spare node stops writes through the managed path.
+  quarantine closes `-rw` (no endpoint) while the member is missing. On the
+  closed path:
+  - no write is acknowledged after the closure and before the release,
+    whether through a new connection, by a client that keeps writing through
+    `-rw`, or on a connection held open since before the drain;
+  - every quarantine recorded during the run, including a reason change or a
+    second generation, has that reason; any other reason fails the run;
+  - the quarantine is not released, or replaced by a new generation, before
+    the node is uncordoned, and is released after the member rejoined; a
+    generation replaced between two reads after the uncordon blocks the run,
+    because its release was not seen;
+  - the clients recover, measured from the uncordon. The 1-minute VM-lab
+    `failover_limit` was set from runs measured from the eviction; it has no
+    baseline from the uncordon yet, so record the first runs of the closed
+    path as baselines (no `-failover-limit`) before a judged run counts.
+
+  Once `-rw` is seen closed the closed path is judged, even if a write was
+  acknowledged before the closure; a quarantine recorded while `-rw` is never
+  seen closed fails the run, even when writes went on. This is a disclosed
+  limitation of v0.1.0: maintenance of a slave's node with no spare node
+  stops writes through the managed path.
   `drain-master-node` keeps the expectation above.
 - **Must never happen:** two members evicted at once; an `acknowledged`
   operation missing; a write through a new connection, or by a client that

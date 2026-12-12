@@ -337,6 +337,28 @@ func TestJudgeS15(t *testing.T) {
 				return c
 			},
 			want: evidence.Fail, reason: "uncordoned, while member"},
+		"a new quarantine generation seen after the uncordon without a seen release": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				replaced := r.UncordonedAt.Add(10 * time.Second)
+				first := r.WriteQuarantines[0]
+				first.GenerationID, first.Until, first.Ended = "a", &replaced, s15QuarantineReplaced
+				r.WriteQuarantines = []s15Quarantine{first, {GenerationID: "b", Reason: first.Reason, From: replaced,
+					Until: r.WriteQuarantineReleasedAt, Ended: s15QuarantineReleased}}
+				return c
+			},
+			want: evidence.Blocked, reason: "new generation"},
+		"a new quarantine generation seen before the uncordon": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				replaced := r.CordonedAt.Add(45 * time.Second)
+				first := r.WriteQuarantines[0]
+				first.GenerationID, first.Until, first.Ended = "a", &replaced, s15QuarantineReplaced
+				r.WriteQuarantines = []s15Quarantine{first, {GenerationID: "b", Reason: first.Reason, From: replaced,
+					Until: r.WriteQuarantineReleasedAt, Ended: s15QuarantineReleased}}
+				return c
+			},
+			want: evidence.Fail, reason: "uncordoned, while member"},
 		"write quarantine not released after the member rejoined": {
 			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
 				quarantineS15(r)
@@ -498,7 +520,8 @@ func s15DrainRecord() *s15Record {
 func TestS15QuarantineSeenRecordsEveryQuarantineAndItsRelease(t *testing.T) {
 	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
 	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
-	unverified := &databasev1alpha1.WriteQuarantine{Reason: databasev1alpha1.WriteQuarantinedMemberUnverified}
+	unverified := &databasev1alpha1.WriteQuarantine{GenerationID: "g1",
+		Reason: databasev1alpha1.WriteQuarantinedMemberUnverified}
 	rec := &s15Record{}
 	rec.quarantineSeen(nil, t0)
 	if rec.WriteQuarantinedAt != nil || rec.WriteQuarantineReleasedAt != nil || len(rec.WriteQuarantines) != 0 {
@@ -506,12 +529,14 @@ func TestS15QuarantineSeenRecordsEveryQuarantineAndItsRelease(t *testing.T) {
 	}
 	rec.quarantineSeen(unverified, sec(1))
 	rec.quarantineSeen(unverified, sec(2))
-	rec.quarantineSeen(&databasev1alpha1.WriteQuarantine{Reason: databasev1alpha1.WriteQuarantinedMasterChanged}, sec(3))
+	rec.quarantineSeen(&databasev1alpha1.WriteQuarantine{GenerationID: "g1",
+		Reason: databasev1alpha1.WriteQuarantinedMasterChanged}, sec(3))
 	if !rec.WriteQuarantinedAt.Equal(sec(1)) ||
 		rec.WriteQuarantineReason != string(databasev1alpha1.WriteQuarantinedMemberUnverified) {
 		t.Fatalf("first quarantine = %v %q, want the first one seen", rec.WriteQuarantinedAt, rec.WriteQuarantineReason)
 	}
 	if len(rec.WriteQuarantines) != 2 || !rec.WriteQuarantines[0].Until.Equal(sec(3)) ||
+		rec.WriteQuarantines[0].Ended != s15QuarantineReasonChanged ||
 		rec.otherQuarantineReason() != string(databasev1alpha1.WriteQuarantinedMasterChanged) {
 		t.Fatalf("quarantines = %+v, want the change of reason recorded", rec.WriteQuarantines)
 	}
@@ -520,10 +545,37 @@ func TestS15QuarantineSeenRecordsEveryQuarantineAndItsRelease(t *testing.T) {
 	if rec.WriteQuarantineReleasedAt == nil || !rec.WriteQuarantineReleasedAt.Equal(sec(4)) {
 		t.Fatalf("release = %v, want the first read without a quarantine", rec.WriteQuarantineReleasedAt)
 	}
+	if rec.WriteQuarantines[1].Ended != s15QuarantineReleased {
+		t.Fatalf("quarantines = %+v, want the second ended by a release", rec.WriteQuarantines)
+	}
 	rec.quarantineSeen(unverified, sec(6))
 	if rec.WriteQuarantineReleasedAt != nil || len(rec.WriteQuarantines) != 3 {
 		t.Fatalf("after a new quarantine: release %v, quarantines %+v; want no release and three entries",
 			rec.WriteQuarantineReleasedAt, rec.WriteQuarantines)
+	}
+	if rec.replacedUnseen() != nil {
+		t.Fatalf("a release was seen before the new quarantine, got a replacement at %v", rec.replacedUnseen())
+	}
+}
+
+// Two generations of the same reason with no read in between that saw no
+// quarantine are two quarantines, and the release between them was not seen.
+func TestS15QuarantineSeenRecordsANewGenerationWithoutASeenRelease(t *testing.T) {
+	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
+	gen := func(id string) *databasev1alpha1.WriteQuarantine {
+		return &databasev1alpha1.WriteQuarantine{GenerationID: id, Reason: databasev1alpha1.WriteQuarantinedMemberUnverified}
+	}
+	rec := &s15Record{}
+	rec.quarantineSeen(gen("a"), sec(1))
+	rec.quarantineSeen(gen("b"), sec(2))
+	rec.quarantineSeen(nil, sec(3))
+	if len(rec.WriteQuarantines) != 2 || rec.WriteQuarantines[0].Ended != s15QuarantineReplaced ||
+		rec.WriteQuarantines[1].Ended != s15QuarantineReleased {
+		t.Fatalf("quarantines = %+v, want generation a replaced and generation b released", rec.WriteQuarantines)
+	}
+	if got := rec.replacedUnseen(); got == nil || !got.Equal(sec(2)) {
+		t.Fatalf("replacedUnseen = %v, want when generation b was first seen", got)
 	}
 }
 
