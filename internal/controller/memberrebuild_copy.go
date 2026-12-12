@@ -324,8 +324,8 @@ func (r *CubridClusterReconciler) judgeRebuildRestore(ctx context.Context, clust
 // quarantine in the status, the source's Pod and the member's claim and
 // volume, read again from the API server, must still be the accepted ones;
 // otherwise nothing is started. A change of master or a gap in the readings
-// before the restore withdraws the rebuild: its backup may come from before
-// the change.
+// before the restore withdraws the rebuild, also one seen in a pass that did
+// not resolve the source: its backup may come from before the change.
 func (r *CubridClusterReconciler) copyForRebuild(ctx context.Context, cluster *databasev1alpha1.CubridCluster,
 	in *rebuildInput) string {
 	log := logf.FromContext(ctx)
@@ -347,6 +347,14 @@ func (r *CubridClusterReconciler) copyForRebuild(ctx context.Context, cluster *d
 		return wait(why)
 	}
 	obs := rebuildReading(*in)
+	// The reading goes into a copy already begun before the source is
+	// checked, so that a change of master it shows is kept when the source
+	// does not resolve in this pass (#1226), as the HA bootstrap does.
+	holders := rebuildHolders(*in, a.Member)
+	gap := false
+	if a.Copy != nil {
+		gap = recordSeedReading(a.Copy, holders, obs, in.Now, false, false)
+	}
 	if source, why := rebuildSource(*in, a.Member); source != a.Source {
 		return wait("the source is not observed as the only active master: " + why)
 	}
@@ -357,9 +365,10 @@ func (r *CubridClusterReconciler) copyForRebuild(ctx context.Context, cluster *d
 		// The source answers as the active master in this pass.
 		at := metav1.NewTime(in.Now)
 		a.Copy = &databasev1alpha1.DatabaseSeeding{Member: a.Member, Source: a.Source, ActiveMasterSince: &at}
+		gap = recordSeedReading(a.Copy, holders, obs, in.Now, false, false)
 	}
 	cp := a.Copy
-	if gap := recordSeedReading(cp, rebuildHolders(*in, a.Member), obs, in.Now, false, false); gap {
+	if gap {
 		return fmt.Sprintf("no reading confirmed %s as the only master for more than %s before the restore",
 			a.Source, seedReadingGap)
 	}
