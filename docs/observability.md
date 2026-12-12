@@ -724,6 +724,26 @@ evidence that the recorded members (`status.writeQuarantine.members`) were
 actually fenced, reviews possible divergent data, and accepts that writes
 acknowledged by a member that was not fenced may be lost.
 
+Before setting the annotation, check and record each item in your change
+record. Stop at the first item you cannot confirm; the quarantine stays in
+force while you investigate.
+
+- [ ] The quarantine you are releasing: its reason, `startTime`,
+      `generationID` and recorded members, read from
+      `status.writeQuarantine` just before the release.
+- [ ] Each recorded member is fenced, shown by evidence from outside the
+      Operator (for example the member's node is powered off, or no client
+      can reach that member's server), not only by the cluster's status.
+- [ ] Every member's volume and logs are kept: no PersistentVolumeClaim is
+      deleted and no member is rebuilt before the data check below.
+- [ ] The data on every member was compared as described below for a change
+      of master, and a member that could not be read is recorded as unknown.
+- [ ] The person who authorizes the release has accepted in writing that
+      writes acknowledged by a member that was not fenced, or missing from
+      the master that remains, may be lost (ADR-0005, section 8).
+- [ ] The release token is read after the members were reviewed, immediately
+      before the annotation is set.
+
 **Before releasing after a change of master** (`WriteQuarantinedMasterChanged`,
 or `WriteQuarantinedMultipleMasters` where the master that remains is not the
 one recorded before the quarantine), check whether the new master holds the
