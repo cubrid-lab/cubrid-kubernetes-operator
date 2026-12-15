@@ -23,10 +23,11 @@ the soak goes last, after every fault's cleanup is checked
 were also not run under the 2026-12-10 approval (#126 comment 7580506307);
 whether they must come before the soak is the maintainer's call.
 
-**Schedule.** The candidate-week fault window is 2026-12-08 to 2026-12-14 UTC
-(#126 comment 7472755874). A soak needs up to 26 h of Lease, and the campaign
-page says one re-soak fits only if the first soak starts by about
-2026-12-12. Moving dates is a maintainer decision.
+**Schedule.** The candidate-week fault window was 2026-12-08 to 2026-12-14 UTC
+(#126 comment 7472755874). It closed without the soak, and the maintainer
+extended it to 2026-12-16 UTC (#126 comment 7720672879). A soak needs up to
+26 h of Lease, so it must start no later than 2026-12-15 22:00 UTC, with its
+own #122 announcement and preflight. Moving dates is a maintainer decision.
 
 ## 0. Common setup (both runs)
 
