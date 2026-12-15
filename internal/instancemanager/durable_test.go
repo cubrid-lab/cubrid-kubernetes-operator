@@ -356,3 +356,54 @@ func TestRegisterRestoreTarget_UndoThatCannotUnregisterKeepsTheMarkedDirectory(t
 		t.Errorf("the directory was moved aside although %s is still registered (lstat: %v)", dbName, err)
 	}
 }
+
+// The line can leave databases.txt although the write reports a failure: the
+// rename took effect and only the directory sync failed. The database is then
+// no longer registered, so the undo goes on to move the directory aside and
+// remove it instead of leaving an unregistered directory under the name.
+func TestRegisterRestoreTarget_UndoGoesOnWhenOnlyTheSyncAfterUnregisteringFails(t *testing.T) {
+	for name, before := range map[string]string{
+		"databases.txt kept":    otherDatabaseLine,
+		"databases.txt removed": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			file := filepath.Join(dir, databasesTxt)
+			if before != "" {
+				if err := os.WriteFile(file, []byte(before), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			undo, err := registerRestoreTarget(dir, dbName, "host-0", crashOldOwner)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			real := syncMetadataDir
+			t.Cleanup(func() { syncMetadataDir = real })
+			failed := false
+			syncMetadataDir = func(*os.Root, string) error {
+				failed = true
+				return errors.New("the directory sync failed")
+			}
+			undo()
+
+			if !failed {
+				t.Fatal("the undo never synced the change of databases.txt")
+			}
+			if still, err := registeredInDatabasesTxt(dir, dbName); err != nil || still {
+				t.Errorf("%s registered = %t (%v), want the line gone", dbName, still, err)
+			}
+			if before != "" {
+				if got := readFile(t, file); got != before {
+					t.Errorf("databases.txt = %q, want the other database's line unchanged", got)
+				}
+			}
+			for _, left := range []string{dbName, reclaimDir(dbName)} {
+				if _, err := os.Lstat(filepath.Join(dir, left)); !os.IsNotExist(err) {
+					t.Errorf("%s is still there after the undo (lstat: %v)", left, err)
+				}
+			}
+		})
+	}
+}
