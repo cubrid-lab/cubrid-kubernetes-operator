@@ -656,6 +656,99 @@ read-only Service), while `summary.json` counts the soak's clients alone;
 and the kubelet's volume figures on `local-path` are the node file system's,
 not a member's own size, so use the `du` table for member sizes.
 
+### a.6 Review aid: check the sampler's Pod identities for criterion 9
+
+The frozen sampler counts a sample as complete when it holds any Pod entry,
+even one with an empty namespace, name or UID (#126 comment 7679021822).
+`-evaluate` therefore cannot show that every counted sample really read a
+Pod. As that comment asks, the review checks the identities itself and
+recomputes the gaps from the samples that pass. This aid does not replace
+`-evaluate`, which still decides criterion 9; when the two disagree, the
+review records both results and treats criterion 9 as not shown.
+
+The script below uses only the Python standard library and reads two files.
+It flags each sample that is not complete by the sampler's own rule, or
+that has a Pod with an empty namespace, name or UID, or a Pod outside the
+two sampled namespaces. It then measures the longest stretch of the soak
+window (`startedAt` to `endedAt` in `SOAK/record.json`) without a sample
+that passes, against the same 300 s limit. It exits 1 when that stretch is
+over the limit (run it with `set -o pipefail` when its output goes through `tee`). Save it outside the evidence directory, for example as
+`/tmp/soak-identity-check.py`, and run it with `python3 -I`:
+
+```python
+import json, sys
+from datetime import datetime, timezone
+
+def ts(v):
+    if not v or v.startswith("0001-01-01"):
+        return None
+    v = v.replace("Z", "+00:00")
+    if "." in v:
+        head, rest = v.split(".", 1)
+        frac = "".join(c for c in rest if c.isdigit())
+        tz = rest[len(frac):]
+        v = head + "." + (frac + "000000")[:6] + tz
+    return datetime.fromisoformat(v)
+
+samples_path, record_path, ns1, ns2 = sys.argv[1:5]
+namespaces = {ns1, ns2}
+rec = json.load(open(record_path))
+start, end = ts(rec["startedAt"]), ts(rec["endedAt"])
+
+usable, flagged = [], []
+for line_no, line in enumerate(open(samples_path), 1):
+    if not line.strip():
+        continue
+    s = json.loads(line)
+    at, fin = ts(s.get("at")), ts(s.get("finishedAt"))
+    nodes = [n for n in (s.get("nodes") or []) if isinstance(n, dict)]
+    pods = s.get("pods") or []
+    storage = {st.get("node") for st in (s.get("storage") or []) if isinstance(st, dict)}
+    problems = []
+    if s.get("errors"):
+        problems.append("read errors")
+    if at is None or fin is None or fin < at:
+        problems.append("times")
+    if not nodes or any(not n.get("name") or n["name"] not in storage for n in nodes):
+        problems.append("nodes or storage")
+    if not pods:
+        problems.append("no Pod")
+    for p in pods:
+        if not isinstance(p, dict) or not p.get("namespace") or not p.get("name") or not p.get("uid"):
+            problems.append("Pod without namespace, name or UID")
+            break
+        if p["namespace"] not in namespaces:
+            problems.append("Pod outside the two namespaces: " + p["namespace"])
+            break
+    if problems:
+        flagged.append((line_no, s.get("at"), problems))
+    elif start <= at <= end:
+        usable.append(at)
+
+usable.sort()
+points = [start] + usable + [end]
+gaps = [(b - a).total_seconds() for a, b in zip(points, points[1:])]
+longest = max(gaps)
+print(f"window {start.isoformat()} to {end.isoformat()}")
+print(f"usable samples in the window: {len(usable)}; flagged samples: {len(flagged)}")
+for line_no, at, problems in flagged:
+    print(f"  line {line_no} at {at}: {'; '.join(problems)}")
+print(f"longest stretch without a usable sample: {longest:.0f} s (limit 300 s)")
+sys.exit(0 if longest <= 300 else 1)
+```
+
+```bash
+python3 -I /tmp/soak-identity-check.py \
+  "$SAMPLER_DIR/samples.jsonl" "$EVIDENCE_DIR/SOAK/record.json" \
+  "<namespace of the soak cluster>" "<namespace of the installed Operator>" \
+  | tee ../identity-check-$RUN_ID.txt
+```
+
+Put its full output in the review with the `-evaluate` output. Before the
+review relies on a restart list, check that every Pod it names has a
+namespace, name and UID in the samples on both sides of the restart; do not
+infer a missing restart from the summary alone.
+
 ---
 
 ## (c) Slave-node drain with no spare node: no rerun on this candidate
