@@ -21,15 +21,15 @@ Season: **2026-10-05 to 2026-12-27** (see issue #77).
 | Scope/safety checkpoint | Nov 02–29 | Record narrowed HA claims and keep failed evidence |
 | Candidate preparation | Nov 30–Dec 06 | Align scenario judges, artifact identity and lab controls |
 | Candidate freeze | Dec 07 | Pin one exact candidate: source, images, engine and lab |
-| Qualification | Dec 08–14 | Repeat required scenarios and initial 24-hour soak |
-| Independent reproduction | Dec 15–20 | Non-author installation, recovery and restore |
+| Qualification | Dec 08–16 | Repeat required scenarios and initial 24-hour soak (extended from Dec 14, #126) |
+| Independent reproduction | Dec 17–20 | Non-author installation, recovery and restore |
 | Conditional review | Dec 21–27 | Evidence-based Go/No-Go; no forced publication |
 
 ### v0.1 release calendar — 2026-11-21 decision
 
 Nov 29 remains a **scope/safety checkpoint**, not candidate approval.
-The Dec 07 freeze precedes Dec 08–14 repeated scenarios/24-hour soak,
-Dec 15–20 independent runbooks and Dec 21–27 conditional review.
+The Dec 07 freeze precedes Dec 08–16 repeated scenarios/24-hour soak,
+Dec 17–20 independent runbooks and Dec 21–27 conditional review.
 Missing required evidence is No-Go; dates do not grant VM fault authority.
 
 ### v0.1 execution focus — intake frozen 2026-11-18
@@ -52,7 +52,7 @@ and independent reproduction. Owners remain unchanged.
 | **2 — Rebuild and restore** | #117 implementation and S10 historical VM proof exist; #116/S09 moved to v0.2. | #118 S10 candidate SQL, safe volumes; #88/#89 S11/S12 artifacts and negatives. |
 | **3 — Mandatory cases** | S00–S03 abrupt, S05–S06, S13–S15; #666, #92, #94/#124. | Candidate SQL, capacity, metrics, authorization and publication dry run. |
 | **4 — Measured limits** | #1035: 13 acknowledged lost in induced S04 stall; #938 graceful delay. | S04 roles/routing and timing/loss distribution; S03 graceful and S07–S08 closure time disclosed. |
-| **5 — Candidate** | #126 and #127 have no pinned-candidate pass yet. | Freeze Dec 07; repeats/soak Dec 08–14; reproduce Dec 15–20; review Dec 21–27. |
+| **5 — Candidate** | #126 and #127 have no pinned-candidate pass yet. | Freeze Dec 07; repeats/soak Dec 08–16; reproduce Dec 17–20; review Dec 21–27. |
 
 The former 30 s S04, S03 graceful and S07 numeric thresholds remain in
 **historical** results, not v0.1 release pass criteria. S04 roles/routing

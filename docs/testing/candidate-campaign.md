@@ -215,8 +215,8 @@ All dates are UTC, from [ROADMAP.md](../../ROADMAP.md).
 | Dates | Step |
 |---|---|
 | 2026-12-07 | Candidate freeze: one exact source commit, images, engine and lab |
-| 2026-12-08 to 2026-12-14 | Qualification: the runs in this table and the 24-hour soak |
-| 2026-12-15 to 2026-12-20 | Independent reproduction by a maintainer who did not write the procedures (#127) |
+| 2026-12-08 to 2026-12-16 | Qualification: the runs in this table and the 24-hour soak (extended from 2026-12-14 after the window closed, [#126](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126#issuecomment-7720672879)) |
+| 2026-12-17 to 2026-12-20 | Independent reproduction by a maintainer who did not write the procedures (#127) |
 | 2026-12-21 to 2026-12-27 | Conditional release review: evidence-based Go or No-Go, no forced publication |
 
 The draft plan expects one clean pass of this table to finish by about
