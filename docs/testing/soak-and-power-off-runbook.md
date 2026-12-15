@@ -667,33 +667,35 @@ recomputes the gaps from the samples that pass. This aid does not replace
 review records both results and treats criterion 9 as not shown.
 
 The script below uses only the Python standard library and reads two files.
-It flags each sample that is not complete by the sampler's own rule, or
+It flags each sample in the soak window that is not complete by the
+sampler's own rule, or
 that has a Pod with an empty namespace, name or UID, or a Pod outside the
 two sampled namespaces. It then measures the longest stretch of the soak
 window (`startedAt` to `endedAt` in `SOAK/record.json`) without a sample
 that passes, against the same 300 s limit. It exits 1 when that stretch is
-over the limit (run it with `set -o pipefail` when its output goes through `tee`). Save it outside the evidence directory, for example as
+over the limit, or when the record has no complete window to check (run it with `set -o pipefail` when its output goes through `tee`). Save it outside the evidence directory, for example as
 `/tmp/soak-identity-check.py`, and run it with `python3 -I`:
 
 ```python
-import json, sys
-from datetime import datetime, timezone
+import json, re, sys
+from datetime import datetime
 
 def ts(v):
     if not v or v.startswith("0001-01-01"):
         return None
-    v = v.replace("Z", "+00:00")
-    if "." in v:
-        head, rest = v.split(".", 1)
-        frac = "".join(c for c in rest if c.isdigit())
-        tz = rest[len(frac):]
-        v = head + "." + (frac + "000000")[:6] + tz
-    return datetime.fromisoformat(v)
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)", v)
+    if not m:
+        raise ValueError("not an RFC 3339 time: " + v)
+    frac = (m.group(2) or "").ljust(6, "0")[:6]
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+    return datetime.fromisoformat(m.group(1) + "." + frac + zone)
 
 samples_path, record_path, ns1, ns2 = sys.argv[1:5]
 namespaces = {ns1, ns2}
 rec = json.load(open(record_path))
-start, end = ts(rec["startedAt"]), ts(rec["endedAt"])
+start, end = ts(rec.get("startedAt")), ts(rec.get("endedAt"))
+if start is None or end is None or end <= start:
+    sys.exit("cannot check: the record has no complete window (startedAt before endedAt)")
 
 usable, flagged = [], []
 for line_no, line in enumerate(open(samples_path), 1):
@@ -720,9 +722,11 @@ for line_no, line in enumerate(open(samples_path), 1):
         if p["namespace"] not in namespaces:
             problems.append("Pod outside the two namespaces: " + p["namespace"])
             break
+    if at is not None and not start <= at <= end:
+        continue
     if problems:
         flagged.append((line_no, s.get("at"), problems))
-    elif start <= at <= end:
+    else:
         usable.append(at)
 
 usable.sort()
@@ -740,7 +744,7 @@ sys.exit(0 if longest <= 300 else 1)
 ```bash
 python3 -I /tmp/soak-identity-check.py \
   "$SAMPLER_DIR/samples.jsonl" "$EVIDENCE_DIR/SOAK/record.json" \
-  "<namespace of the soak cluster>" "<namespace of the installed Operator>" \
+  "cubrid-lab-$RUN_ID" "$OPERATOR_NAMESPACE" \
   | tee ../identity-check-$RUN_ID.txt
 ```
 
