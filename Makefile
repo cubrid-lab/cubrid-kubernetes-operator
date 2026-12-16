@@ -351,11 +351,18 @@ endef
 # The explicit standalone profile is a candidate build only; deployment and
 # the existing release workflow keep their current configuration until review.
 INSTALL_PROFILE ?= full
+# Use the exact value for both selection and validation; a command-line
+# installer-config assignment must not override the selected release profile.
+ifneq ($(filter build-installer,$(MAKECMDGOALS)),)
 ifeq ($(INSTALL_PROFILE),standalone)
-build-installer: installer-config = config/release-standalone
+build-installer: override installer-config = config/release-standalone
+else ifeq ($(INSTALL_PROFILE),full)
+build-installer: override installer-config = config/default
+else
+$(error unsupported INSTALL_PROFILE; expected full or standalone)
+endif
 endif
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment; IM_IMG defaults to IMG's registry and tag.
-	$(if $(and $(filter full standalone,$(INSTALL_PROFILE)),$(filter 1,$(words $(INSTALL_PROFILE)))),,$(error unsupported INSTALL_PROFILE; expected full or standalone))
 	mkdir -p dist
 	@$(installer-im-img); \
 	echo "Rendering dist/install.yaml with manager ${IMG} and Instance Manager $$im"; \
