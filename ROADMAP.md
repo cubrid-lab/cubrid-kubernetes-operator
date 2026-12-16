@@ -21,15 +21,34 @@ Season: **2026-10-05 to 2026-12-27** (see issue #77).
 | Scope/safety checkpoint | Nov 02–29 | Record narrowed HA claims and keep failed evidence |
 | Candidate preparation | Nov 30–Dec 06 | Align scenario judges, artifact identity and lab controls |
 | Candidate freeze | Dec 07 | Pin one exact candidate: source, images, engine and lab |
-| Qualification | Dec 08–14 | Repeat required scenarios and initial 24-hour soak |
-| Independent reproduction | Dec 15–20 | Non-author installation, recovery and restore |
+| Qualification | Dec 08–16 | Original candidate repetitions/soak; extended by #126 on Dec 15 |
+| Independent reproduction | Dec 17–20 | Original candidate window; prospective reset above |
 | Conditional review | Dec 21–27 | Evidence-based Go/No-Go; no forced publication |
+
+### Minimum-scope delivery reset — 2026-12-16 UTC
+
+The maintainer targets Dec 27 for a minimum experimental release and preservation of unsuccessful experiments as research. The [current work order and issue dispositions](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/308#issuecomment-7758925896) cover all open issues.
+
+| Dates (UTC) | Delivery checkpoint |
+|---|---|
+| Dec 16–17 | Capture soak and cleanup; select safe scope and candidate revision |
+| Dec 18–20 | In-scope safety/security fixes, isolation, exact candidate pin and start checks |
+| Dec 21–23 | Applicable candidate SQL, safety, qualification and failed-experiment analysis |
+| Dec 24–26 | Reproduction, Quick Start, limitations, evidence and final review |
+| Dec 27 | Maintainer Go/No-Go; publish only with all applicable evidence |
+
+Target: standalone lifecycle, three-member HA, managed RW/RO, abrupt primary Pod failover and basic backup/new-cluster restore. Retain authentication, retention, truthful status, data integrity and every applicable safety/security check. Target v0.2 for supported VM loss/recovery, expanded partition/rebuild/drain, auto-rejoin/failback and unattended password rotation; v0.3+ for broader upgrades, CSI and optional monitoring. If HA safety is unproven, isolate it from a standalone-only release or record No-Go. No zero-RPO claim.
+
+The target does not yet replace the existing candidate contract below: ae43ed43 keeps its original verdicts and mandatory evidence. Any narrower candidate needs a reviewed explicit profile, safely excluded paths, matching scenario registry/verifier and negative tests; do not remove or relabel prior failures. ADR-0005, final-head security/CI, applicable SQL/VM evidence, independent reproduction and publication authority remain intact. No new fault authority.
+
+Research output records expected/actual behavior, original verdict, measurements, provenance, confirmed causes versus hypotheses, component ownership, mitigations and residual risk. On No-Go still deliver the evidence and demo package, without claiming a release.
 
 ### v0.1 release calendar — 2026-11-21 decision
 
 Nov 29 remains a **scope/safety checkpoint**, not candidate approval.
-The Dec 07 freeze precedes Dec 08–14 repeated scenarios/24-hour soak,
-Dec 15–20 independent runbooks and Dec 21–27 conditional review.
+The Dec 07 freeze precedes Dec 08–16 repeated scenarios/24-hour soak
+(extended from Dec 14), Dec 17–20 independent runbooks and Dec 21–27
+conditional review; the delivery reset above coordinates prospective work.
 Missing required evidence is No-Go; dates do not grant VM fault authority.
 
 ### v0.1 execution focus — intake frozen 2026-11-18
@@ -52,7 +71,7 @@ and independent reproduction. Owners remain unchanged.
 | **2 — Rebuild and restore** | #117 implementation and S10 historical VM proof exist; #116/S09 moved to v0.2. | #118 S10 candidate SQL, safe volumes; #88/#89 S11/S12 artifacts and negatives. |
 | **3 — Mandatory cases** | S00–S03 abrupt, S05–S06, S13–S15; #666, #92, #94/#124. | Candidate SQL, capacity, metrics, authorization and publication dry run. |
 | **4 — Measured limits** | #1035: 13 acknowledged lost in induced S04 stall; #938 graceful delay. | S04 roles/routing and timing/loss distribution; S03 graceful and S07–S08 closure time disclosed. |
-| **5 — Candidate** | #126 and #127 have no pinned-candidate pass yet. | Freeze Dec 07; repeats/soak Dec 08–14; reproduce Dec 15–20; review Dec 21–27. |
+| **5 — Candidate** | #126 and #127 have no pinned-candidate pass yet. | Freeze Dec 07; extended repeats/soak Dec 08–16; reproduce Dec 17–20; review Dec 21–27. |
 
 The former 30 s S04, S03 graceful and S07 numeric thresholds remain in
 **historical** results, not v0.1 release pass criteria. S04 roles/routing
