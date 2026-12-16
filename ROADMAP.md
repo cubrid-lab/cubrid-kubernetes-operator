@@ -27,17 +27,18 @@ Season: **2026-10-05 to 2026-12-27** (see issue #77).
 
 ### Minimum-scope delivery reset — 2026-12-16 UTC
 
-The maintainer targets Dec 27 for a minimum experimental release and preservation of unsuccessful experiments as research. The [current work order and issue dispositions](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/308#issuecomment-7758925896) cover all open issues.
+The maintainer targets Dec 25 for a minimum experimental release (Dec 27 final deadline) and preservation of unsuccessful experiments as research. The [current work order and issue dispositions](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/308#issuecomment-7758925896) cover all open issues.
 
 | Dates (UTC) | Delivery checkpoint |
 |---|---|
 | Dec 16–17 | Capture soak and cleanup; select safe scope and candidate revision |
 | Dec 18–20 | In-scope safety/security fixes, isolation, exact candidate pin and start checks |
 | Dec 21–23 | Applicable candidate SQL, safety, qualification and failed-experiment analysis |
-| Dec 24–26 | Reproduction, Quick Start, limitations, evidence and final review |
-| Dec 27 | Maintainer Go/No-Go; publish only with all applicable evidence |
+| Dec 24 | Independent reproduction, Quick Start and final review |
+| Dec 25 | Target publication after all applicable evidence and approval |
+| Dec 26–27 | Contingency; Dec 27 final deadline; No-Go if evidence is missing |
 
-Target: standalone lifecycle, three-member HA, managed RW/RO, abrupt primary Pod failover and basic backup/new-cluster restore. Retain authentication, retention, truthful status, data integrity and every applicable safety/security check. Target v0.2 for supported VM loss/recovery, expanded partition/rebuild/drain, auto-rejoin/failback and unattended password rotation; v0.3+ for broader upgrades, CSI and optional monitoring. If HA safety is unproven, isolate it from a standalone-only release or record No-Go. No zero-RPO claim.
+Priority target: a fresh standalone-only release with lifecycle, managed RW/RO, basic backup/new-cluster restore, authentication, retention, truthful status, data integrity and security. HA and Pod failover are excluded unless separately proven safe within the deadline. [Standalone installer and contract proposal](https://github.com/cubrid-lab/cubrid-kubernetes-operator/pull/1241) starts admission isolation; full runtime isolation and evidence remain pending. Target v0.2 for HA recovery, VM/partition/rebuild/drain, auto-rejoin/failback and unattended password rotation; v0.3+ for broader upgrades, CSI and optional monitoring. No zero-RPO claim.
 
 The target does not yet replace the existing candidate contract below: ae43ed43 keeps its original verdicts and mandatory evidence. Any narrower candidate needs a reviewed explicit profile, safely excluded paths, matching scenario registry/verifier and negative tests; do not remove or relabel prior failures. ADR-0005, final-head security/CI, applicable SQL/VM evidence, independent reproduction and publication authority remain intact. No new fault authority.
 
