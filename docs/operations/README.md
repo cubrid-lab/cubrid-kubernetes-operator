@@ -24,14 +24,14 @@ followed end to end on a cluster by a maintainer other than its author
 
 | Task | Procedure | Notes |
 |---|---|---|
-| Install the Operator and create a standalone or HA cluster | [Install and verify SQL](#2-install-and-verify-sql--candidate-procedure-not-yet-signed-off), [HA cluster](#create-a-three-member-ha-cluster) | |
+| Install the Operator and create a standalone or HA cluster | [Install and verify SQL](#2-install-and-verify-sql--candidate-procedure-not-yet-signed-off), [HA cluster](#create-a-three-member-ha-cluster) | The HA cluster is outside the v0.1 standalone claim (targeted at v0.2) |
 | Check SQL access through the `-rw` and `-ro` Services | [Check access through the Broker Services](#check-access-through-the-broker-services) | Uses the client of the Kind end-to-end test |
 | Create a backup | [Create a backup](backup-restore.md#6-procedure-create-a-backup) | |
 | Restore into a new cluster | [Restore into a new cluster](backup-restore.md#7-procedure-restore-into-a-new-cluster) | No in-place restore exists |
 | Check a member that restarted on its own volume | [Check a member after its Pod restarted](#check-a-member-after-its-pod-restarted) | Read-only, plus one marker row |
-| Rebuild a member whose volume was lost | [Rebuilding a member](../observability.md#rebuilding-a-member) | Deletes the member's claim; UID-guarded. Needs a manual release of the write quarantine first; an Operator restart or leader change during the rebuild withdraws it (restore not started) or fails it (restore started) |
+| Rebuild a member whose volume was lost | [Rebuilding a member](../observability.md#rebuilding-a-member) | HA only; outside the v0.1 standalone claim (targeted at v0.2). Deletes the member's claim; UID-guarded. Needs a manual release of the write quarantine first; an Operator restart or leader change during the rebuild withdraws it (restore not started) or fails it (restore started) |
 | Upgrade or restart the Operator | [Upgrade note in ADR-0005 section 8](../adr/0005-failover-split-brain.md#8-write-path-quarantine-policy-113) | Read it first: writes through `-rw` can be refused, a manual release's exemption ends and a running rebuild can fail |
-| Release a write quarantine by hand | [Manual release](../observability.md#manual-release) | Accepts that acknowledged writes may be lost |
+| Release a write quarantine by hand | [Manual release](../observability.md#manual-release) | HA only; outside the v0.1 standalone claim (targeted at v0.2). Accepts that acknowledged writes may be lost |
 | Recover data from retained volumes of a deleted HA cluster | [Retained-volume recovery](retained-volume-recovery.md) | |
 | Uninstall | [Uninstall](#uninstall) | Deleting the CRDs deletes every cluster and backup |
 | Delete kept claims | [Deleting kept claims safely](data-retention.md#deleting-kept-claims-safely) | UID-guarded |
@@ -41,12 +41,12 @@ followed end to end on a cluster by a maintainer other than its author
 
 | Operation | Current documentation/evidence | Still required before supported use |
 |---|---|---|
-| Standalone/HA startup and SQL through Brokers | Kind S00–S02, HA bootstrap, some installed lab runs ([inventory](../../ROADMAP.md#implementation-and-validation-inventory)) | Pin the exact candidate and environment; independently reproduce installation from this guide (#125/#127) |
-| Native CUBRID master failover and Broker reconnection | Kind S03/S06; native-HA Docker POCs | VM fault and application SQL histories on the candidate (#115/#126) |
-| Managed write quarantine | The Operator scales the read-write Brokers to zero on a second active master or any unverified member, whatever its rank, beside one active master. The unverified-member quarantine releases automatically only after [fresh verification](../observability.md#the-write-quarantine). An administrator releases any quarantine by setting `database.cubrid.io/release-write-quarantine` to the current `status.writeQuarantine.releaseToken`, after fencing the recorded members and accepting that acknowledged writes may be lost; it is refused without exactly one active master ([manual release](../observability.md#manual-release)). Editing `status.writeQuarantine` by hand does not release it. Restrict `update`/`patch` on `cubridclusters` to administrators; the actor is in the API audit log. A member whose Node carries the administrator's `node.kubernetes.io/out-of-service:NoExecute` taint, added only after the VM was verified powered off, counts as fenced for the unverified-member release checks ([release on an out-of-service taint](../observability.md#release-on-an-out-of-service-taint)); before removing the taint, set `database.cubrid.io/return-to-service` to the member and require `status.writeQuarantine.enforcedTime` on the new `WriteQuarantinedMemberReturning` quarantine, with `returningMember` set to that member and the `generationID` created for this request ([return to service](../observability.md#return-to-service)). Write refusal through `-rw` after a force-deleted master Pod was seen in one Kind run; the taint release and the return to service are unit/envtest only ([inventory](../../ROADMAP.md#implementation-and-validation-inventory)) | Kind and VM-lab runs (S07–S08); new/existing connection evidence #115 |
+| Standalone/HA startup and SQL through Brokers (HA startup is outside the v0.1 standalone claim, targeted at v0.2) | Kind S00–S02, HA bootstrap, some installed lab runs ([inventory](../../ROADMAP.md#implementation-and-validation-inventory)) | Pin the exact candidate and environment; independently reproduce installation from this guide (#125/#127) |
+| Native CUBRID master failover and Broker reconnection (HA; outside the v0.1 standalone claim, targeted at v0.2) | Kind S03/S06; native-HA Docker POCs | VM fault and application SQL histories on the candidate (#115/#126) |
+| Managed write quarantine (HA; outside the v0.1 standalone claim, targeted at v0.2) | The Operator scales the read-write Brokers to zero on a second active master or any unverified member, whatever its rank, beside one active master. The unverified-member quarantine releases automatically only after [fresh verification](../observability.md#the-write-quarantine). An administrator releases any quarantine by setting `database.cubrid.io/release-write-quarantine` to the current `status.writeQuarantine.releaseToken`, after fencing the recorded members and accepting that acknowledged writes may be lost; it is refused without exactly one active master ([manual release](../observability.md#manual-release)). Editing `status.writeQuarantine` by hand does not release it. Restrict `update`/`patch` on `cubridclusters` to administrators; the actor is in the API audit log. A member whose Node carries the administrator's `node.kubernetes.io/out-of-service:NoExecute` taint, added only after the VM was verified powered off, counts as fenced for the unverified-member release checks ([release on an out-of-service taint](../observability.md#release-on-an-out-of-service-taint)); before removing the taint, set `database.cubrid.io/return-to-service` to the member and require `status.writeQuarantine.enforcedTime` on the new `WriteQuarantinedMemberReturning` quarantine, with `returningMember` set to that member and the `generationID` created for this request ([return to service](../observability.md#return-to-service)). Write refusal through `-rw` after a force-deleted master Pod was seen in one Kind run; the taint release and the return to service are unit/envtest only ([inventory](../../ROADMAP.md#implementation-and-validation-inventory)) | Kind and VM-lab runs (S07–S08); new/existing connection evidence #115 |
 | Backup and restore into a **new** cluster | S11/S12 installed-lab evidence, with documented unsuccessful/blocked variants | Repeat exact candidate-specific source, artifact, failure and data checks (#121/#126/#127) |
-| Retained-volume rejoin and PVC-loss rebuild | A member that holds suspect data stays held; explicit, token-approved replacement-storage rebuild (S10) is implemented and was run on the VM lab. Automatic rejoin of retained data (S09) and adoption of old volumes (#798) are not provided ([ROADMAP](../../ROADMAP.md#implementation-and-validation-inventory)) | Candidate-pinned S10 SQL and volume evidence, and an independent recovery procedure (#118) |
-| Voluntary node drain | [Accepted policy](../architecture/voluntary-disruption.md); PDB and Broker placement objects implemented with envtest coverage and VM-lab drain runs | The node drain lane (S15) ran on the VM lab, for a slave's node and the master's node: a cordon plus the Eviction API for the cluster's Pods, held about 12 s, on a three-worker layout with no spare node (#614, #90). A whole-node `kubectl drain`, a spare-node layout and a longer cordon were not run; a candidate-pinned run is still required |
+| Retained-volume rejoin and PVC-loss rebuild (HA; outside the v0.1 standalone claim, targeted at v0.2) | A member that holds suspect data stays held; explicit, token-approved replacement-storage rebuild (S10) is implemented and was run on the VM lab. Automatic rejoin of retained data (S09) and adoption of old volumes (#798) are not provided ([ROADMAP](../../ROADMAP.md#implementation-and-validation-inventory)) | Candidate-pinned S10 SQL and volume evidence, and an independent recovery procedure (#118) |
+| Voluntary node drain (HA drain qualification is outside the v0.1 standalone claim, targeted at v0.2) | [Accepted policy](../architecture/voluntary-disruption.md); PDB and Broker placement objects implemented with envtest coverage and VM-lab drain runs | The node drain lane (S15) ran on the VM lab, for a slave's node and the master's node: a cordon plus the Eviction API for the cluster's Pods, held about 12 s, on a three-worker layout with no spare node (#614, #90). A whole-node `kubectl drain`, a spare-node layout and a longer cordon were not run; a candidate-pinned run is still required |
 
 The status above is a **navigation summary**, not certification. The
 [ROADMAP inventory](../../ROADMAP.md#implementation-and-validation-inventory)
@@ -57,7 +57,8 @@ result and validation level.
 
 These limits apply to the reference configuration: a three-member HA cluster
 on the three-VM k3s lab, `local-path` volumes, CUBRID 11.4.7.1995. They
-describe present behavior. The [README](../../README.md) states the proposed
+describe present behavior. Every limit below except the one on `local-path`
+concerns HA, which is outside the v0.1 standalone claim and targeted at v0.2. The [README](../../README.md) states the proposed
 v0.1 claim and [ROADMAP.md](../../ROADMAP.md) holds the status of each item.
 
 - **Acknowledged writes can be lost while slaves are not copying the log
@@ -255,6 +256,10 @@ kubectl -n "$NS" wait cubridcluster/"$CLUSTER" --for=condition=Ready --timeout=1
 ```
 
 #### Create a three-member HA cluster
+
+An HA cluster is outside the v0.1 standalone claim; HA qualification is
+targeted at v0.2. The procedure stays here for those who run HA clusters
+before then.
 
 The repository has no HA sample. The manifest below follows the API's
 validation rules in

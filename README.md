@@ -123,20 +123,40 @@ whether the Brokers are available
 ([docs/observability.md](./docs/observability.md#conditions)); they do not
 prove that a client can run SQL.
 
-## v0.1 release scope and known HA limitations
+## v0.1 standalone release scope
 
-**Scope decision: 2026-11-21 UTC. v0.1 is not released or production-ready.**
-A release candidate must still pass its mandatory scenarios on the pinned
-CUBRID 11.4.x/amd64 three-worker reference lab and an independently reproduced
-runbook. The candidate freeze is targeted for **2026-12-07**, followed by
-repeated scenarios and a 24-hour soak (Dec 08–14), independent reproduction
-(Dec 15–20), and a conditional release review (Dec 21–27).
-See [ROADMAP.md](./ROADMAP.md#v01-release-calendar--2026-11-21-decision) and
-[the scenario contract](./docs/testing/scenario-contract.md#v01-candidate-acceptance--2026-11-21-decision).
-These dates do not waive incomplete evidence or authorize a lab fault or release.
+<a id="v01-release-scope-and-known-ha-limitations"></a>
 
-The following limitations are part of the **proposed v0.1 experimental claim**,
-not guarantees of zero data loss or general CUBRID HA safety:
+**v0.1 is standalone-only, not released and not production-ready**
+(maintainer decision of 2026-12-16 UTC). The v0.1 claim covers one CUBRID
+member with no slaves: the managed `-rw` and `-ro` Broker Services, cluster
+create and delete, volume retention, DBA authentication, a full backup and its
+restore into a new standalone cluster, and status that reports what was
+observed. A release candidate must still pass the applicable scenarios on the
+pinned CUBRID 11.4.x/amd64 reference lab and an independently reproduced
+runbook. The schedule and the status of each item are in
+[ROADMAP.md](./ROADMAP.md#minimum-scope-delivery-reset--2026-12-16-utc); this
+README repeats no dates. The current
+[scenario contract](./docs/testing/scenario-contract.md#v01-candidate-acceptance--2026-11-21-decision)
+applies until a reviewed standalone profile replaces it. No date waives
+incomplete evidence or authorizes a lab fault or a release.
+
+- **API group:** `database.cubrid.io` is not proven owned by this project
+  ([#20](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/20)).
+  The v0.1 experimental API may need a breaking CRD recreation in a later
+  version; do not assume an in-place upgrade.
+
+### HA limitations (HA is targeted at v0.2, not claimed in v0.1)
+
+The Operator also implements an HA cluster of one master and two slaves, with
+native CUBRID failover, managed write quarantine, member rebuild and rejoin
+handling. None of it is part of the v0.1 claim: HA, failover, write
+quarantine, member rebuild, rejoin, network-partition and VM-fault
+qualification are targeted at v0.2. Whoever runs an HA cluster today should
+read the following limits, which are not guarantees of zero data loss or of
+general CUBRID HA safety. Where they say a scenario is mandatory or required,
+they describe what qualifying an HA cluster needs, not the standalone v0.1
+claim:
 
 - **Actual VM power loss (S04):** the required outcome is observed role and
   managed-routing recovery. Recovery time and acknowledged-write loss are
@@ -169,10 +189,6 @@ not guarantees of zero data loss or general CUBRID HA safety:
   are deferred to v0.2. Preserve original volumes and follow the reviewed
   [manual export procedure for retained volumes](./docs/operations/retained-volume-recovery.md);
   an accepted rebuild request alone does not authorize deleting data.
-- **API group:** `database.cubrid.io` is not proven owned by this project
-  ([#20](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/20)).
-  The v0.1 experimental API may need a breaking CRD recreation in a later
-  version; do not assume an in-place upgrade.
 
 The earlier Kind regression for observing/enforcing quarantine under denied
 child writes ([#949](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/949))
@@ -191,7 +207,8 @@ alignment gaps are tracked in the scenario contract.
   every client the Broker NetworkPolicy admits can connect to it as `dba`.
   The password of a running HA cluster is changed by hand on every member
   and then in the Secret
-  ([the supported procedure](./docs/operations/dba-password.md#changing-the-password-of-a-running-ha-cluster)).
+  ([the supported procedure](./docs/operations/dba-password.md#changing-the-password-of-a-running-ha-cluster));
+  HA, and so this procedure, is not part of the v0.1 standalone claim.
   The Operator never applies a changed Secret value itself: it checks every
   member and reports a value that is not every member's password as
   `DBAPasswordRotationUnsupported`.
