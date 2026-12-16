@@ -1,5 +1,21 @@
 # v0.1.0 candidate `ae43ed43`: runbook for the S04 power-off runs and the 24-hour soak
 
+> [!NOTE]
+> **Scope after the 2026-12-16 UTC reduction of v0.1 to a standalone-only
+> release** ([work order on #308](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/308#issuecomment-7758925896),
+> draft [#1241](https://github.com/cubrid-lab/cubrid-kubernetes-operator/pull/1241)).
+> The text below is kept unchanged as the record of the `ae43ed43` HA campaign.
+>
+> - The power-off of a worker VM (section b) and the slave-node drain
+>   (section c) were procedures for the `ae43ed43` HA campaign. They move to
+>   v0.2 with HA.
+> - The soak (section a) applies to the standalone profile only after the
+>   maintainer decides its length and repetition count, as #1241 says. As
+>   written here it runs the installed HA harness (lane
+>   `lab-installed-ha-soak`, record `LAB01`), not a standalone cluster.
+> - Nothing in this runbook authorizes a run. Every lab run still needs its
+>   own approval, #122 announcement and Lease.
+
 Prepared 2026-12-11 UTC, off-lab, from the frozen candidate checkout
 (`ae43ed43caa493c1b6c87beaf5d511de683e5bc0`) and read-only reads of issues
 #126, #122 and #80. Nothing was run on the lab, and nothing was posted to
