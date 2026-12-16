@@ -1,0 +1,55 @@
+# Standalone release profile proposal
+
+This is a prospective replacement candidate for #126, not a disposition of
+the frozen ae43ed43 campaign. Its original contract, evidence and No-Go
+inputs remain unchanged. Do not use this proposal as publication authority.
+
+## Scope and isolation
+
+A fresh install in the pinned reference environment only: one CUBRID 11.4.x
+member, managed read-write and read-only access to that member, standalone
+database lifecycle and retention, authenticated access, basic full backup
+and restore into a new standalone cluster, and truthful status. No HA,
+failover, member rebuild, automatic rejoin, unattended password rotation,
+rolling upgrade, VM or network fault recovery claims.
+
+The candidate overlay appends an admission rule to the generated CubridCluster
+CRD without altering the base schema. Build explicitly with
+`make build-installer INSTALL_PROFILE=standalone IMG=<manager-digest> IM_IMG=<instance-manager-digest>`.
+The existing default and publication workflows are unchanged. Before selecting
+this profile, review all controller/API/annotation paths, prove unsupported
+operations cannot execute, and require a fresh environment without existing
+CubridCluster objects or legacy HA workloads. Admission alone does not stop
+reconciliation of pre-existing objects; never apply this overlay to downgrade
+a populated lab. The release packaging and checker must bind the exact
+standalone installer and image identities, reject the unguarded installer,
+and fail closed for an unknown or absent profile when publishing this profile.
+
+## Proposed acceptance contract
+
+All checks below use the exact replacement candidate and installer.
+The existing full-profile verifier continues to judge old evidence unchanged.
+A separately reviewed standalone registry and verifier must require the
+following, with real positive and negative evidence; a filter of the current
+HA matrix is not sufficient.
+
+| Required result | Acceptance |
+| --- | --- |
+| Installation and isolation | Fresh install, standalone admitted, otherwise valid three-member HA rejected for the profile rule, unsupported rebuild/HA actions unable to execute. Verify deletion and cleanup. |
+| Standalone lifecycle | S00 and LAB00: real SQL, committed rows retained across Pod replacement, read-only write rejected, truthful status. |
+| Retention | S13 retain/delete for standalone: retain preserves the owned data, delete removes only intended resources. |
+| Authentication and security | Standalone DBA credentials, Instance Manager authorization and negative requests, no credential leakage, final-head security checks and built image toolchain provenance. |
+| Standalone backup | Full backup of actual standalone DB, verified manifest and checksums, denied credentials/failed upload never reported Completed; source unchanged. |
+| Standalone restore | Restore into fresh single-member target, exact known-point data and successful new writes; tampered artifact and occupied target refused; failed restore never starts incomplete data. |
+| Durability and review | Standalone workload and capacity observation; explicit decision on appropriate soak and repetition count; independent installation and backup/restore reproduction; release approval. |
+
+Existing S11/S12 successful lanes require LAB01 and the exact restore runner
+creates a three-member target. They cannot establish this profile by renaming
+their output or dropping LAB01. Add standalone result keys and isolated
+runners with the same artifact, SQL and safety oracles; verify rejected
+wrong-profile, missing, malformed, failed and foreign-candidate evidence.
+No standalone Go verdict until those implementations and acceptance decisions
+exist. Preserve the #1224 restore cleanup fix and #1227 security fix as
+candidate prerequisites. #1225/#1226 may be deferred only after their
+reachable paths are demonstrably excluded. Reuse the existing lab controls
+and do not authorize any experiment here.
