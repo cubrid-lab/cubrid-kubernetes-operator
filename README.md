@@ -128,7 +128,7 @@ prove that a client can run SQL.
 <a id="v01-release-scope-and-known-ha-limitations"></a>
 
 **v0.1 is standalone-only, not released and not production-ready**
-(maintainer decision of 2026-12-16 UTC). The v0.1 claim covers one CUBRID
+([maintainer decision of 2026-12-16 UTC](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/308#issuecomment-7774446264)). The v0.1 claim covers one CUBRID
 member with no slaves: the managed `-rw` and `-ro` Broker Services, cluster
 create and delete, volume retention, DBA authentication, a full backup and its
 restore into a new standalone cluster, and status that reports what was
