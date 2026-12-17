@@ -341,7 +341,11 @@ Three workflows take part, and only the last one publishes.
   ```
 
   The install profile is required, with no default, and is passed to the
-  verify job; the publish job checks the verified `install.yaml` against it
+  verify job. A `v0.1.x` version is accepted only with `standalone`, the
+  profile the v0.1 line ships
+  ([#308](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/308#issuecomment-7774446264));
+  other versions take either profile, and the dry run accepts both for any
+  version; the publish job checks the verified `install.yaml` against it
   again with its own copy of the checker, and requires `release-dry-run.json`
   to name the same profile. Both digests are required: they are the candidate's, as the candidate
   record names them ([promote mode](#promote-mode-the-candidate-images-copied-by-digest)).

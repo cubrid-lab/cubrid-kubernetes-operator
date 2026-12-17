@@ -99,10 +99,14 @@ jobs:
           fi
 
       # The installer profile has no default; also before anything is fetched
-      # and not echoed.
+      # and not echoed. The v0.1 line ships only the standalone profile
+      # (#308), so a v0.1.x release cannot be published with the full
+      # installer whatever the caller asks for. Other versions take either
+      # profile; the release dry run keeps accepting both.
       - name: Check the install profile
         env:
           INPUT_INSTALL_PROFILE: ${{ inputs.install-profile }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           case "$INPUT_INSTALL_PROFILE" in
             full | standalone) ;;
@@ -111,6 +115,10 @@ jobs:
               exit 1
               ;;
           esac
+          if [[ "$INPUT_VERSION" =~ ^v0\.1\.(0|[1-9][0-9]*)$ ]] && [ "$INPUT_INSTALL_PROFILE" != standalone ]; then
+            echo "::error::v0.1 releases publish only the standalone install profile"
+            exit 1
+          fi
 
       # The candidate digests, also before anything is fetched and not echoed.
       - name: Check the format of the candidate image digests

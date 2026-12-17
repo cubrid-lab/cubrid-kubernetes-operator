@@ -34,6 +34,7 @@ const (
 		"self.topology.readReplicas == 0"
 	standaloneMsg = "the standalone release profile requires HA disabled and exactly one member"
 	profileExpr   = "${{ inputs.install-profile }}"
+	versionExpr   = "${{ inputs.version }}"
 	dispatch      = "workflow_dispatch"
 	profileFull   = "full"
 	profileAlone  = "standalone"
@@ -126,6 +127,54 @@ func TestInstallProfileFormat(t *testing.T) {
 			if strings.Contains(out, injectedCmd) {
 				t.Errorf("%s: profile %q was echoed\n%s", c.file, v.value, out)
 			}
+		}
+	}
+}
+
+// publish.yml binds the v0.1 line to the standalone profile (#308): a v0.1.x
+// release with the full profile stops before anything is fetched, and other
+// versions keep both profiles. The dry run does not bind versions.
+func TestPublishBindsVersionZeroOneToStandalone(t *testing.T) {
+	_, pub := readWorkflow(t, "publish.yml")
+	var script string
+	for _, s := range pub.Jobs["release-commit"].Steps {
+		if s.Name == profileStepName {
+			script = s.Run
+			if s.Env["INPUT_VERSION"] != versionExpr {
+				t.Errorf("the profile step's INPUT_VERSION is %q", s.Env["INPUT_VERSION"])
+			}
+		}
+	}
+	if script == "" {
+		t.Fatalf("publish.yml has no step %q", profileStepName)
+	}
+	for _, c := range []struct {
+		version, profile string
+		ok               bool
+	}{
+		{version, profileAlone, true},
+		{version, profileFull, false},
+		{"v0.1.7", profileFull, false},
+		{"v0.1.12", profileAlone, true},
+		{"v0.2.0", profileFull, true},
+		{"v0.2.0", profileAlone, true},
+		{"v1.1.0", profileFull, true},
+		{"v0.10.0", profileFull, true},
+		{version, "", false},
+	} {
+		code, out := runStep(t, t.TempDir(), script, "INPUT_INSTALL_PROFILE="+c.profile, "INPUT_VERSION="+c.version)
+		if (code == 0) != c.ok {
+			t.Errorf("version %s profile %q: exit %d, want ok=%t\n%s", c.version, c.profile, code, c.ok, out)
+		}
+	}
+	_, dry := readWorkflow(t, dryRunFile)
+	for _, s := range dry.Jobs["build-images"].Steps {
+		if s.Name != profileStepName {
+			continue
+		}
+		code, out := runStep(t, t.TempDir(), s.Run, "INPUT_INSTALL_PROFILE="+profileFull, "INPUT_VERSION="+version)
+		if code != 0 {
+			t.Errorf("the dry run refuses a full-profile v0.1.0 rehearsal: exit %d\n%s", code, out)
 		}
 	}
 }
