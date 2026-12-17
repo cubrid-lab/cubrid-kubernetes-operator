@@ -36,7 +36,7 @@ name: Release Dry Run
 # tag, the digests, the revision label and that the commit is the release PR
 # merge commit, so a release publishes exactly the tested bytes.
 #
-# Run it from main: `gh workflow run release-dry-run.yml -f sha=<full sha> -f version=vX.Y.Z`,
+# Run it from main: `gh workflow run release-dry-run.yml -f sha=<full sha> -f version=vX.Y.Z -f install-profile=<full|standalone>`,
 # adding `-f manager-digest=sha256:... -f instance-manager-digest=sha256:...`
 # for promote mode.
 # The publishing workflow (publish.yml) calls it as its verify job, with
@@ -50,6 +50,9 @@ on:
         required: true
       version:
         description: "Proposed release version, vMAJOR.MINOR.PATCH (for example v0.1.0)"
+        required: true
+      install-profile:
+        description: "Installer profile to render: full or standalone (make build-installer INSTALL_PROFILE); no default"
         required: true
       manager-digest:
         description: "Promote mode: the candidate manager digest (sha256:...) of main-<sha>; empty builds the images"
@@ -71,6 +74,10 @@ on:
         required: true
       version:
         description: "Release version, vMAJOR.MINOR.PATCH"
+        type: string
+        required: true
+      install-profile:
+        description: "Installer profile to render: full or standalone; no default"
         type: string
         required: true
       manager-digest:
@@ -248,6 +255,22 @@ jobs:
             echo "mode=$mode"
             echo "dev-images-run=$DEV_IMAGES_RUN"
           } >> "$GITHUB_OUTPUT"
+
+      # The installer profile has no default: an empty or unknown value stops
+      # the run here, before anything is fetched, and is not echoed. The
+      # profile picks which kustomize configuration make build-installer
+      # renders (#124, #308).
+      - name: Check the install profile
+        env:
+          INPUT_INSTALL_PROFILE: ${{ inputs.install-profile }}
+        run: |
+          case "$INPUT_INSTALL_PROFILE" in
+            full | standalone) ;;
+            *)
+              echo "::error::install-profile must be full or standalone"
+              exit 1
+              ;;
+          esac
 
       # Begin from the trusted workflow commit, not untrusted inputs.sha.
       # Fetch full history to validate both workflow and candidate against
@@ -553,18 +576,35 @@ jobs:
       # whose Makefile ignores IM_IMG still fails the requirement below.
       # Both images are named by tag and the digest the build reported
       # (name:tag@sha256:...), so an installed release runs exactly these
-      # bytes even if the tag is later moved.
+      # bytes even if the tag is later moved. INSTALL_PROFILE is the input
+      # build-images checked; a commit whose Makefile ignores it fails the
+      # profile check below.
       - name: Build the installer manifest
         env:
           VERSION: ${{ inputs.version }}
           MANAGER_DIGEST: ${{ needs.build-images.outputs.manager-digest }}
           IM_DIGEST: ${{ needs.build-images.outputs.instance-manager-digest }}
+          INSTALL_PROFILE: ${{ inputs.install-profile }}
         run: |
-          make build-installer IMG="$REGISTRY/manager:$VERSION@$MANAGER_DIGEST" IM_IMG="$REGISTRY/instance-manager:$VERSION@$IM_DIGEST"
+          make build-installer IMG="$REGISTRY/manager:$VERSION@$MANAGER_DIGEST" IM_IMG="$REGISTRY/instance-manager:$VERSION@$IM_DIGEST" INSTALL_PROFILE="$INSTALL_PROFILE"
           changed=$(git status --porcelain)
           if [ -n "$changed" ]; then
             echo "$changed"
             echo "::error::make build-installer changed tracked files; the commit's generated files are stale"
+            exit 1
+          fi
+
+      # The CubridCluster CRD in install.yaml must match the profile: in the
+      # standalone profile every served version carries the exact rule
+      # config/release-standalone adds (HA disabled, exactly one member) once;
+      # in the full profile no version carries it. The checker is the
+      # workflow's own copy; publish.yml repeats this check on its own runner.
+      - name: Check the installer profile
+        env:
+          INSTALL_PROFILE: ${{ inputs.install-profile }}
+        run: |
+          if ! "$RUNNER_TEMP/check-installer-image" -manifest dist/install.yaml -profile "$INSTALL_PROFILE"; then
+            echo "::error::install.yaml was not rendered for the requested install profile"
             exit 1
           fi
 
@@ -595,6 +635,7 @@ jobs:
           MODE: ${{ needs.build-images.outputs.mode }}
           RELEASE_COMMIT_CHECKED: ${{ needs.build-images.outputs.release-commit-checked }}
           DEV_IMAGES_RUN: ${{ needs.build-images.outputs.dev-images-run }}
+          INSTALL_PROFILE: ${{ inputs.install-profile }}
         run: |
           for d in "$MANAGER_DIGEST" "$IM_DIGEST"; do
             if [[ ! "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -645,12 +686,13 @@ jobs:
             --arg installer "$(sum "$out/install.yaml")" \
             --argjson imBuilt "$im_built" --arg imUsed "$im_used" \
             --arg mode "$MODE" --arg releaseCommitChecked "$RELEASE_COMMIT_CHECKED" \
-            --arg devImagesRun "$DEV_IMAGES_RUN" \
+            --arg devImagesRun "$DEV_IMAGES_RUN" --arg installProfile "$INSTALL_PROFILE" \
             '{
               dryRun: true,
               published: false,
               version: $version,
               commit: $commit,
+              installProfile: $installProfile,
               mode: $mode,
               promotedFrom: (if $mode == "promote" then
                 {tag: ("main-" + $commit), releaseMergeCommitChecked: ($releaseCommitChecked == "true"),

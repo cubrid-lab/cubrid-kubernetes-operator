@@ -1,0 +1,234 @@
+// Copyright 2026.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package release
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// The install profile (#124, #308) picks which kustomize configuration make
+// build-installer renders: full or standalone. It has no default anywhere,
+// so a release cannot ship a profile nobody chose.
+
+const (
+	profileInput     = "install-profile"
+	profileStepName  = "Check the install profile"
+	profileCheckStep = "Check the installer profile"
+	standaloneRule   = "!self.highAvailability.enabled && self.topology.promotableMembers == 1 && " +
+		"self.topology.readReplicas == 0"
+	standaloneMsg = "the standalone release profile requires HA disabled and exactly one member"
+	profileExpr   = "${{ inputs.install-profile }}"
+	dispatch      = "workflow_dispatch"
+	profileFull   = "full"
+	profileAlone  = "standalone"
+)
+
+// The input is required, with no default, in every way the dry run and the
+// publishing workflow start.
+func TestInstallProfileInputIsRequired(t *testing.T) {
+	_, dry := readWorkflow(t, dryRunFile)
+	_, pub := readWorkflow(t, "publish.yml")
+	for _, c := range []struct {
+		file, trigger string
+		on            map[string]any
+	}{
+		{dryRunFile, dispatch, dry.On},
+		{dryRunFile, "workflow_call", dry.On},
+		{"publish.yml", dispatch, pub.On},
+	} {
+		trigger, _ := c.on[c.trigger].(map[string]any)
+		inputs, _ := trigger["inputs"].(map[string]any)
+		in, ok := inputs[profileInput].(map[string]any)
+		if !ok {
+			t.Errorf("%s %s has no %s input", c.file, c.trigger, profileInput)
+			continue
+		}
+		if in["required"] != true {
+			t.Errorf("%s %s: %s is not required", c.file, c.trigger, profileInput)
+		}
+		if _, set := in["default"]; set {
+			t.Errorf("%s %s: %s has a default %v", c.file, c.trigger, profileInput, in["default"])
+		}
+	}
+	if v := pub.Jobs["verify"].With[profileInput]; v != profileExpr {
+		t.Errorf("publish.yml passes the dry run %s %v; want its own input", profileInput, v)
+	}
+}
+
+// Both workflows refuse an empty or unknown profile before anything is
+// fetched, without echoing it.
+func TestInstallProfileFormat(t *testing.T) {
+	_, dry := readWorkflow(t, dryRunFile)
+	_, pub := readWorkflow(t, "publish.yml")
+	const injectedCmd = "::warning::injected"
+	for _, c := range []struct {
+		file string
+		job  anyJob
+	}{
+		{dryRunFile, dry.Jobs["build-images"]},
+		{"publish.yml", pub.Jobs["release-commit"]},
+	} {
+		profile, clone := -1, -1
+		for k, s := range c.job.Steps {
+			switch {
+			case s.Name == profileStepName:
+				profile = k
+			case clone < 0 && (s.Uses != "" || strings.Contains(s.Run, "git ") || strings.Contains(s.Run, "gh ")):
+				clone = k
+			}
+		}
+		if profile < 0 {
+			t.Errorf("%s has no step %q", c.file, profileStepName)
+			continue
+		}
+		if clone >= 0 && clone < profile {
+			t.Errorf("%s: step %q runs after step %q fetched something", c.file, profileStepName, c.job.Steps[clone].Name)
+		}
+		s := c.job.Steps[profile]
+		if s.Env["INPUT_INSTALL_PROFILE"] != profileExpr || strings.Contains(s.Run, "${{") {
+			t.Errorf("%s: the profile reaches the step other than through its environment", c.file)
+		}
+		for _, v := range []struct {
+			value string
+			ok    bool
+		}{
+			{profileFull, true},
+			{profileAlone, true},
+			{"", false},
+			{"ha", false},
+			{"Standalone", false},
+			{" standalone", false},
+			{"standalone ", false},
+			{"standalone\n" + injectedCmd, false},
+			{"full|standalone", false},
+			{"*", false},
+		} {
+			code, out := runStep(t, t.TempDir(), s.Run, "INPUT_INSTALL_PROFILE="+v.value)
+			if (code == 0) != v.ok {
+				t.Errorf("%s: profile %q: exit %d, want ok=%t\n%s", c.file, v.value, code, v.ok, out)
+			}
+			if strings.Contains(out, injectedCmd) {
+				t.Errorf("%s: profile %q was echoed\n%s", c.file, v.value, out)
+			}
+		}
+	}
+}
+
+// The installer job renders the requested profile, checks the rendered CRD
+// with the workflow's own checker before writing the record, and records
+// the profile, so SHA256SUMS covers it.
+func TestDryRunRendersAndChecksTheInstallProfile(t *testing.T) {
+	_, _, j := readDryRun(t)
+	build := j.Steps[stepIndex(t, j, "Build the installer manifest")]
+	if build.Env["INSTALL_PROFILE"] != profileExpr ||
+		!strings.Contains(build.Run, `make build-installer `) ||
+		!strings.Contains(build.Run, ` INSTALL_PROFILE="$INSTALL_PROFILE"`) {
+		t.Errorf("the installer is not rendered with the requested profile:\n%s", build.Run)
+	}
+	checkIdx := stepIndex(t, j, profileCheckStep)
+	if checkIdx < stepIndex(t, j, "Build the installer manifest") ||
+		checkIdx > stepIndex(t, j, "Record the digests and checksums") {
+		t.Error("the installer profile is not checked between the build and the record")
+	}
+	check := j.Steps[checkIdx]
+	const runChecker = `"$RUNNER_TEMP/check-installer-image" -manifest dist/install.yaml -profile "$INSTALL_PROFILE"`
+	if check.Env["INSTALL_PROFILE"] != profileExpr || !strings.Contains(check.Run, runChecker) {
+		t.Errorf("the profile check does not run the workflow's checker on dist/install.yaml:\n%s", check.Run)
+	}
+	record := j.Steps[stepIndex(t, j, "Record the digests and checksums")]
+	if record.Env["INSTALL_PROFILE"] != profileExpr ||
+		!strings.Contains(record.Run, "installProfile: $installProfile") {
+		t.Error("the record does not name the install profile")
+	}
+
+	runnerTemp := t.TempDir()
+	checker := filepath.Join(runnerTemp, "check-installer-image")
+	cmd := exec.Command("go", "build", "-o", checker, "./hack/check-installer-image")
+	cmd.Dir = repoRoot()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build the checker: %v\n%s", err, out)
+	}
+	crd := func(validations string) string {
+		return `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: cubridclusters.database.cubrid.io
+spec:
+  versions:
+  - name: v1alpha1
+    served: true
+    schema:
+      openAPIV3Schema:
+        properties:
+          spec:
+            x-kubernetes-validations: ` + validations + "\n"
+	}
+	standalone := crd(`[{rule: "` + standaloneRule + `", message: "` + standaloneMsg + `"}]`)
+	full := crd("[]")
+	for _, c := range []struct {
+		name, manifest, profile string
+		ok                      bool
+	}{
+		{"standalone render", standalone, profileAlone, true},
+		{"full render", full, profileFull, true},
+		{"full render, standalone requested", full, profileAlone, false},
+		{"standalone render, full requested", standalone, profileFull, false},
+		{"empty profile", standalone, "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			work := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(work, "dist"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(work, "dist", "install.yaml"), []byte(c.manifest), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			code, out := runStep(t, work, check.Run, "RUNNER_TEMP="+runnerTemp, "INSTALL_PROFILE="+c.profile)
+			if (code == 0) != c.ok {
+				t.Errorf("exit %d; want ok=%t\n%s", code, c.ok, out)
+			}
+		})
+	}
+}
+
+// publish.yml repeats the profile check on its own runner with the trusted
+// checker, and requires the downloaded record to name the same profile.
+func TestPublishChecksTheInstallProfile(t *testing.T) {
+	_, wf := readWorkflow(t, "publish.yml")
+	pub := wf.Jobs["publish-production"]
+	for _, s := range pub.Steps {
+		if s.Name != "Check the verified files against the build outputs" {
+			continue
+		}
+		if s.Env["INSTALL_PROFILE"] != profileExpr {
+			t.Errorf("the check's INSTALL_PROFILE is %q", s.Env["INSTALL_PROFILE"])
+		}
+		for _, want := range []string{
+			`"$checker" -manifest "$verified/install.yaml" -profile "$INSTALL_PROFILE"`,
+			`.installProfile == $p`,
+			`--arg p "$INSTALL_PROFILE"`,
+		} {
+			if !strings.Contains(s.Run, want) {
+				t.Errorf("the check does not contain %q", want)
+			}
+		}
+		return
+	}
+	t.Fatal("publish.yml has no step that checks the verified files")
+}

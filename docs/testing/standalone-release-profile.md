@@ -16,7 +16,12 @@ rolling upgrade, VM or network fault recovery claims.
 The candidate overlay appends an admission rule to the generated CubridCluster
 CRD without altering the base schema. Build explicitly with
 `make build-installer INSTALL_PROFILE=standalone IMG=<manager-digest> IM_IMG=<instance-manager-digest>`.
-The existing default and publication workflows are unchanged. Before selecting
+The default stays `full`. The release dry run and the publishing workflow
+take a required `install-profile` input with no default, render the
+installer with it, check that the rendered CubridCluster CRD carries the
+standalone rule exactly when the profile is `standalone`, and record the
+profile in `release-dry-run.json`, which `SHA256SUMS` covers
+([release dry run](release-version-check.md#release-dry-run)). Before selecting
 this profile, review all controller/API/annotation paths, prove unsupported
 operations cannot execute, and require a fresh environment without existing
 CubridCluster objects or legacy HA workloads. Admission alone does not stop
