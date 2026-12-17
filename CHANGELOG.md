@@ -3,7 +3,19 @@
 ## 0.1.0 (2026-12-17)
 
 
+### Supported scope and known limitations
+
+- Experimental, pre-1.0. The API is `v1alpha1`, and the ownership of its API group is not decided (#20), so the group may change before 1.0. The qualification of this release (#126, independent reproduction #127) is tracked in `ROADMAP.md` and was not complete when these notes were written; nothing here is a qualified guarantee.
+- This release supports only a standalone cluster with one member (`highAvailability.enabled: false`, one promotable member, no read replicas), as decided on #308. The HA development listed under Features and Bug Fixes ships in the Operator but is not supported in this release: HA clusters, CUBRID failover, the write quarantine of the managed `-rw` path, member rebuilds and backup from an HA standby are tracked in the v0.2 milestone. Install with the standalone installer profile, which rejects other topologies at admission, into a cluster with no earlier HA workloads.
+- No high availability: while the one member, its node or its volume is unavailable, so is the database. A lost volume is recovered only by a restore from a backup into a new cluster. The Operator creates no bucket and deletes no backup object.
+- The targeted environment is CUBRID 11.4.x (reference 11.4.7.1995) on linux/amd64 with node-local `rancher.io/local-path` storage. Kubernetes 1.37 is the dependency and test target; the supported range, CSI drivers and zone resilience are unverified (`docs/compatibility.md`). The member sysctls need Kubernetes 1.29 or later and a node kernel of 4.5 or later, and only an Operator and Instance Manager built from the same commit are supported.
+- After an Operator update, the member Pod is replaced only when you delete it by hand (`OnDelete` update strategy).
+- `csql` sessions can end with errors -199 and -111 after their statements have already printed results (#238). The cause is unknown; treat such a statement as having an unknown outcome and check the data before re-running a write.
+
+
 ### Features
+
+These entries record all development since the last release, including HA work that this release does not support. The supported scope is the standalone cluster described above.
 
 * **api:** let an HA cluster take its DBA password from a Secret ([#835](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/835)) ([dbb850e](https://github.com/cubrid-lab/cubrid-kubernetes-operator/commit/dbb850e17eeb166ed166b5475f6a3ea3d6ce28f7))
 * **api:** record the copy of a member rebuild in the status ([#1046](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/1046)) ([9be40b3](https://github.com/cubrid-lab/cubrid-kubernetes-operator/commit/9be40b3553034c7b71bbe3518341ec536d6ab16a))
@@ -115,12 +127,3 @@
 * **test:** preserve copier clues when acknowledged writes are missing ([795bdbf](https://github.com/cubrid-lab/cubrid-kubernetes-operator/commit/795bdbf64a0c6c01a8de2fe1e9a62a00460e18f6)), refs [#416](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/416)
 * **test:** record an old release token's effect as unknown when the quarantine ended unobserved ([#1148](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/1148)) ([31ee454](https://github.com/cubrid-lab/cubrid-kubernetes-operator/commit/31ee454fb83a6348a879ae9d175b712f4be0ee83)), refs [#115](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/115)
 * **test:** treat an invalid Ginkgo focus or skip pattern as not selected ([#1147](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/1147)) ([2092be0](https://github.com/cubrid-lab/cubrid-kubernetes-operator/commit/2092be0ae9db00f86f6708d0ec98e3abd8dbd0eb))
-
-### Known limitations
-
-- Experimental, pre-1.0. The API is `v1alpha1`, and the ownership of its API group is not decided (#20), so the group may change before 1.0. The qualification of this release (#126, independent reproduction #127) is tracked in `ROADMAP.md` and was not complete when these notes were written; nothing here is a qualified guarantee.
-- This release supports only a standalone cluster with one member (`highAvailability.enabled: false`, one promotable member, no read replicas), as decided on #308. The HA code listed above ships in the Operator but is not supported in this release: HA clusters, CUBRID failover, the write quarantine of the managed `-rw` path, member rebuilds and backup from an HA standby are tracked in the v0.2 milestone. Install with the standalone installer profile, which rejects other topologies at admission, into a cluster with no earlier HA workloads.
-- No high availability: while the one member, its node or its volume is unavailable, so is the database. A lost volume is recovered only by a restore from a backup into a new cluster. The Operator creates no bucket and deletes no backup object.
-- The targeted environment is CUBRID 11.4.x (reference 11.4.7.1995) on linux/amd64 with node-local `rancher.io/local-path` storage. Kubernetes 1.37 is the dependency and test target; the supported range, CSI drivers and zone resilience are unverified (`docs/compatibility.md`). The member sysctls need Kubernetes 1.29 or later and a node kernel of 4.5 or later, and only an Operator and Instance Manager built from the same commit are supported.
-- After an Operator update, the member Pod is replaced only when you delete it by hand (`OnDelete` update strategy).
-- `csql` sessions can end with errors -199 and -111 after their statements have already printed results (#238). The cause is unknown; treat such a statement as having an unknown outcome and check the data before re-running a write.
