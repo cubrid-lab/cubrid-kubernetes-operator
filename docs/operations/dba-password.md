@@ -318,7 +318,8 @@ under [Changing the password of a running HA cluster](#changing-the-password-of-
 you change the password by hand on every member, put the new value in the
 Secret, and the Operator checks that every member accepts it. The procedure
 was validated on HA clusters only; it has not been tried on a standalone
-cluster. Rotation that the Operator applies by itself, without the manual
+cluster. HA, and so this procedure, is not part of the v0.1 standalone claim;
+HA qualification is targeted at v0.2. Rotation that the Operator applies by itself, without the manual
 steps, is backlog work in
 [#1166](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/1166).
 
@@ -392,6 +393,8 @@ it asks again at its next reconcile and reports the same state.
 This is the supported way to change the DBA password of a running HA cluster
 (maintainer decision of 2026-11-26 on
 [#1012](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/1012#issuecomment-7178159077)).
+HA is not part of the v0.1 standalone claim and is targeted at v0.2, so this
+procedure is not part of the v0.1 claim either.
 The steps below were validated, all on CUBRID 11.4.7.1995:
 
 - in local Docker, on a three-member HA group outside Kubernetes, with
