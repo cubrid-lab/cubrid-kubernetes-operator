@@ -654,7 +654,7 @@ spec:
 				"CREATED=c", "BUILT=b", "WORKFLOW_SHA="+otherSHA, "RUN_ID=1", "RUN_ATTEMPT=1",
 				"MANAGER_DIGEST="+digest, "MANAGER_ID="+digest, "IM_DIGEST="+digest, "IM_ID="+digest,
 				"MANAGER_ARCHIVE="+archiveSums["manager.oci.tar"], "IM_ARCHIVE="+archiveSums["instance-manager.oci.tar"],
-				"RUNNER_TEMP="+runnerTemp, "GITHUB_OUTPUT="+outFile)
+				"RUNNER_TEMP="+runnerTemp, "GITHUB_OUTPUT="+outFile, "INSTALL_PROFILE=standalone")
 			if code != 0 {
 				t.Fatalf("the record step failed: exit %d\n%s", code, out)
 			}
@@ -666,6 +666,9 @@ spec:
 			record, _ := os.ReadFile(filepath.Join(runnerTemp, "release-dry-run", "release-dry-run.json"))
 			if !strings.Contains(string(record), fmt.Sprintf(`"usesBuiltInstanceManagerImage": %t`, c.built)) {
 				t.Errorf("the record does not say usesBuiltInstanceManagerImage %t:\n%s", c.built, record)
+			}
+			if !strings.Contains(string(record), `"installProfile": "standalone"`) {
+				t.Errorf("the record does not name the install profile:\n%s", record)
 			}
 		})
 	}
