@@ -286,7 +286,9 @@ func TestPublishChecksTheInstallProfile(t *testing.T) {
 
 // recordCheck matches the publish step's check of the dry-run record: the jq
 // options and the filter it gives jq.
-var recordCheck = regexp.MustCompile(`jq (-[a-z]+) --arg v "\$VERSION" --arg c "\$SHA" --arg p "\$INSTALL_PROFILE" \\\s*'([^']*)'\s*\\\s*"\$verified/release-dry-run\.json"`)
+var recordCheck = regexp.MustCompile(
+	`jq (-[a-z]+) --arg v "\$VERSION" --arg c "\$SHA" --arg p "\$INSTALL_PROFILE" \\\s*` +
+		`'([^']*)'\s*\\\s*"\$verified/release-dry-run\.json"`)
 
 // The dry run writes one record object. jq reports the status of its last
 // output only, so the publish step reads the file as a whole: a record that
