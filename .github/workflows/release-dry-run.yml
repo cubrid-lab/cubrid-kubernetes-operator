@@ -150,6 +150,20 @@ jobs:
     outputs:
       run-id: ${{ steps.run.outputs.run-id }}
     steps:
+      # First and unconditional, so an unknown profile is refused in promote
+      # mode before this job clones the run check or lists any workflow run.
+      - name: Check the install profile
+        env:
+          INPUT_INSTALL_PROFILE: ${{ inputs.install-profile }}
+        run: |
+          case "$INPUT_INSTALL_PROFILE" in
+            full | standalone) ;;
+            *)
+              echo "::error::install-profile must be full or standalone"
+              exit 1
+              ;;
+          esac
+
       - name: Clone the run check
         if: inputs.manager-digest != '' || inputs.instance-manager-digest != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

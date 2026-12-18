@@ -80,11 +80,13 @@ func TestInstallProfileFormat(t *testing.T) {
 	_, pub := readWorkflow(t, "publish.yml")
 	const injectedCmd = "::warning::injected"
 	for _, c := range []struct {
-		file string
-		job  anyJob
+		file  string
+		job   anyJob
+		first bool
 	}{
-		{dryRunFile, dry.Jobs["build-images"]},
-		{"publish.yml", pub.Jobs["release-commit"]},
+		{dryRunFile, dry.Jobs["dev-images-run"], true},
+		{dryRunFile, dry.Jobs["build-images"], false},
+		{"publish.yml", pub.Jobs["release-commit"], false},
 	} {
 		profile, clone := -1, -1
 		for k, s := range c.job.Steps {
@@ -98,6 +100,14 @@ func TestInstallProfileFormat(t *testing.T) {
 		if profile < 0 {
 			t.Errorf("%s has no step %q", c.file, profileStepName)
 			continue
+		}
+		if c.job.Steps[profile].If != "" {
+			t.Errorf("%s: step %q must run unconditionally", c.file, profileStepName)
+		}
+		// The job that lists workflow runs in promote mode has no earlier
+		// job to stand behind, so the check must be its very first step.
+		if c.first && (profile != 0 || c.job.Needs != nil) {
+			t.Errorf("%s: step %q must be the first step of a job with no needs", c.file, profileStepName)
 		}
 		if clone >= 0 && clone < profile {
 			t.Errorf("%s: step %q runs after step %q fetched something", c.file, profileStepName, c.job.Steps[clone].Name)
