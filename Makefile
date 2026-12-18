@@ -302,15 +302,17 @@ docker-buildx: container-tool ## Build and push docker image for the manager for
 	created=1; \
 	$(CONTAINER_TOOL) buildx build --builder "$$builder" --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f "$$cross" .
 
-# Render config/default with the manager image set to ${IMG} through a throwaway
+# Render the selected installer configuration with the manager image set to ${IMG} through a throwaway
 # overlay under the ignored dist/ directory, so no tracked file is edited. When
 # the shell variable im is not empty, the overlay also appends exactly one
 # --instance-manager-image=$$im to the manager's args (#124); config/ itself
 # sets no such flag. The patch addresses the manager as the Deployment's only
 # container; hack/check-installer-image checks the result by container name.
+installer-config = config/default
+
 define kustomize-build-with-image
 overlay="$$(mktemp -d dist/overlay.XXXXXX)" && trap 'rm -rf "$$overlay"' EXIT && \
-	printf 'resources:\n- ../../config/default\n' > "$$overlay/kustomization.yaml" && \
+	printf 'resources:\n- ../../$(installer-config)\n' > "$$overlay/kustomization.yaml" && \
 	(cd "$$overlay" && "$(KUSTOMIZE)" edit set image controller=${IMG}) && \
 	if [ -n "$$im" ]; then \
 		printf '%s\n' 'patches:' '- target:' '    kind: Deployment' \
@@ -346,6 +348,20 @@ im='$(im-img-given)'; \
 endef
 
 .PHONY: build-installer
+# The explicit standalone profile is a candidate build only; deployment and
+# the existing release workflow keep their current configuration until review.
+INSTALL_PROFILE ?= full
+# Use the exact value for both selection and validation; a command-line
+# installer-config assignment must not override the selected release profile.
+ifneq ($(filter build-installer,$(MAKECMDGOALS)),)
+ifeq ($(INSTALL_PROFILE),standalone)
+build-installer: override installer-config = config/release-standalone
+else ifeq ($(INSTALL_PROFILE),full)
+build-installer: override installer-config = config/default
+else
+$(error unsupported INSTALL_PROFILE; expected full or standalone)
+endif
+endif
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment; IM_IMG defaults to IMG's registry and tag.
 	mkdir -p dist
 	@$(installer-im-img); \
