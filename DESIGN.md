@@ -1434,11 +1434,14 @@ in-place restore** in v1alpha1.
   member or independently confirm post-restore replication catch-up.**
   The API's `Validating` phase is not entered by this path.
 - **Required release qualification (not implied by `Complete` or `Ready`):**
-  independently verify manifest trust, successful database access, a single
-  authoritative HA primary, replication/apply progress, the restored dataset
-  on all required members and convergence of *new acknowledged writes*
-  through the supported access paths. A successful restore bootstrap, native
-  HA formation or green Kubernetes condition alone is insufficient;
+  for the topology being qualified, independently verify manifest trust,
+  successful database access, the restored dataset on every member of that
+  topology and *new acknowledged writes* through the supported access paths.
+  A standalone restore has one member and needs no replication check. An HA
+  restore also needs a single authoritative primary, replication/apply
+  progress and convergence of new acknowledged writes on every member. A
+  successful restore bootstrap, native HA formation or green Kubernetes
+  condition alone is insufficient;
   candidate-specific scenarios under #89, #118 and #126 must provide the
   evidence before describing recovery as validated.
 - **Safety:** bootstrap recovery only targets an empty/operator-owned

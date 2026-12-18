@@ -292,13 +292,15 @@ type verifiedRun struct {
 	results []verifiedResult
 }
 
-// verifyCandidate writes the v0.1 verdict of the candidate in the index and
-// reports whether it is Go.
-func verifyCandidate(out io.Writer, indexPath, runRoot string) (bool, error) {
-	return verify(out, indexPath, runRoot, v01Families)
+// verify writes the verdict of the candidate in the index under the full
+// profile of the families and reports whether it is Go.
+func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, error) {
+	return verifyProfile(out, indexPath, runRoot, fullProfile(families))
 }
 
-func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, error) {
+// verifyProfile writes the verdict of the candidate in the index under the
+// profile and reports whether it is Go.
+func verifyProfile(out io.Writer, indexPath, runRoot string, p candidateProfile) (bool, error) {
 	manifest, err := readIndex(indexPath)
 	if err != nil {
 		return false, err
@@ -308,6 +310,7 @@ func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, 
 	overall := verdictGo
 	for _, source := range manifest.Runs {
 		vr := verifyRun(manifest.Candidate, source, filepath.Join(runRoot, source.ID))
+		p.admit(&vr)
 		if vr.problem != "" {
 			overall = verdictNoGo
 		}
@@ -317,7 +320,7 @@ func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, 
 		}
 		runs = append(runs, vr)
 	}
-	required := requiredVariants(families, byKey)
+	required := p.requiredRows(byKey)
 	for _, row := range required {
 		overall = worse(overall, row.verdict)
 	}
@@ -334,10 +337,29 @@ func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, 
 		shown = candidateGo
 	}
 	var report strings.Builder
-	fmt.Fprintf(&report, "# Candidate v0.1 verdict\n\n- Candidate commit: `%s`\n- Operator image: `%s`\n"+
-		"- CUBRID image: `%s`\n- Workload client image: `%s`\n\n**Overall v0.1 verdict: %s**\n\n",
-		manifest.Candidate.Commit, manifest.Candidate.Operator, manifest.Candidate.CUBRID,
-		manifest.Candidate.Workload, shown)
+	if p.name != fullProfileName {
+		writeStandaloneHeader(&report, manifest.Candidate, shown)
+	} else {
+		fmt.Fprintf(&report, "# Candidate v0.1 verdict\n\n- Candidate commit: `%s`\n- Operator image: `%s`\n"+
+			"- CUBRID image: `%s`\n- Workload client image: `%s`\n\n**Overall v0.1 verdict: %s**\n\n",
+			manifest.Candidate.Commit, manifest.Candidate.Operator, manifest.Candidate.CUBRID,
+			manifest.Candidate.Workload, shown)
+		writeFullIntro(&report)
+	}
+	report.WriteString("## Manual gates not checked\n\n")
+	for _, gate := range p.gates {
+		report.WriteString("- " + gate + "\n")
+	}
+	report.WriteString("\n")
+	writeRunsAndResults(&report, runs, unindexed, required)
+	if _, err := io.WriteString(out, report.String()); err != nil {
+		return false, err
+	}
+	return overall == verdictGo, nil
+}
+
+// writeFullIntro is what the full profile's report says of its checks.
+func writeFullIntro(report *strings.Builder) {
 	report.WriteString("The automated checks pass only when every required variant is recorded by finished, " +
 		"indexed runs of registered lanes on this commit and these images, each record is a pass its evidence " +
 		"supports, and every must-measure record is measured without a safety violation. Raw and judged " +
@@ -347,30 +369,31 @@ func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, 
 		"cut-off master stayed the only active master; each with a confirmed fault, a succeeded " +
 		"cleanup, no never-event and every required measurement and safety rule. Any other raw fail or blocked " +
 		"result is No-Go. This is not release approval.\n\n")
-	report.WriteString("## Manual gates not checked\n\n")
-	for _, gate := range manualGates {
-		report.WriteString("- " + gate + "\n")
-	}
-	report.WriteString("\n")
+}
+
+// writeRunsAndResults writes the run checks, the attempts left out of the
+// index, the required variants and the recorded results.
+func writeRunsAndResults(report *strings.Builder, runs []verifiedRun, unindexed []string,
+	required []requiredVerdict) {
 	report.WriteString("## Runs\n\n| Run | Level | Lane | Run check |\n| --- | --- | --- | --- |\n")
 	for _, vr := range runs {
 		check := "MATCHING CANDIDATE"
 		if vr.problem != "" {
 			check = "NO-GO: " + cell(vr.problem)
 		}
-		fmt.Fprintf(&report, "| %s | %s | %s | %s |\n", vr.source.ID, vr.source.Level, vr.source.Lane, check)
+		fmt.Fprintf(report, "| %s | %s | %s | %s |\n", vr.source.ID, vr.source.Level, vr.source.Lane, check)
 	}
 	if len(unindexed) > 0 {
 		report.WriteString("\n## Attempts not in the index\n\nEvery attempt on the candidate must be indexed, " +
 			"also one refused before it created anything. Each of these bundles makes the candidate NO-GO.\n\n")
 		for _, id := range unindexed {
-			fmt.Fprintf(&report, "- %s\n", cell(id))
+			fmt.Fprintf(report, "- %s\n", cell(id))
 		}
 	}
 	report.WriteString("\n## Required variants\n\n| Scenario | Variant | Key | v0.1 scope | Records | " +
 		"v0.1 verdict | Reason |\n| --- | --- | --- | --- | --- | --- | --- |\n")
 	for _, row := range required {
-		fmt.Fprintf(&report, "| %s | %s | %s | %s | %d | %s | %s |\n", row.id, row.variant, row.key, row.scope,
+		fmt.Fprintf(report, "| %s | %s | %s | %s | %d | %s | %s |\n", row.id, row.variant, row.key, row.scope,
 			row.records, row.verdict, cell(row.reason))
 	}
 	report.WriteString("\n## Recorded results\n\n| Run | Scenario | Variant | v0.1 scope | Recorded | Judged now | " +
@@ -379,14 +402,10 @@ func verify(out io.Writer, indexPath, runRoot string, families []string) (bool, 
 		for _, r := range vr.results {
 			sc := r.result.Scenario
 			label := scenarioLabel(scenario{Key: r.result.Key, ID: sc.ID})
-			fmt.Fprintf(&report, "| %s | %s | %s | %s | %s | %s | %s | %s |\n", r.run, label, sc.Variant, r.scope,
+			fmt.Fprintf(report, "| %s | %s | %s | %s | %s | %s | %s | %s |\n", r.run, label, sc.Variant, r.scope,
 				rawVerdict(sc.Result), rawVerdict(r.result.Judged), r.verdict, cell(r.reason))
 		}
 	}
-	if _, err := io.WriteString(out, report.String()); err != nil {
-		return false, err
-	}
-	return overall == verdictGo, nil
 }
 
 // worse is the verdict of a candidate that already has a and gains b: one

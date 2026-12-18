@@ -6,6 +6,7 @@ name: Publish Release
 # release-please keeps up to date (release-please.yml):
 #
 #   gh workflow run publish.yml --ref main -f sha=<merge commit of the release PR> -f version=vX.Y.Z \
+#     -f install-profile=<full|standalone> \
 #     -f manager-digest=sha256:... -f instance-manager-digest=sha256:...
 #
 # The images are not rebuilt (#126): the release publishes the candidate, the
@@ -47,6 +48,9 @@ on:
         required: true
       version:
         description: "Release version, vMAJOR.MINOR.PATCH, as in .release-please-manifest.json at that commit"
+        required: true
+      install-profile:
+        description: "Installer profile the release ships: full or standalone (no default)"
         required: true
       manager-digest:
         description: "Candidate manager digest (sha256:...) of main-<sha>, as the candidate record names it"
@@ -91,6 +95,28 @@ jobs:
           fi
           if [[ ! "$INPUT_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::version must be vMAJOR.MINOR.PATCH, for example v0.1.0"
+            exit 1
+          fi
+
+      # The installer profile has no default; also before anything is fetched
+      # and not echoed. The v0.1 line ships only the standalone profile
+      # (#308), so a v0.1.x release cannot be published with the full
+      # installer whatever the caller asks for. Other versions take either
+      # profile; the release dry run keeps accepting both.
+      - name: Check the install profile
+        env:
+          INPUT_INSTALL_PROFILE: ${{ inputs.install-profile }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          case "$INPUT_INSTALL_PROFILE" in
+            full | standalone) ;;
+            *)
+              echo "::error::install-profile must be full or standalone"
+              exit 1
+              ;;
+          esac
+          if [[ "$INPUT_VERSION" =~ ^v0\.1\.(0|[1-9][0-9]*)$ ]] && [ "$INPUT_INSTALL_PROFILE" != standalone ]; then
+            echo "::error::v0.1 releases publish only the standalone install profile"
             exit 1
           fi
 
@@ -254,6 +280,7 @@ jobs:
     with:
       sha: ${{ inputs.sha }}
       version: ${{ inputs.version }}
+      install-profile: ${{ inputs.install-profile }}
       manager-digest: ${{ inputs.manager-digest }}
       instance-manager-digest: ${{ inputs.instance-manager-digest }}
       keep-images: true
@@ -372,7 +399,8 @@ jobs:
       #     inside it the output digest;
       #   - the installer image check to be the binary build-images made;
       #   - install.yaml to name both images by tag and those digests
-      #     (-require-digest);
+      #     (-require-digest), and its CubridCluster CRD to match the
+      #     install profile this run was started with (-profile);
       #   - verify to have run in promote mode with the release commit
       #     checked, and its digests to be the candidate digests this run
       #     was started with.
@@ -390,6 +418,7 @@ jobs:
           RELEASE_DEV_IMAGES_RUN: ${{ needs.release-commit.outputs.dev-images-run }}
           CANDIDATE_MANAGER_DIGEST: ${{ inputs.manager-digest }}
           CANDIDATE_IM_DIGEST: ${{ inputs.instance-manager-digest }}
+          INSTALL_PROFILE: ${{ inputs.install-profile }}
           REGISTRY: ghcr.io/cubrid-lab/cubrid-kubernetes-operator
         run: |
           command -v skopeo > /dev/null || { echo "::error::skopeo is not installed on the runner"; exit 1; }
@@ -438,9 +467,16 @@ jobs:
             echo "::error::install.yaml does not run exactly the built images, pinned by digest"
             exit 1
           fi
-          if ! jq -e --arg v "$VERSION" --arg c "$SHA" '.version == $v and .commit == $c' \
+          if ! "$checker" -manifest "$verified/install.yaml" -profile "$INSTALL_PROFILE"; then
+            echo "::error::install.yaml was not rendered for the requested install profile"
+            exit 1
+          fi
+          # The dry run writes one object. jq reports only its last output,
+          # so the record is read as a whole and must hold exactly one.
+          if ! jq -es --arg v "$VERSION" --arg c "$SHA" --arg p "$INSTALL_PROFILE" \
+            'length == 1 and (.[0] | type == "object" and .version == $v and .commit == $c and .installProfile == $p)' \
             "$verified/release-dry-run.json" > /dev/null; then
-            echo "::error::The verified record is not version $VERSION of $SHA"
+            echo "::error::The verified record is not the $INSTALL_PROFILE profile of version $VERSION of $SHA"
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/trusted" "$RUNNER_TEMP/assets"

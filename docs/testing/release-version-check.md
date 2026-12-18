@@ -79,8 +79,14 @@ publication gates of #94.
 release without publishing anything. A maintainer starts it from `main`:
 
 ```sh
-gh workflow run release-dry-run.yml --ref main -f sha=<full commit SHA on main> -f version=v0.1.0
+gh workflow run release-dry-run.yml --ref main -f sha=<full commit SHA on main> -f version=v0.1.0 \
+  -f install-profile=standalone
 ```
+
+`install-profile` is required and has no default: `full` renders
+`config/default`, `standalone` renders `config/release-standalone`
+([standalone release profile](standalone-release-profile.md)). An empty or
+any other value stops the run before anything is cloned.
 
 It runs only on that manual dispatch, or as `publish.yml`'s verify job, and
 its token can only read the repository. It has three jobs, so that the
@@ -89,8 +95,9 @@ runs on a runner.
 
 **`build-images`** runs no `make`. In order, it:
 
-1. refuses a commit that is not a full 40-character SHA or a version that is
-   not `vMAJOR.MINOR.PATCH`, before anything is cloned;
+1. refuses a commit that is not a full 40-character SHA, a version that is
+   not `vMAJOR.MINOR.PATCH` or an install profile that is not exactly
+   `full` or `standalone`, before anything is cloned;
 2. checks out the trusted workflow commit, and builds the installer image
    check (`hack/check-installer-image`) from the workflow's own copy, which
    the version check's sparse checkout clones with its `go.mod` and
@@ -123,16 +130,21 @@ runs on a runner.
    manager image and the Instance Manager image the release would publish,
    each named by tag and built digest
    (`IMG=<registry>/manager:vX.Y.Z@sha256:...`, and the same for `IM_IMG`),
-   and stops if that changed a tracked file (the commit's generated files
-   are stale);
-4. runs the installer image check on `install.yaml` with `-require-digest`,
-   and writes `release-dry-run.json`: the commit, version, each image's
+   with `INSTALL_PROFILE` set to the requested profile, and stops if that
+   changed a tracked file (the commit's generated files are stale);
+4. stops unless the CubridCluster CRD in `install.yaml` matches the profile
+   (`check-installer-image -profile`): for `standalone`, every served version
+   carries the exact rule and message that `config/release-standalone` adds,
+   once; for `full`, no version carries that rule;
+5. runs the installer image check on `install.yaml` with `-require-digest`,
+   and writes `release-dry-run.json`: the commit, version, install profile
+   (`installProfile`), each image's
    digest, image ID and archive checksum from `build-images`' outputs, the
    installer's SHA-256, and which Instance Manager image the installer makes
    the manager use, with `usesBuiltInstanceManagerImage`;
-5. uploads `install.yaml`, `release-dry-run.json` and `SHA256SUMS` as an
+6. uploads `install.yaml`, `release-dry-run.json` and `SHA256SUMS` as an
    artifact;
-6. only then fails the run if the installer does not make the manager use
+7. only then fails the run if the installer does not make the manager use
    the Instance Manager image `build-images` built.
 
 This job runs the candidate's code, which on a hosted runner could change
@@ -203,7 +215,7 @@ candidate digests, the dry run builds nothing:
 
 ```sh
 gh workflow run release-dry-run.yml --ref main -f sha=<release PR merge commit> -f version=v0.1.0 \
-  -f manager-digest=sha256:<manager digest> -f instance-manager-digest=sha256:<Instance Manager digest>
+  -f install-profile=standalone -f manager-digest=sha256:<manager digest> -f instance-manager-digest=sha256:<Instance Manager digest>
 ```
 
 A `main-<sha>` tag on GHCR does not show which workflow pushed it: any
@@ -324,10 +336,18 @@ Three workflows take part, and only the last one publishes.
 
   ```sh
   gh workflow run publish.yml --ref main -f sha=<merge commit of the release PR> -f version=v0.1.0 \
+    -f install-profile=standalone \
     -f manager-digest=sha256:<manager digest> -f instance-manager-digest=sha256:<Instance Manager digest>
   ```
 
-  Both digests are required: they are the candidate's, as the candidate
+  The install profile is required, with no default, and is passed to the
+  verify job. A `v0.1.x` version is accepted only with `standalone`, the
+  profile the v0.1 line ships
+  ([#308](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/308#issuecomment-7774446264));
+  other versions take either profile, and the dry run accepts both for any
+  version; the publish job checks the verified `install.yaml` against it
+  again with its own copy of the checker, and requires `release-dry-run.json`
+  to name the same profile. Both digests are required: they are the candidate's, as the candidate
   record names them ([promote mode](#promote-mode-the-candidate-images-copied-by-digest)).
   `publish.yml` never rebuilds the images.
 
@@ -388,13 +408,14 @@ this order, and a failure stops every later step:
       record: each archive's SHA-256 and the manifest digest inside it, the
       checker binary's SHA-256, and then, with that checker, that
       `install.yaml` names both images by tag and those digests
-      (`-require-digest`). It requires `verify` to have run in promote mode,
+      (`-require-digest`) and was rendered for the install profile this run
+      was started with (`-profile`). It requires `verify` to have run in promote mode,
       with the release commit checked and exactly the candidate digests
       this run was started with, and `verify` and `release-commit` to have
       found the same `dev-images.yml` run. It
       writes the image record the push and the notes use from the outputs,
-      and requires the installer job's record to name this version and
-      commit;
+      and requires the installer job's record to name this version, commit
+      and install profile;
    3. runs the version check with the App token, which can write and so
       also sees drafts: a tag, a published release, a draft for another
       commit or several drafts stop the run;

@@ -14,16 +14,19 @@
 
 // Command check-installer-image checks which images an installer manifest
 // makes the operator run: the manager container's image and the value of its
-// --instance-manager-image flag (#124). The release dry run runs it on
-// dist/install.yaml.
+// --instance-manager-image flag (#124). With -profile it also checks which
+// install profile (full or standalone) the manifest was rendered for, from the
+// CubridCluster CRD; -profile without the two image flags checks only that.
+// The release dry run and the publishing workflow run it on dist/install.yaml.
 //
-// Exit codes: 0 when both are the expected images, 3 when the manager sets no
+// Exit codes: 0 when every requested check passes, 3 when the manager sets no
 // --instance-manager-image (so it falls back to its built-in default), 2 for
 // invalid usage, and 1 for anything else that does not match or cannot be
 // read.
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -299,11 +302,20 @@ func main() {
 	instanceManager := flag.String("instance-manager", "", "expected Instance Manager image reference")
 	requireDigest := flag.Bool("require-digest", false,
 		"require both expected references, and so the installer's, to be pinned by sha256 digest")
+	profile := flag.String("profile", "",
+		"install profile the manifest must be rendered for: "+profileFull+" or "+profileStandalone)
 	flag.Parse()
 	if *manifest == "" {
 		fmt.Fprintln(os.Stderr, "installer manifest path is required")
 		os.Exit(exitUsage)
 	}
+	profileSet := false
+	flag.Visit(func(f *flag.Flag) { profileSet = profileSet || f.Name == "profile" })
+	if profileSet && !validProfile(*profile) {
+		fmt.Fprintln(os.Stderr, errUnknownProfile)
+		os.Exit(exitUsage)
+	}
+	profileOnly := profileSet && *manager == "" && *instanceManager == ""
 	if *requireDigest {
 		for _, ref := range []string{*manager, *instanceManager} {
 			if err := pinnedByDigest(ref); err != nil {
@@ -312,14 +324,17 @@ func main() {
 			}
 		}
 	}
-	f, err := os.Open(*manifest)
+	data, err := os.ReadFile(*manifest)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(exitMismatch)
 	}
-	checkErr := verifyInstaller(f, *manager, *instanceManager)
-	if closeErr := f.Close(); checkErr == nil {
-		checkErr = closeErr
+	var checkErr error
+	if !profileOnly {
+		checkErr = verifyInstaller(bytes.NewReader(data), *manager, *instanceManager)
+	}
+	if checkErr == nil && profileSet {
+		checkErr = verifyProfile(bytes.NewReader(data), *profile)
 	}
 	if checkErr != nil {
 		fmt.Fprintln(os.Stderr, checkErr)

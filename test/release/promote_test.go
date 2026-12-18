@@ -681,8 +681,9 @@ func TestDryRunPromoteMode(t *testing.T) {
 	}
 }
 
-// The job that finds the dev-images.yml run runs only in promote mode, with
-// the workflow's own script, before build-images.
+// The job that finds the dev-images.yml run fetches and queries only in
+// promote mode, with the workflow's own script, before build-images. Its first
+// step, the install profile check, runs in every mode.
 func TestDryRunFindsTheDevImagesRunFirst(t *testing.T) {
 	_, wf := readWorkflow(t, dryRunFile)
 	build := wf.Jobs["build-images"]
@@ -695,7 +696,12 @@ func TestDryRunFindsTheDevImagesRunFirst(t *testing.T) {
 	}
 	const promoteOnly = "inputs.manager-digest != '' || inputs.instance-manager-digest != ''"
 	var found bool
-	for _, s := range runJob.Steps {
+	for k, s := range runJob.Steps {
+		// The install profile is checked first and in every mode, so that an
+		// unknown profile is refused before this job fetches anything.
+		if k == 0 && s.Name == profileStepName && s.If == "" {
+			continue
+		}
 		if s.If != promoteOnly {
 			t.Errorf("step %q of %s runs if %q; want only in promote mode", s.Name, devImagesRunJob, s.If)
 		}
