@@ -49,7 +49,39 @@ their output or dropping LAB01. Add standalone result keys and isolated
 runners with the same artifact, SQL and safety oracles; verify rejected
 wrong-profile, missing, malformed, failed and foreign-candidate evidence.
 No standalone Go verdict until those implementations and acceptance decisions
-exist. Preserve the #1224 restore cleanup fix and #1227 security fix as
+exist.
+
+## Standalone verification
+
+The candidate verifier judges an index by this profile when asked:
+
+```sh
+go run ./test/evidence/cmd/candidate-matrix -verify -profile standalone \
+  -index candidate-index.json -runs ./retained-runs > standalone-verdict.md
+```
+
+`-profile full`, the default, keeps the existing HA judgment; an unknown
+profile is refused. The standalone profile requires the registered results
+`standalone-database-sql` (S00), `installed-standalone-sql-smoke` (LAB00),
+`cluster-deletion-retention-retain` and `cluster-deletion-retention-delete`
+(S13), and admits `installed-preallocated-standalone-smoke`. Every other
+result, and every run of a lane that requires one, is No-Go: LAB01, HA,
+multi-member and unregistered evidence cannot establish the profile.
+
+These requirements have no registered result or runner, so each is No-Go:
+
+- the standalone installer identity, which index version 2 does not record;
+- installation and isolation, and standalone authentication and security;
+- the proposed keys `installed-standalone-backup-complete`,
+  `-denied-credentials` and `-interrupted-upload` (S11 variants
+  `standalone-complete`, `standalone-denied-credentials` and
+  `standalone-interrupted-upload`) and
+  `installed-standalone-restore-new-cluster-exact`, `-tampered` and
+  `-occupied-target` (S12 variants with the same `standalone-` prefix).
+
+S00 and S13 are recorded only by the full Kind lane, which also records HA
+results, so a standalone index cannot hold them until a lane records them
+alone. Preserve the #1224 restore cleanup fix and #1227 security fix as
 candidate prerequisites. #1225/#1226 may be deferred only after their
 reachable paths are demonstrably excluded. Reuse the existing lab controls
 and do not authorize any experiment here.
