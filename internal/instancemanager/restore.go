@@ -493,9 +493,37 @@ func registerRestoreTarget(targetDir, database, host, owner string) (undo func()
 	// The undo removes only this database's line: another database may have
 	// been registered since. A databases.txt that this call created goes
 	// again once nothing else is registered in it.
+	//
+	// It goes in reclaimIncomplete's order. The registration goes first,
+	// while the marker still proves whose the directory is; the directory
+	// then leaves the database's name in one rename, and only then is it
+	// removed. A removal stopped partway, as a crash would stop it, may take
+	// the marker before the volumes, and a directory still registered under
+	// its name without its marker is one the entrypoint starts and every
+	// later restore refuses. When the unregistration fails and the database
+	// is still registered, or that cannot be read, the directory stays marked
+	// under its name: the entrypoint never starts a marked database, and the
+	// next attempt's reclaimIncomplete unregisters and removes it. Moving it
+	// aside then would leave the database registered with no directory and no
+	// marker, which every later restore refuses. When the line is gone
+	// although the write reported a failure (its directory sync failed), the
+	// move aside goes on. When the move aside or its sync fails, the rest is
+	// left to reclaimIncomplete as well: the directory is then still marked
+	// under its name, or already moved aside.
 	undoLocked := func(root *os.Root) {
-		_ = root.RemoveAll(database)
-		_ = unregisterDatabaseLocked(root, database, !existed)
+		if err := unregisterDatabaseLocked(root, database, !existed); err != nil {
+			if still, rerr := registeredInDatabasesTxt(targetDir, database); rerr != nil || still {
+				return
+			}
+		}
+		tomb := reclaimDir(database)
+		if err := root.Rename(database, tomb); err != nil {
+			return
+		}
+		if err := syncDir(root, "."); err != nil {
+			return
+		}
+		_ = removeTree(root, tomb)
 	}
 	undo = func() {
 		root, err := os.OpenRoot(targetDir)
