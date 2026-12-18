@@ -215,11 +215,13 @@ All dates are UTC, from [ROADMAP.md](../../ROADMAP.md).
 | Dates | Step |
 |---|---|
 | 2026-12-07 | Candidate freeze: one exact source commit, images, engine and lab |
-| 2026-12-08 to 2026-12-14 | Qualification: the runs in this table and the 24-hour soak |
-| 2026-12-15 to 2026-12-20 | Independent reproduction by a maintainer who did not write the procedures (#127) |
+| 2026-12-08 to 2026-12-16 | Qualification: the runs in this table and the 24-hour soak (extended by #126 on Dec 15) |
+| 2026-12-17 to 2026-12-20 | Independent reproduction by a maintainer who did not write the procedures (#127) |
 | 2026-12-21 to 2026-12-27 | Conditional release review: evidence-based Go or No-Go, no forced publication |
 
-The draft plan expects one clean pass of this table to finish by about
+The times above describe the original frozen candidate. The [minimum-scope delivery reset](../../ROADMAP.md#minimum-scope-delivery-reset--2026-12-16-utc) is a prospective planning direction; it does not modify this campaign's counts, original verdicts or acceptance rules. A replacement profile requires a reviewed contract and verifier change.
+
+The original draft plan expects one clean pass of this table to finish by about
 2026-12-10 or 2026-12-11 if the lab is operated two long days. One re-soak
 fits only if the first soak starts by about 2026-12-12 (item 5). If the qualification window closes without every record
 Go, the candidate is No-Go; moving the dates is a maintainer decision.
