@@ -471,8 +471,10 @@ jobs:
             echo "::error::install.yaml was not rendered for the requested install profile"
             exit 1
           fi
-          if ! jq -e --arg v "$VERSION" --arg c "$SHA" --arg p "$INSTALL_PROFILE" \
-            '.version == $v and .commit == $c and .installProfile == $p' \
+          # The dry run writes one object. jq reports only its last output,
+          # so the record is read as a whole and must hold exactly one.
+          if ! jq -es --arg v "$VERSION" --arg c "$SHA" --arg p "$INSTALL_PROFILE" \
+            'length == 1 and (.[0] | type == "object" and .version == $v and .commit == $c and .installProfile == $p)' \
             "$verified/release-dry-run.json" > /dev/null; then
             echo "::error::The verified record is not the $INSTALL_PROFILE profile of version $VERSION of $SHA"
             exit 1

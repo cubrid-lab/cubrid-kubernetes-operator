@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -272,6 +273,7 @@ func TestPublishChecksTheInstallProfile(t *testing.T) {
 			`"$checker" -manifest "$verified/install.yaml" -profile "$INSTALL_PROFILE"`,
 			`.installProfile == $p`,
 			`--arg p "$INSTALL_PROFILE"`,
+			`jq -es --arg v "$VERSION" --arg c "$SHA" --arg p "$INSTALL_PROFILE"`,
 		} {
 			if !strings.Contains(s.Run, want) {
 				t.Errorf("the check does not contain %q", want)
@@ -280,4 +282,61 @@ func TestPublishChecksTheInstallProfile(t *testing.T) {
 		return
 	}
 	t.Fatal("publish.yml has no step that checks the verified files")
+}
+
+// recordCheck matches the publish step's check of the dry-run record: the jq
+// options and the filter it gives jq.
+var recordCheck = regexp.MustCompile(`jq (-[a-z]+) --arg v "\$VERSION" --arg c "\$SHA" --arg p "\$INSTALL_PROFILE" \\\s*'([^']*)'\s*\\\s*"\$verified/release-dry-run\.json"`)
+
+// The dry run writes one record object. jq reports the status of its last
+// output only, so the publish step reads the file as a whole: a record that
+// holds a second object, before or after the right one, is refused, and so
+// is anything but exactly one matching object.
+func TestPublishRecordCheckNeedsExactlyOneRecord(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq is not installed")
+	}
+	_, wf := readWorkflow(t, "publish.yml")
+	var opts, filter string
+	for _, s := range wf.Jobs["publish-production"].Steps {
+		if m := recordCheck.FindStringSubmatch(s.Run); m != nil {
+			opts, filter = m[1], m[2]
+		}
+	}
+	if filter == "" {
+		t.Fatal("publish.yml has no check of the dry-run record")
+	}
+	const (
+		v = "v0.1.0"
+		c = "0123456789abcdef0123456789abcdef01234567"
+	)
+	right := `{"version":"` + v + `","commit":"` + c + `","installProfile":"standalone"}`
+	full := `{"version":"` + v + `","commit":"` + c + `","installProfile":"full"}`
+	foreign := `{"version":"` + v + `","commit":"fedcba9876543210fedcba9876543210fedcba98","installProfile":"standalone"}`
+	for _, tc := range []struct {
+		name, record string
+		ok           bool
+	}{
+		{"the one standalone record", right, true},
+		{"a full record", full, false},
+		{"the right record, then a full one", right + "\n" + full, false},
+		{"a full record, then the right one", full + "\n" + right, false},
+		{"another commit's record, then the right one", foreign + "\n" + right, false},
+		{"the right record twice", right + "\n" + right, false},
+		{"an empty file", "", false},
+		{"the right record in an array", "[" + right + "]", false},
+		{"the right record, then malformed input", right + "\n{", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "release-dry-run.json")
+			if err := os.WriteFile(file, []byte(tc.record), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command("jq", opts, "--arg", "v", v, "--arg", "c", c,
+				"--arg", "p", "standalone", filter, file).CombinedOutput()
+			if (err == nil) != tc.ok {
+				t.Errorf("jq %s accepted=%t; want %t\n%s", opts, err == nil, tc.ok, out)
+			}
+		})
+	}
 }
