@@ -132,13 +132,24 @@ func main() {
 	indexPath := flag.String("index", "", "immutable release evidence index")
 	runRoot := flag.String("runs", "", "directory containing one evidence bundle per run ID")
 	verifyV01 := flag.Bool("verify", false, "write the v0.1 Go/No-Go verdict and exit 1 unless it is Go")
+	profileName := flag.String("profile", fullProfileName, "acceptance profile -verify judges by: "+
+		fullProfileName+" (the v0.1 HA contract) or "+standaloneProfileName+
+		" (docs/testing/standalone-release-profile.md)")
 	flag.Parse()
 	if *indexPath == "" || *runRoot == "" || flag.NArg() != 0 {
 		flag.Usage()
 		os.Exit(2)
 	}
+	profile, err := profileNamed(*profileName)
+	if err == nil && !*verifyV01 && profile.name != fullProfileName {
+		err = errors.New("-profile " + profile.name + " needs -verify: the matrix classifies by the full profile")
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	if *verifyV01 {
-		ok, err := verifyCandidate(os.Stdout, *indexPath, *runRoot)
+		ok, err := verifyProfile(os.Stdout, *indexPath, *runRoot, profile)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 		}
