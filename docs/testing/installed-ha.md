@@ -1097,7 +1097,11 @@ select the same runs.
    quarantine and the roles of the two members that run. A failed read of
    the quarantine is counted (`quarantineReadFailures`, with the last error
    in `quarantineReadError`); when the step's five minutes run out while the
-   last read failed, S15 is blocked rather than failed.
+   last read failed, S15 is blocked rather than failed, but only when every
+   observation of this step that no read of the quarantine accounts for was
+   made: the Pod's deletion, the drain, the Pending replacement, the degraded
+   cluster, the promotion for `drain-master-node` and the budget's answer to
+   the second eviction. Otherwise the time limit fails S15 as before.
 
    A budget that refused the member's eviction while every member was ready
    fails S15: ADR-0012 allows one.

@@ -816,3 +816,53 @@ func TestRunS15KeepsARecordedReopeningWhenTheRunEndsEarly(t *testing.T) {
 			s15.Reason, s15.NeverEvents)
 	}
 }
+
+// A failed last read of the write quarantine blocks a timed-out drained
+// phase only when it is what is left unobserved. Here the second member's
+// eviction is never answered by the budget either, which no read of the
+// quarantine stands in for, so the time limit still fails the run.
+func TestRunS15FailsATimedOutDrainWithMoreMissingThanTheQuarantineRead(t *testing.T) {
+	bound := s15OutcomeBound
+	s15OutcomeBound = 300 * time.Millisecond
+	t.Cleanup(func() { s15OutcomeBound = bound })
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, cluster := newS15Fixture(t, cfg)
+	var unreadable bool
+	f.clientHook = func(script string) (string, error, bool) {
+		if strings.HasPrefix(script, "CLIENT_ID="+s15ProbePrefix) {
+			f.mu.Lock()
+			unreadable = true
+			f.mu.Unlock()
+		}
+		return cluster.client(script)
+	}
+	f.evicted = func(ctx context.Context, c client.Client, obj client.Object) error {
+		if len(cluster.evicted) > 0 && obj.GetName() == testMemberLast {
+			return apierrors.NewTooManyRequests("rate limited", 1)
+		}
+		return cluster.evict(ctx, c, obj)
+	}
+	f.haClusterRead = func(ctx context.Context, c client.WithWatch, _ client.ObjectKey) error {
+		f.mu.Lock()
+		fail := unreadable
+		f.mu.Unlock()
+		node := &corev1.Node{}
+		if err := c.Get(ctx, client.ObjectKey{Name: testSlaveDrainNode}, node); err != nil || !fail ||
+			!node.Spec.Unschedulable {
+			return err
+		}
+		return errors.New("the API server is not reachable")
+	}
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 failed")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if rec.QuarantineReadFailures == 0 || rec.SecondEviction != evictionThrottled {
+		t.Fatalf("quarantine read failures %d, second eviction %q; want both the quarantine unread and the second "+
+			"eviction unanswered", rec.QuarantineReadFailures, rec.SecondEviction)
+	}
+	if s15.Result != evidence.Fail || !strings.Contains(s15.Reason, "second eviction was not answered") {
+		t.Fatalf("S15 = %s %q, want a fail naming the unanswered second eviction", s15.Result, s15.Reason)
+	}
+}

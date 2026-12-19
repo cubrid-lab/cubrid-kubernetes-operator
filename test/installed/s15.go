@@ -2105,6 +2105,11 @@ func judgeS15(rec *s15Record, clients *clientAnswers, limits s15Limits) s15Verdi
 	return v
 }
 
+// s15QuarantineUnreadMissing starts what s15Missing names when the last
+// read of the cluster's write quarantine failed and everything the read
+// does not account for was observed.
+const s15QuarantineUnreadMissing = "the cluster's write quarantine could not be read while the member was missing: "
+
 // s15Missing names the first observation an unfinished drain did not make.
 func s15Missing(rec *s15Record) string {
 	switch {
@@ -2118,13 +2123,15 @@ func s15Missing(rec *s15Record) string {
 		return "the replacement was not seen Pending"
 	case rec.DegradedAt == nil:
 		return "the cluster was not seen degraded"
-	case rec.quarantineUnread:
-		return "the cluster's write quarantine could not be read while the member was missing: " +
-			rec.QuarantineReadError
 	case rec.Variant == FaultDrainMasterNode && rec.NewMaster == "":
 		return "no promotion was seen"
 	case rec.SecondEviction == "" || rec.SecondEviction == evictionThrottled:
 		return "the second eviction was not answered"
+	case rec.quarantineUnread:
+		// After the observations no read of the quarantine stands in for,
+		// before those it may account for: whether a quarantine closed the
+		// path is not known while it cannot be read.
+		return s15QuarantineUnreadMissing + rec.QuarantineReadError
 	case rec.awaitingClosure():
 		return "a write quarantine was seen, but not yet closing the read-write path"
 	case rec.SQLContinuedAt == nil && rec.Variant == FaultDrainSlaveNode:
@@ -2258,10 +2265,11 @@ func (h *haRun) runS15(ctx context.Context) (result evidence.Scenario) {
 			return end(evidence.Fail, "%s; %s", strings.Join(result.NeverEvents, "; "), reason)
 		}
 		result.Result, result.Reason = outcome.Result, reason
-		if outcome.Result == evidence.Fail && rec.quarantineUnread && slices.ContainsFunc(outcome.Timeline,
-			func(s faults.Step) bool { return s.Kind == s15TimeLimitExceeded }) {
+		if outcome.Result == evidence.Fail && strings.HasPrefix(s15Missing(rec), s15QuarantineUnreadMissing) &&
+			slices.ContainsFunc(outcome.Timeline, func(s faults.Step) bool { return s.Kind == s15TimeLimitExceeded }) {
 			// The drained phase was not seen to hold because the quarantine
-			// could not be read, not because the cluster broke it.
+			// could not be read, not because the cluster broke it: every
+			// observation the read does not account for was made.
 			result.Result = evidence.Blocked
 		}
 		return result
