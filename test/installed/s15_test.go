@@ -991,3 +991,59 @@ func TestS15MeasuresRecoveryFromTheEvictionWhenTheClosureCameAfterTheUncordon(t 
 			v.Measurements["failoverFrom"])
 	}
 }
+
+// A replacement read Running after one release counts as returned for that
+// release only. A later quarantine's release is checked again, also when it
+// is read after the member rejoined, during the stable period or while the
+// clients stop: a replacement that can no longer answer then shows that the
+// later release came before the member returned.
+func TestS15ChecksTheMembersReturnAfterEveryRelease(t *testing.T) {
+	h := newS15Run(t, &s15Lab{})
+	ctx := t.Context()
+	replacement := s15Pod(h.cfg.Namespace, testDrainTarget, testDrainNode)
+	replacement.UID, replacement.Status.Phase = "replacement", corev1.PodRunning
+	cluster := &databasev1alpha1.CubridCluster{ObjectMeta: metav1.ObjectMeta{Namespace: h.cfg.Namespace,
+		Name: haClusterName}}
+	for _, obj := range []client.Object{replacement, cluster} {
+		if err := h.Client.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := s15DrainRecord()
+	t0 := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	rec.UncordonedAt = &t0
+	show := func(generation string) {
+		t.Helper()
+		if err := h.Client.Get(ctx, client.ObjectKeyFromObject(cluster), cluster); err != nil {
+			t.Fatal(err)
+		}
+		cluster.Status.WriteQuarantine = nil
+		if generation != "" {
+			cluster.Status.WriteQuarantine = &databasev1alpha1.WriteQuarantine{GenerationID: generation,
+				Reason:  databasev1alpha1.WriteQuarantinedMemberUnverified,
+				Members: []databasev1alpha1.WriteQuarantineMember{{Name: testDrainTarget}}}
+		}
+		if err := h.Client.Update(ctx, cluster); err != nil {
+			t.Fatal(err)
+		}
+		if !h.observeQuarantine(ctx, rec, time.Now().UTC()) {
+			t.Fatal("the quarantine was not read")
+		}
+	}
+	show("g1")
+	show("")
+	if !rec.returnedAfterRelease || rec.ReleasedBeforeReturn != "" {
+		t.Fatalf("returned %t, released before return %q after the first release; want the Running "+
+			"replacement counted as returned", rec.returnedAfterRelease, rec.ReleasedBeforeReturn)
+	}
+	replacement.Status.Phase = corev1.PodFailed
+	if err := h.Client.Status().Update(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+	show("g2")
+	show("")
+	if !strings.Contains(rec.ReleasedBeforeReturn, "Failed on node "+testDrainNode) {
+		t.Fatalf("released before return = %q after the second release, want the Failed replacement named",
+			rec.ReleasedBeforeReturn)
+	}
+}

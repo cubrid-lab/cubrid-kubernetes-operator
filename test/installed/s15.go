@@ -332,7 +332,8 @@ type s15Record struct {
 	// no quarantine in force and then read the member's replacement not
 	// scheduled, still Pending, or Failed or Succeeded: the quarantine was
 	// released before the member returned. returnedAfterRelease is set once
-	// the replacement was read Running after the last release seen.
+	// the replacement was read Running after the last release seen, and
+	// cleared at each release seen, which is checked again.
 	ReleasedBeforeReturn string `json:"releasedBeforeMemberReturned,omitempty"`
 	returnedAfterRelease bool
 	// NewMaster and PromotedAt are the member CUBRID promoted after the
@@ -1234,8 +1235,10 @@ func (rec *s15Record) recoveryFromUncordon() bool {
 
 // observeQuarantine records the write quarantine the cluster's status shows
 // after the eviction: each quarantine, each change of its reason and each
-// release. It reports whether the status was read; a failed read is
-// counted, with its error.
+// release, and after a release seen after the uncordon whether the member
+// had returned (observeReturnAfterRelease), whichever step of the run reads
+// it. It reports whether the status was read; a failed read is counted,
+// with its error.
 func (h *haRun) observeQuarantine(ctx context.Context, rec *s15Record, now time.Time) bool {
 	cluster := &databasev1alpha1.CubridCluster{}
 	if err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: haClusterName}, cluster); err != nil {
@@ -1246,6 +1249,7 @@ func (h *haRun) observeQuarantine(ctx context.Context, rec *s15Record, now time.
 	rec.quarantineUnread = false
 	rec.quarantineSeen(cluster.Status.WriteQuarantine, now)
 	rec.releaseSeen(cluster.Status.LastWriteQuarantineRelease)
+	h.observeReturnAfterRelease(ctx, rec)
 	return true
 }
 
@@ -1348,6 +1352,8 @@ func (rec *s15Record) quarantineSeen(q *databasev1alpha1.WriteQuarantine, now ti
 	case open != nil:
 		open.Until, open.Ended = &now, s15QuarantineReleased
 		rec.WriteQuarantineReleasedAt = &now
+		// The member's return is checked again for this release.
+		rec.returnedAfterRelease = false
 		rec.note("write_quarantine_released", "")
 	}
 	rec.judgeProbes()
