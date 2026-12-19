@@ -1065,6 +1065,15 @@ select the same runs.
      before the closure. A quarantine recorded while `-rw` was never seen
      without an endpoint fails S15, even when writes through new connections
      went on, because the record cannot show which path the run took.
+     Once a quarantine is seen, the run keeps polling until it sees that
+     quarantine close `-rw`, even after a write through a new connection was
+     acknowledged, before it makes the node schedulable again.
+
+   This step holds only on a poll that read both the cluster's write
+   quarantine and the roles of the two members that run. A failed read of
+   the quarantine is counted (`quarantineReadFailures`, with the last error
+   in `quarantineReadError`); when the step's five minutes run out while the
+   last read failed, S15 is blocked rather than failed.
 
    A budget that refused the member's eviction while every member was ready
    fails S15: ADR-0012 allows one.

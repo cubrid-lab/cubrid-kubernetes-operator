@@ -19,6 +19,7 @@ package installed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -60,8 +61,14 @@ type s15QuarantineRun struct {
 	// uncordonSeenAt when the replacement's node was first seen
 	// schedulable, releasedAt when the quarantine was released.
 	closedAt, uncordonSeenAt, releasedAt time.Time
-	// quarantined is set from closedAt until releasedAt.
-	quarantined bool
+	// quarantined is set while the status shows the quarantine, closed
+	// while the read-write Service has no endpoint.
+	quarantined, closed bool
+	// closeDelay, when set, makes the read-write Service lose its endpoint
+	// only at the first read of the cluster that long after the quarantine
+	// started, instead of at once; startedAt is when it started.
+	closeDelay time.Duration
+	startedAt  time.Time
 	// onRelease, when set, plays the Operator's release in place of the
 	// fixture's own; it is called once the replacement runs.
 	onRelease func(ctx context.Context, c client.WithWatch) error
@@ -96,6 +103,7 @@ func newS15QuarantineFixture(t *testing.T, cfg HAConfig) (*haFixture, *s15Quaran
 	f.podRead = q.podRead
 	f.liveHistory = q.history
 	f.clientHook = q.client
+	f.haClusterRead = q.clusterRead
 	return f, q
 }
 
@@ -126,13 +134,36 @@ func (q *s15QuarantineRun) evict(ctx context.Context, c client.Client, obj clien
 		Members: []databasev1alpha1.WriteQuarantineMember{{Name: obj.GetName()}}}, nil); err != nil {
 		return err
 	}
+	q.s.f.mu.Lock()
+	q.startedAt, q.quarantined = now.UTC(), true
+	q.s.f.mu.Unlock()
+	if q.closeDelay > 0 {
+		return nil
+	}
+	return q.close(ctx, c)
+}
+
+// close takes the read-write Service's endpoint away.
+func (q *s15QuarantineRun) close(ctx context.Context, c client.Client) error {
 	if err := c.Delete(ctx, rwSlice(q.s.f.cfg.Namespace)); err != nil {
 		return err
 	}
 	q.s.f.mu.Lock()
-	q.closedAt, q.quarantined = now.UTC(), true
+	q.closedAt, q.closed = time.Now().UTC(), true
 	q.s.f.mu.Unlock()
 	return nil
+}
+
+// clusterRead closes the read-write path closeDelay after the quarantine
+// started, when the quarantine did not close it at once.
+func (q *s15QuarantineRun) clusterRead(ctx context.Context, c client.WithWatch, _ client.ObjectKey) error {
+	q.s.f.mu.Lock()
+	due := q.quarantined && !q.closed && q.closedAt.IsZero() && time.Since(q.startedAt) >= q.closeDelay
+	q.s.f.mu.Unlock()
+	if !due {
+		return nil
+	}
+	return q.close(ctx, c)
 }
 
 // podRead holds the replacement for testS15ReleaseHold after its node is
@@ -185,20 +216,20 @@ func (q *s15QuarantineRun) release(ctx context.Context, c client.WithWatch) erro
 		return err
 	}
 	q.s.f.mu.Lock()
-	q.releasedAt, q.quarantined = now.UTC(), false
+	q.releasedAt, q.quarantined, q.closed = now.UTC(), false, false
 	q.s.f.mu.Unlock()
 	return nil
 }
 
 // client answers a write through a new connection with a refusal while the
-// quarantine keeps the read-write path closed, and the open client's
+// read-write Service has no endpoint, and the open client's
 // history as history does.
 func (q *s15QuarantineRun) client(script string) (string, error, bool) {
 	q.s.f.mu.Lock()
-	quarantined := q.quarantined
+	closed := q.closed
 	q.s.f.mu.Unlock()
 	switch {
-	case quarantined && strings.HasPrefix(script, "CLIENT_ID="+s15ProbePrefix):
+	case closed && strings.HasPrefix(script, "CLIENT_ID="+s15ProbePrefix):
 		id, _, _ := strings.Cut(strings.TrimPrefix(script, "CLIENT_ID="), " ")
 		at := time.Now().UTC()
 		lines := make([]string, 0, 2)
@@ -404,5 +435,106 @@ func TestRunS15JudgesTheKeptHistoriesWhenTheRunEndsEarly(t *testing.T) {
 	if s15.Result != evidence.Fail || !strings.Contains(strings.Join(s15.NeverEvents, "; "), want) {
 		t.Fatalf("S15 = %s %q, never-events %v; want a fail whose never-events name %s", s15.Result, s15.Reason,
 			s15.NeverEvents, want)
+	}
+}
+
+// While the replacement is missing the drained phase holds only once the
+// surviving members' roles were read: the read-write path seen closed does
+// not stand in for them. Here the survivors cannot be read for a while
+// after the quarantine starts, then show the master moved, which fails the
+// slave-node drain.
+func TestRunS15WaitsForTheSurvivorsRolesBeforeTheClosedPathHolds(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, q := newS15QuarantineFixture(t, cfg)
+	f.heartbeatRole = func(pod, role string) string {
+		if !q.quarantined || pod == testMemberHA0 {
+			return role
+		}
+		switch {
+		case time.Since(q.startedAt) < 30*time.Millisecond:
+			return "unknown"
+		case pod == testMemberLast:
+			return roleMaster
+		}
+		return roleSlave
+	}
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 failed")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if s15.Result != evidence.Fail || rec.MasterMoved != testMemberLast {
+		t.Fatalf("S15 = %s %q, masterMoved %q; want a fail on the master moved to %s", s15.Result, s15.Reason,
+			rec.MasterMoved, testMemberLast)
+	}
+}
+
+// A write through a new connection acknowledged before the quarantine
+// closed the read-write path does not end the drained phase once a
+// quarantine is seen: the run waits until it sees that quarantine close the
+// path, before the node is uncordoned.
+func TestRunS15WaitsForASeenQuarantineToCloseThePath(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, q := newS15QuarantineFixture(t, cfg)
+	q.closeDelay = 20 * time.Millisecond
+	if err := f.runner.RunHA(t.Context(), cfg); err != nil {
+		t.Fatalf("RunHA() = %v", err)
+	}
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if rec.SQLContinuedAt == nil || rec.ReadWriteClosedAt == nil || rec.UncordonedAt == nil ||
+		!rec.ReadWriteClosedAt.Before(*rec.UncordonedAt) {
+		t.Fatalf("sqlContinuedAt %v, readWriteClosedAt %v, uncordonedAt %v; want a write acknowledged first and "+
+			"the path seen closed before the uncordon", rec.SQLContinuedAt, rec.ReadWriteClosedAt, rec.UncordonedAt)
+	}
+}
+
+// A write through a new connection does not end the drained phase while
+// the cluster's write quarantine cannot be read: whether a quarantine
+// closed the path is then not known, so a run that never reads it again
+// before the time limit is blocked, not passed.
+func TestRunS15BlocksWhenTheQuarantineCannotBeReadWhileDrained(t *testing.T) {
+	bound := s15OutcomeBound
+	s15OutcomeBound = 300 * time.Millisecond
+	t.Cleanup(func() { s15OutcomeBound = bound })
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, cluster := newS15Fixture(t, cfg)
+	var probes int
+	var unreadable bool
+	f.clientHook = func(script string) (string, error, bool) {
+		if !strings.HasPrefix(script, "CLIENT_ID="+s15ProbePrefix) {
+			return cluster.client(script)
+		}
+		f.mu.Lock()
+		probes++
+		first := probes == 1
+		unreadable = true
+		f.mu.Unlock()
+		if !first {
+			return cluster.client(script)
+		}
+		id, _, _ := strings.Cut(strings.TrimPrefix(script, "CLIENT_ID="), " ")
+		history, _ := s15History(id, []s15Answer{{time.Now().UTC(), workload.Failed}})
+		return history, nil, true
+	}
+	f.haClusterRead = func(ctx context.Context, c client.WithWatch, _ client.ObjectKey) error {
+		f.mu.Lock()
+		fail := unreadable
+		f.mu.Unlock()
+		node := &corev1.Node{}
+		if err := c.Get(ctx, client.ObjectKey{Name: testSlaveDrainNode}, node); err != nil || !fail ||
+			!node.Spec.Unschedulable {
+			return err
+		}
+		return errors.New("the API server is not reachable")
+	}
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 blocked")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if s15.Result != evidence.Blocked || !strings.Contains(s15.Reason, "write quarantine could not be read") ||
+		rec.QuarantineReadFailures == 0 {
+		t.Fatalf("S15 = %s %q, quarantine read failures %d; want blocked on the unread quarantine", s15.Result,
+			s15.Reason, rec.QuarantineReadFailures)
 	}
 }

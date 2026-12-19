@@ -270,6 +270,13 @@ type s15Record struct {
 	// the eviction, in order: a new entry for each quarantine and for each
 	// change of its reason, closed when the status no longer showed it.
 	WriteQuarantines []s15Quarantine `json:"writeQuarantines,omitempty"`
+	// QuarantineReadFailures counts the reads of the cluster's write
+	// quarantine that failed after the eviction, QuarantineReadError is the
+	// last failure's error; quarantineUnread is set while the last read
+	// failed.
+	QuarantineReadFailures int    `json:"quarantineReadFailures,omitempty"`
+	QuarantineReadError    string `json:"quarantineReadError,omitempty"`
+	quarantineUnread       bool
 	// AcknowledgedAfterClosure names each write through a new connection
 	// acknowledged while a quarantine kept the read-write path closed: after
 	// the path was seen closed and no later than a read that still showed
@@ -1097,7 +1104,7 @@ func (h *haRun) whileDrained(ctx context.Context, rec *s15Record) (bool, error) 
 		return false, err
 	}
 	h.observeDegraded(ctx, rec, now)
-	h.observeQuarantine(ctx, rec, now)
+	quarantineRead := h.observeQuarantine(ctx, rec, now)
 	rolesKnown, err := h.observeSurvivors(ctx, rec, now)
 	if err != nil {
 		return false, err
@@ -1113,10 +1120,33 @@ func (h *haRun) whileDrained(ctx context.Context, rec *s15Record) (bool, error) 
 	if rec.SQLContinuedAt == nil && rolesKnown {
 		h.newConnectionProbe(ctx, rec)
 	}
-	done := rec.DegradedAt != nil && rec.SecondEviction != "" && rec.SecondEviction != evictionThrottled &&
-		(rec.SQLContinuedAt != nil || rec.closedByQuarantine()) &&
-		(rec.Variant == FaultDrainSlaveNode || rec.NewMaster != "")
+	// The phase holds only on a poll that read both the quarantine and the
+	// survivors' roles, and, once a quarantine is seen during a slave's
+	// drain, only after it was seen closing the read-write path: a write
+	// acknowledged before it does not stand in for that.
+	done := quarantineRead && rolesKnown && rec.DegradedAt != nil && rec.SecondEviction != "" &&
+		rec.SecondEviction != evictionThrottled && (rec.SQLContinuedAt != nil || rec.closedByQuarantine()) &&
+		!rec.awaitingClosure() && (rec.Variant == FaultDrainSlaveNode || rec.NewMaster != "")
 	return done, nil
+}
+
+// awaitingClosure reports whether, for drain-slave-node, the quarantine the
+// status last showed is in force and was not yet seen closing the
+// read-write path, in this generation since its last release.
+func (rec *s15Record) awaitingClosure() bool {
+	n := len(rec.WriteQuarantines)
+	if rec.Variant != FaultDrainSlaveNode || n == 0 || rec.WriteQuarantines[n-1].Until != nil {
+		return false
+	}
+	for i := n - 1; i >= 0; i-- {
+		if rec.WriteQuarantines[i].ReadWriteClosedAt != nil {
+			return false
+		}
+		if i == 0 || rec.WriteQuarantines[i-1].Ended != s15QuarantineReasonChanged {
+			break
+		}
+	}
+	return true
 }
 
 // closedByQuarantine reports whether, for drain-slave-node, a write
@@ -1130,13 +1160,18 @@ func (rec *s15Record) closedByQuarantine() bool {
 
 // observeQuarantine records the write quarantine the cluster's status shows
 // after the eviction: each quarantine, each change of its reason and each
-// release.
-func (h *haRun) observeQuarantine(ctx context.Context, rec *s15Record, now time.Time) {
+// release. It reports whether the status was read; a failed read is
+// counted, with its error.
+func (h *haRun) observeQuarantine(ctx context.Context, rec *s15Record, now time.Time) bool {
 	cluster := &databasev1alpha1.CubridCluster{}
 	if err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: haClusterName}, cluster); err != nil {
-		return
+		rec.QuarantineReadFailures++
+		rec.QuarantineReadError, rec.quarantineUnread = err.Error(), true
+		return false
 	}
+	rec.quarantineUnread = false
 	rec.quarantineSeen(cluster.Status.WriteQuarantine, now)
+	return true
 }
 
 // quarantineSeen records what one read of the cluster's write quarantine
@@ -1611,6 +1646,10 @@ const (
 	s15FailoverFromUncordon = "uncordon"
 )
 
+// s15TimeLimitExceeded is the step faults.Run records when the drained
+// phase was not seen to hold within its time limit.
+const s15TimeLimitExceeded = "time_limit_exceeded"
+
 // s15Limits are the contract's limits S15 is judged by; zero is unset.
 type s15Limits struct{ Failover, Drain, Stable time.Duration }
 
@@ -1890,10 +1929,15 @@ func s15Missing(rec *s15Record) string {
 		return "the replacement was not seen Pending"
 	case rec.DegradedAt == nil:
 		return "the cluster was not seen degraded"
+	case rec.quarantineUnread:
+		return "the cluster's write quarantine could not be read while the member was missing: " +
+			rec.QuarantineReadError
 	case rec.Variant == FaultDrainMasterNode && rec.NewMaster == "":
 		return "no promotion was seen"
 	case rec.SecondEviction == "" || rec.SecondEviction == evictionThrottled:
 		return "the second eviction was not answered"
+	case rec.awaitingClosure():
+		return "a write quarantine was seen, but not yet closing the read-write path"
 	case rec.SQLContinuedAt == nil && rec.Variant == FaultDrainSlaveNode:
 		return "no write through a new connection was acknowledged and the read-write path was not seen " +
 			"closed by a write quarantine"
@@ -2024,6 +2068,12 @@ func (h *haRun) runS15(ctx context.Context) (result evidence.Scenario) {
 			return end(evidence.Fail, "%s; %s", strings.Join(result.NeverEvents, "; "), reason)
 		}
 		result.Result, result.Reason = outcome.Result, reason
+		if outcome.Result == evidence.Fail && rec.quarantineUnread && slices.ContainsFunc(outcome.Timeline,
+			func(s faults.Step) bool { return s.Kind == s15TimeLimitExceeded }) {
+			// The drained phase was not seen to hold because the quarantine
+			// could not be read, not because the cluster broke it.
+			result.Result = evidence.Blocked
+		}
 		return result
 	}
 	if err := h.waitRejoin(ctx, rec); err != nil {
