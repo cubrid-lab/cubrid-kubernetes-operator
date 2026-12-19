@@ -1110,7 +1110,12 @@ by its limits with the rules of `faults.Judge`, as every scenario is:
 
 The contract records the VM-lab values for this lane, set from six baseline runs:
 `drain_limit` and `failover_limit` are both 1 minute, so a judged run passes
-`-drain-limit 1m -failover-limit 1m`.
+`-drain-limit 1m -failover-limit 1m`. Those runs measured `failoverWithin`
+from the member's eviction request. When the write quarantine closes `-rw`
+during `drain-slave-node`, it is measured from the uncordon, for which no
+baseline exists yet: as the contract says, record the first runs of that
+closed path as baselines, without `-failover-limit`, before a judged run
+counts. The 1-minute value still applies to runs in which writes went on.
 A limit of `0` is unset and makes the run a baseline: `blocked` with
 `time_limit_unset`, never `pass`. Without `-drain-limit` and
 `-failover-limit`, a run in which every check held is such a baseline run. A limit that is set but whose
