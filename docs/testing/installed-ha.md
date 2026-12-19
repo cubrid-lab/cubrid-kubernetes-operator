@@ -1033,7 +1033,10 @@ select the same runs.
      quarantine the cluster's status shows (`writeQuarantinedAt`,
      `writeQuarantineReason`), every quarantine generation and change of its
      reason with when it started, the last read that still showed it
-     (`lastSeen`), when `-rw` was first seen closed during it
+     (`lastSeen`; a read that shows a quarantine is timed from when it was
+     requested, and one that no longer shows it from when its answer came,
+     since the status it shows lies between the two), when `-rw` was first
+     seen closed during it
      (`readWriteClosedAt`) and when and how it ended (`writeQuarantines`:
      released, reason or members changed, or replaced by a new generation
      between two reads), and when `<cluster>-rw` was first seen closed
@@ -1055,7 +1058,13 @@ select the same runs.
      scheduled, still `Pending`, or `Failed` or `Succeeded` then shows that
      the quarantine was released before the member returned
      (`releasedBeforeMemberReturned`), which fails S15 too; a phase of
-     `Unknown`, or none yet, shows nothing and is read again. The release the status records for each generation is
+     `Unknown`, or none yet, shows nothing and is read again. This is
+     checked again after each release seen, also one read during the stable
+     period or while the clients stop. The replacement is the Pod last read
+     unscheduled while the node was cordoned (`replacementUID`): no Pod, or
+     another Pod in any phase, read after a release does not show which Pod
+     stood there at the release, so whether the member had returned is not
+     known (`releaseReturnUnknown`), which blocks S15 on the closed path. The release the status records for each generation is
      kept with it (`releaseTime`, on the Operator's clock, and
      `releaseMethod`); the run does not measure the Operator's clock, so
      these are recorded, not judged. A generation replaced between two reads after the uncordon
