@@ -55,7 +55,10 @@ var structuredCredentialCases = map[string]structuredCredentialCase{
 
 // testKeyBegin and testKeyEnd begin and end a private key that a test splits,
 // and testJSONFile is the name of a JSON evidence file a test writes.
+// syntheticMark starts the made-up credentials of a test, which checks that
+// no part of one remains.
 const (
+	syntheticMark = "synthetic-"
 	testKeyBegin  = "-----BEGIN PRIVATE KEY-----"
 	testKeyEnd    = "-----END PRIVATE KEY-----"
 	testJSONFile  = "x.json"
@@ -518,7 +521,7 @@ func TestWriteFileRedactsCredentialAttributesAndDirectivesOfXML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(data), "synthetic-") {
+	if strings.Contains(string(data), syntheticMark) {
 		t.Errorf("x.xml keeps a credential:\n%s", data)
 	}
 	var got struct {
@@ -1269,7 +1272,7 @@ func TestWriteFileRedactsAMultilineQuotedPasswordInAString(t *testing.T) {
 				testXMLFile:  "<run><reason>" + reason + "</reason><fact>" + slaveRowCount + "</fact></run>",
 			} {
 				data := writeRedacted(t, NewRedactor(), rel, in)
-				if strings.Contains(data, "synthetic-") || !strings.Contains(data, slaveRowCount) {
+				if strings.Contains(data, syntheticMark) || !strings.Contains(data, slaveRowCount) {
 					t.Errorf("%s keeps the password or lost the fact:\n%s", rel, data)
 				}
 			}
@@ -1562,5 +1565,51 @@ func TestWriteFileRedactsAKeySplitOverJSONLRecords(t *testing.T) {
 				t.Errorf("x.jsonl keeps a part of the key or changed another field or record:\n%s", data)
 			}
 		})
+	}
+}
+
+// A quoted curl password runs over its line breaks to its closing quote, past
+// every quote that a backslash escapes inside it, as a shell reads it; the
+// arguments after the closing quote stay.
+func TestWriteFileRedactsAQuotedCurlPasswordWithEscapedQuotes(t *testing.T) {
+	for name, password := range map[string]string{
+		"one escaped quote before a line break": `synthetic-head\"synthetic-middle` + "\n" + `synthetic-tail`,
+		"escaped quotes on several lines": `synthetic-a\"synthetic-b` + "\n" + `synthetic-c\"synthetic-d` + "\n" +
+			`synthetic-e\"synthetic-tail`,
+		"an escaped quote before a space": `synthetic-a\"synthetic-b` + "\n" + `synthetic-c\" synthetic-tail`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			const after = " --max-time 5 http://x"
+			reason := `curl -u "admin:` + password + `"` + after
+			doc, err := json.Marshal(map[string]string{"reason": reason, "fact": slaveRowCount})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rel, in := range map[string]string{
+				testJSONFile: string(doc),
+				testXMLFile:  "<run><reason>" + reason + "</reason><fact>" + slaveRowCount + "</fact></run>",
+			} {
+				data := writeRedacted(t, NewRedactor(), rel, in)
+				if strings.Contains(data, syntheticMark) || !strings.Contains(data, after) ||
+					!strings.Contains(data, slaveRowCount) {
+					t.Errorf("%s keeps a part of the password or lost what follows it:\n%s", rel, data)
+				}
+			}
+		})
+	}
+}
+
+// A key that a JSON Lines record cuts off continues in the same member of the
+// next record, found by its whole path in the record: a member of the same
+// name in a nested object before it is another field, and stays.
+func TestWriteFileRedactsAKeySplitOverJSONLRecordsPastANestedMemberOfTheSameName(t *testing.T) {
+	const nested = `"meta":{"msg":"starting"}`
+	in := `{"msg":"` + testKeyBegin + `"}` + "\n" +
+		`{` + nested + `,"msg":"SYNTHETICJSONLKEYLINE1aaaaaaaaaaaa"}` + "\n" +
+		`{` + nested + `,"msg":"SYNTHETICJSONLKEYLINE2bbbbbbbbbbbb"}` + "\n" +
+		`{"msg":"` + slaveRowCount + `"}` + "\n"
+	data := writeRedacted(t, NewRedactor(), testJSONLFile, in)
+	if strings.Contains(data, "SYNTH") || strings.Count(data, nested) != 2 || !strings.Contains(data, slaveRowCount) {
+		t.Errorf("x.jsonl keeps a part of the key or changed another field:\n%s", data)
 	}
 }

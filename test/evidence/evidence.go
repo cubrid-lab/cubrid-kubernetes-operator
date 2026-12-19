@@ -624,18 +624,20 @@ const credentialFieldKey = `(?i)((?:password|passwd|token|secret[_-]?access[_-]?
 // password of CREATE USER and ALTER USER, over line breaks up to the closing
 // quote, and curl -u user:password in a command that a backslash continues
 // on the next line, as a shell script writes it; a quoted curl password, or a
-// quoted user and password, runs to its closing quote. A string of a JSON or
-// XML document is redacted on its own, and its line breaks are no longer the
-// escape \n of the serialized file; so a complete quoted credential that runs
-// over a line break inside one string is removed whole (redactValue). The
-// raw text of a log is not redacted with these.
+// quoted user and password, runs to its closing quote, past a double quote
+// that a backslash escapes. A string of a JSON or XML document is redacted on
+// its own, and its line breaks are no longer the escape \n of the serialized
+// file; so a complete quoted credential that runs over a line break inside
+// one string is removed whole (redactValue). The raw text of a log is not
+// redacted with these.
 var multilinePatterns = []*regexp.Regexp{
 	regexp.MustCompile(credentialFieldKey + `")(?:\\.|[^"\\])+(")`),
 	regexp.MustCompile(credentialFieldKey + `')(?:''|[^'])+(')`),
 	regexp.MustCompile(`(?i)(\bpassword\s+')(?:''|[^'])+(')`),
 	regexp.MustCompile(`(?i)(\bpassword\s+")(?:""|[^"])+(")`),
 	regexp.MustCompile(curlUserStart + `(?:'[^\s:']+:|[^\s:']+:'))[^']+(')`),
-	regexp.MustCompile(curlUserStart + `(?:"[^\s:"]+:|[^\s:"]+:"))[^"]+(")`),
+	// A shell escapes a double quote inside double quotes with a backslash.
+	regexp.MustCompile(curlUserStart + `(?:"[^\s:"]+:|[^\s:"]+:"))(?:\\[\s\S]|[^"\\])+(")`),
 	regexp.MustCompile(curlUserStart + `[^\s:]+:)()\S+`),
 }
 
@@ -845,8 +847,11 @@ type structuredText struct {
 	scalar   bool
 	kind     valueKind
 	// line is the line, from 1, of a JSON Lines text that holds the string,
-	// and 0 in any other document (keyRecords.follow).
-	line int
+	// and 0 in any other document (keyRecords.follow). fieldPath names the
+	// string in its record of a JSON Lines text by the member names that hold
+	// it, outermost first, and is empty in any other document.
+	line      int
+	fieldPath string
 }
 
 // valueKind is what a structuredText of an XML document is: text, an
@@ -1089,8 +1094,9 @@ func markKeys(texts []structuredText) []bool {
 	return whole
 }
 
-// keyRecords maps the line of a JSON Lines text and a field to the index of
-// the first string of that field on that line.
+// keyRecords maps the line of a JSON Lines text and the path of a field in
+// its record (structuredText.fieldPath) to the index of the first string of
+// that field on that line.
 type keyRecords map[keyRecord]int
 
 type keyRecord struct {
@@ -1101,13 +1107,15 @@ type keyRecord struct {
 // follow marks the strings that continue the key whose marker texts[i] holds
 // in the next records of a JSON Lines text (step 1) or the records before it
 // (step -1), as a log that writes a key one line to a record holds them. It
-// looks only at the string of the same field in each record, and marks it
-// while it is the header of an encrypted key or base64 at least minKeyChunk
-// long; a shorter line of base64 is taken only as the last line of the key,
-// beside its end marker (lenient going back from it). A blank string is
-// passed over; the other fields of the records stay. records, built on the
-// first call and returned, finds the string of a field on a line at once, so
-// a call takes time in proportion to the records it marks.
+// looks only at the string of the same field in each record, by its whole
+// path in the record and not only its member name, so that a member of the
+// same name in a nested object stays. It marks that string while it is the
+// header of an encrypted key or base64 at least minKeyChunk long; a shorter
+// line of base64 is taken only as the last line of the key, beside its end
+// marker (lenient going back from it). A blank string is passed over; the
+// other fields of the records stay. records, built on the first call and
+// returned, finds the string of a field on a line at once, so a call takes
+// time in proportion to the records it marks.
 func (records keyRecords) follow(texts []structuredText, whole []bool, i, step int, lenient bool) keyRecords {
 	s := texts[i]
 	if s.line == 0 {
@@ -1116,11 +1124,11 @@ func (records keyRecords) follow(texts []structuredText, whole []bool, i, step i
 	if records == nil {
 		records = keyRecords{}
 		for k, t := range slices.Backward(texts) {
-			records[keyRecord{t.line, t.field}] = k
+			records[keyRecord{t.line, t.fieldPath}] = k
 		}
 	}
 	next := func(line int) (int, bool) {
-		j, ok := records[keyRecord{line, s.field}]
+		j, ok := records[keyRecord{line, s.fieldPath}]
 		return j, ok && !whole[j]
 	}
 	for line := s.line + step; ; line += step {
@@ -1297,12 +1305,22 @@ func scanJSON(data []byte, lines bool) (found []jsonString, texts []structuredTe
 		path   []int
 		arrays []bool
 		ids    int
-		member bool   // the next value is a credential member's
-		field  string // the name of the member whose value comes next
-		line   int    // the line of a JSON Lines text, from 1
+		member bool     // the next value is a credential member's
+		field  string   // the name of the member whose value comes next
+		line   int      // the line of a JSON Lines text, from 1
+		names  []string // the member name of each container of path, or ""
 	)
 	if lines {
-		ids, path, arrays, line = 1, []int{1}, []bool{true}, 1
+		ids, path, arrays, names, line = 1, []int{1}, []bool{true}, []string{""}, 1
+	}
+	// fieldPath names the next value of a JSON Lines record by the members
+	// that hold it, so that a member of a nested object is not taken for a
+	// member of the same name of the record (keyRecords.follow).
+	fieldPath := func() string {
+		if !lines {
+			return ""
+		}
+		return strings.Join(names[1:], "\x00") + "\x00" + field
 	}
 	record := func() int {
 		if len(path) > 0 {
@@ -1332,7 +1350,7 @@ func scanJSON(data []byte, lines bool) (found []jsonString, texts []structuredTe
 				field = s.text
 			} else {
 				texts = append(texts, structuredText{text: s.text, path: slices.Clone(path), scope: inArray(),
-					record: record(), field: field, inObject: inObject(), line: line})
+					record: record(), field: field, fieldPath: fieldPath(), inObject: inObject(), line: line})
 				field = ""
 			}
 			found = append(found, s)
@@ -1340,7 +1358,8 @@ func scanJSON(data []byte, lines bool) (found []jsonString, texts []structuredTe
 		case c == '-' || c >= '0' && c <= '9' || c == 't' || c == 'f' || c == 'n':
 			s := scanJSONScalar(data, i, member)
 			texts = append(texts, structuredText{text: s.text, path: slices.Clone(path), scope: inArray(),
-				record: record(), field: field, inObject: inObject(), scalar: true, line: line})
+				record: record(), field: field, fieldPath: fieldPath(), inObject: inObject(), scalar: true,
+				line: line})
 			found = append(found, s)
 			member, field = false, ""
 			i = s.end
@@ -1348,9 +1367,9 @@ func scanJSON(data []byte, lines bool) (found []jsonString, texts []structuredTe
 			switch c {
 			case '{', '[':
 				ids++
-				path, arrays = append(path, ids), append(arrays, c == '[')
+				path, arrays, names = append(path, ids), append(arrays, c == '['), append(names, field)
 			case '}', ']':
-				path, arrays = path[:len(path)-1], arrays[:len(arrays)-1]
+				path, arrays, names = path[:len(path)-1], arrays[:len(arrays)-1], names[:len(names)-1]
 			case '\n':
 				if lines && len(path) == 1 {
 					ids++
