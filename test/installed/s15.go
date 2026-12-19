@@ -126,6 +126,12 @@ type s15Quarantine struct {
 	// between two reads at a time the run did not see, so Until is only when
 	// the replacement was first seen.
 	Ended string `json:"ended,omitempty"`
+	// ReleaseTime and ReleaseMethod are the release the cluster's status
+	// recorded for this generation (status.lastWriteQuarantineRelease), as
+	// first read after the entry ended. ReleaseTime is on the Operator's
+	// clock, which the run does not measure, so it is recorded, not judged.
+	ReleaseTime   *time.Time `json:"releaseTime,omitempty"`
+	ReleaseMethod string     `json:"releaseMethod,omitempty"`
 }
 
 const (
@@ -317,6 +323,13 @@ type s15Record struct {
 	// still showed the quarantine may have come after the release and is
 	// not judged.
 	ReadWriteReopened []string `json:"readWriteReopenedWhileQuarantined,omitempty"`
+	// ReleasedBeforeReturn says when, after the uncordon, the run first saw
+	// no quarantine in force and then read the member's replacement still
+	// Pending or not scheduled: the quarantine was released before the
+	// member returned. returnedAfterRelease is set once the replacement was
+	// read running after the last release seen.
+	ReleasedBeforeReturn string `json:"releasedBeforeMemberReturned,omitempty"`
+	returnedAfterRelease bool
 	// NewMaster and PromotedAt are the member CUBRID promoted after the
 	// master's node was drained; MasterMoved names a master that changed
 	// while a slave's node was drained.
@@ -1217,7 +1230,54 @@ func (h *haRun) observeQuarantine(ctx context.Context, rec *s15Record, now time.
 	}
 	rec.quarantineUnread = false
 	rec.quarantineSeen(cluster.Status.WriteQuarantine, now)
+	rec.releaseSeen(cluster.Status.LastWriteQuarantineRelease)
 	return true
+}
+
+// releaseSeen records the release the cluster's status shows with each
+// ended entry of the same generation that has none yet.
+func (rec *s15Record) releaseSeen(rel *databasev1alpha1.WriteQuarantineRelease) {
+	if rel == nil {
+		return
+	}
+	for i := range rec.WriteQuarantines {
+		q := &rec.WriteQuarantines[i]
+		if q.Until != nil && !s15Continued(q.Ended) && q.GenerationID == rel.GenerationID && q.ReleaseTime == nil {
+			at := rel.ReleaseTime.UTC()
+			q.ReleaseTime, q.ReleaseMethod = &at, string(rel.Method)
+		}
+	}
+}
+
+// observeReturnAfterRelease reads the drained member's replacement after a
+// read of the status that showed no quarantine in force, once a quarantine
+// was released after the uncordon, until the replacement is read running.
+// A replacement still Pending or not scheduled then shows that the
+// quarantine was released before the member returned (ReleasedBeforeReturn):
+// it cannot answer, so it cannot have been verified. A Pod that cannot be
+// read shows nothing.
+func (h *haRun) observeReturnAfterRelease(ctx context.Context, rec *s15Record) {
+	n := len(rec.WriteQuarantines)
+	if n == 0 || rec.WriteQuarantines[n-1].Until == nil || rec.returnedAfterRelease ||
+		rec.ReleasedBeforeReturn != "" || rec.UncordonedAt == nil {
+		return
+	}
+	pod := &corev1.Pod{}
+	err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: rec.TargetPod.Pod}, pod)
+	switch {
+	case err != nil:
+	case string(pod.UID) != rec.TargetPod.UID && pod.Spec.NodeName != "" && pod.Status.Phase != corev1.PodPending:
+		rec.returnedAfterRelease = true
+	case string(pod.UID) != rec.TargetPod.UID:
+		state := "still Pending on node " + pod.Spec.NodeName
+		if pod.Spec.NodeName == "" {
+			state = "still Pending and not scheduled"
+		}
+		rec.ReleasedBeforeReturn = fmt.Sprintf("the write quarantine was seen released at %s, and member %s's "+
+			"replacement was then %s", rec.WriteQuarantines[n-1].Until.Format(time.RFC3339Nano), rec.TargetPod.Pod,
+			state)
+		rec.note("released_before_member_returned", state)
+	}
 }
 
 // quarantineSeen records what one read of the cluster's write quarantine
@@ -1705,6 +1765,8 @@ func (h *haRun) rejoined(ctx context.Context, rec *s15Record) (bool, string, err
 		return false, "the cluster" + unread + err.Error(), nil
 	}
 	rec.quarantineSeen(cluster.Status.WriteQuarantine, time.Now().UTC())
+	rec.releaseSeen(cluster.Status.LastWriteQuarantineRelease)
+	h.observeReturnAfterRelease(ctx, rec)
 	members, unmet, err := h.memberIdentities(ctx, cluster)
 	if err != nil || unmet != "" {
 		return false, unmet, err
@@ -1910,7 +1972,8 @@ func s15Broken(rec *s15Record, clients *clientAnswers, limits s15Limits) string 
 // s15QuarantineReleaseBroken names how the write quarantine's release broke
 // S15's expectation, or "": a quarantine must be released once the member
 // rejoined and, when it closed the read-write path, not before the node was
-// uncordoned, while the member still could not answer.
+// uncordoned, nor seen released while the member's replacement was still
+// Pending after it: the member still could not answer.
 func s15QuarantineReleaseBroken(rec *s15Record) string {
 	switch {
 	case rec.WriteQuarantinedAt != nil && rec.WriteQuarantineReleasedAt == nil:
@@ -1918,6 +1981,8 @@ func s15QuarantineReleaseBroken(rec *s15Record) string {
 	case rec.closedByQuarantine() && rec.releasedBeforeUncordon() != nil:
 		return fmt.Sprintf("the write quarantine was released at %s, before the node was uncordoned, while "+
 			"member %s could not answer", rec.releasedBeforeUncordon().Format(time.RFC3339), rec.TargetPod.Pod)
+	case rec.closedByQuarantine() && rec.ReleasedBeforeReturn != "":
+		return rec.ReleasedBeforeReturn + ": it was released before the member returned"
 	}
 	return ""
 }

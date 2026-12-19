@@ -1048,7 +1048,14 @@ select the same runs.
      show that the drained member caused it, and so does a release
      before the node is uncordoned, while the member still cannot answer; a
      generation first seen replaced before the uncordon counts as such a
-     release. A generation replaced between two reads after the uncordon
+     release. After the uncordon, once a read shows no quarantine in force,
+     the run reads the member's replacement until it is running: one still
+     `Pending` or not scheduled then shows that the quarantine was released
+     before the member returned (`releasedBeforeMemberReturned`), which
+     fails S15 too. The release the status records for each generation is
+     kept with it (`releaseTime`, on the Operator's clock, and
+     `releaseMethod`); the run does not measure the Operator's clock, so
+     these are recorded, not judged. A generation replaced between two reads after the uncordon
      blocks S15 on the closed path, because the release between those reads
      was not seen. Each quarantine generation is judged on its own closed
      span, from 2 seconds after `-rw` was seen closed during it until the

@@ -88,6 +88,9 @@ type s15QuarantineRun struct {
 	// node is first seen schedulable, while the quarantine is still in
 	// force.
 	reopenEarly bool
+	// releaseEarly releases the quarantine when the node is first seen
+	// schedulable, while the replacement still waits unscheduled.
+	releaseEarly bool
 	// members, when set, are the members the quarantine names in place of
 	// the evicted one.
 	members []string
@@ -236,6 +239,11 @@ func (q *s15QuarantineRun) podRead(ctx context.Context, c client.WithWatch, key 
 				return err
 			}
 		}
+		if first && q.releaseEarly {
+			if err := q.release(ctx, c); err != nil {
+				return err
+			}
+		}
 		if held {
 			return nil
 		}
@@ -266,7 +274,7 @@ func (q *s15QuarantineRun) release(ctx context.Context, c client.WithWatch) erro
 	if err := c.Create(ctx, rwSlice(q.s.f.cfg.Namespace)); err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
 	}
-	if err := c.Create(ctx, rwBroker(q.s.f.cfg.Namespace)); err != nil {
+	if err := c.Create(ctx, rwBroker(q.s.f.cfg.Namespace)); err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
 	}
 	q.s.f.mu.Lock()
@@ -402,7 +410,8 @@ func TestRunS15PassesOnTheClosedPath(t *testing.T) {
 		t.Fatalf("S15 = %s %q, want a pass on the closed path", s15.Result, s15.Reason)
 	}
 	if rec.ReadWriteClosedAt == nil || rec.SQLContinuedAt != nil || len(rec.WriteQuarantines) != 1 ||
-		rec.WriteQuarantines[0].Ended != s15QuarantineReleased || len(rec.ClientsAcknowledgedAfterClosure) != 0 ||
+		rec.WriteQuarantines[0].Ended != s15QuarantineReleased || rec.WriteQuarantines[0].ReleaseTime == nil ||
+		rec.ReleasedBeforeReturn != "" || len(rec.ClientsAcknowledgedAfterClosure) != 0 ||
 		len(rec.AcknowledgedAfterClosure) != 0 {
 		t.Fatalf("record = %+v, want one quarantine that closed -rw, was released and saw no write", rec)
 	}
@@ -744,5 +753,26 @@ func TestRunS15FailsWhenTheReadWritePathReopensWhileQuarantined(t *testing.T) {
 	if s15.Result != evidence.Fail || !strings.Contains(strings.Join(s15.NeverEvents, "; "), "endpoint again") {
 		t.Fatalf("S15 = %s %q, never-events %v; want a fail on -rw reopened while quarantined", s15.Result,
 			s15.Reason, s15.NeverEvents)
+	}
+}
+
+// The quarantine must stay until the member returns: a release the run
+// sees while the replacement is still Pending after the uncordon fails the
+// closed path, though it came after the uncordon. The Operator's own
+// release time is recorded with the quarantine.
+func TestRunS15FailsWhenTheQuarantineIsReleasedBeforeTheMemberReturns(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, q := newS15QuarantineFixture(t, cfg)
+	q.releaseEarly = true
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 failed")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if s15.Result != evidence.Fail || !strings.Contains(s15.Reason, "still Pending") || len(rec.WriteQuarantines) == 0 ||
+		rec.WriteQuarantines[0].ReleaseTime == nil ||
+		rec.WriteQuarantines[0].ReleaseMethod != string(databasev1alpha1.WriteQuarantineReleasedAutomatically) {
+		t.Fatalf("S15 = %s %q, quarantines %+v; want a fail on the release before the member returned, with the "+
+			"Operator's release recorded", s15.Result, s15.Reason, rec.WriteQuarantines)
 	}
 }
