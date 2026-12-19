@@ -1037,8 +1037,12 @@ select the same runs.
      reads), and when `<cluster>-rw`
      first has no endpoint (`readWriteClosedAt`), and goes on probing. A
      quarantine seen again after a release clears `writeQuarantineReleasedAt`.
-     Any recorded quarantine whose reason is not
-     `WriteQuarantinedMemberUnverified` fails S15, and so does a release
+     Each entry keeps the members the quarantine named (`members`); a
+     change of members within one generation is recorded like a change of
+     reason. Any recorded quarantine whose reason is not
+     `WriteQuarantinedMemberUnverified` fails S15, and so does such a
+     quarantine that does not name the drained member, since it does not
+     show that the drained member caused it, and a release
      before the node is uncordoned, while the member still cannot answer; a
      generation first seen replaced before the uncordon counts as such a
      release. A generation replaced between two reads after the uncordon

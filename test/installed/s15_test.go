@@ -135,8 +135,8 @@ func quarantineS15(rec *s15Record) {
 	rec.WriteQuarantineReason = string(databasev1alpha1.WriteQuarantinedMemberUnverified)
 	rec.ReadWriteClosedAt = at(rec.CordonedAt, 33)
 	rec.WriteQuarantineReleasedAt = at(rec.CordonedAt, 190)
-	rec.WriteQuarantines = []s15Quarantine{{Reason: rec.WriteQuarantineReason, From: *rec.WriteQuarantinedAt,
-		Until: rec.WriteQuarantineReleasedAt}}
+	rec.WriteQuarantines = []s15Quarantine{{Reason: rec.WriteQuarantineReason, Members: []string{rec.TargetPod.Pod},
+		From: *rec.WriteQuarantinedAt, Until: rec.WriteQuarantineReleasedAt}}
 	rec.SQLContinuedAt = nil
 }
 
@@ -343,8 +343,8 @@ func TestJudgeS15(t *testing.T) {
 				replaced := r.UncordonedAt.Add(10 * time.Second)
 				first := r.WriteQuarantines[0]
 				first.GenerationID, first.Until, first.Ended = "a", &replaced, s15QuarantineReplaced
-				r.WriteQuarantines = []s15Quarantine{first, {GenerationID: "b", Reason: first.Reason, From: replaced,
-					Until: r.WriteQuarantineReleasedAt, Ended: s15QuarantineReleased}}
+				r.WriteQuarantines = []s15Quarantine{first, {GenerationID: "b", Reason: first.Reason,
+					Members: first.Members, From: replaced, Until: r.WriteQuarantineReleasedAt, Ended: s15QuarantineReleased}}
 				return c
 			},
 			want: evidence.Blocked, reason: "new generation"},
@@ -354,8 +354,8 @@ func TestJudgeS15(t *testing.T) {
 				replaced := r.CordonedAt.Add(45 * time.Second)
 				first := r.WriteQuarantines[0]
 				first.GenerationID, first.Until, first.Ended = "a", &replaced, s15QuarantineReplaced
-				r.WriteQuarantines = []s15Quarantine{first, {GenerationID: "b", Reason: first.Reason, From: replaced,
-					Until: r.WriteQuarantineReleasedAt, Ended: s15QuarantineReleased}}
+				r.WriteQuarantines = []s15Quarantine{first, {GenerationID: "b", Reason: first.Reason,
+					Members: first.Members, From: replaced, Until: r.WriteQuarantineReleasedAt, Ended: s15QuarantineReleased}}
 				return c
 			},
 			want: evidence.Fail, reason: "uncordoned, while member"},
@@ -388,12 +388,20 @@ func TestJudgeS15(t *testing.T) {
 			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
 				quarantineS15(r)
 				early, again := r.CordonedAt.Add(40*time.Second), r.CordonedAt.Add(50*time.Second)
+				members := r.WriteQuarantines[0].Members
 				r.WriteQuarantines = []s15Quarantine{
-					{Reason: r.WriteQuarantineReason, From: *r.WriteQuarantinedAt, Until: &early},
-					{Reason: r.WriteQuarantineReason, From: again, Until: r.WriteQuarantineReleasedAt}}
+					{Reason: r.WriteQuarantineReason, Members: members, From: *r.WriteQuarantinedAt, Until: &early},
+					{Reason: r.WriteQuarantineReason, Members: members, From: again, Until: r.WriteQuarantineReleasedAt}}
 				return c
 			},
 			want: evidence.Fail, reason: "before the node was uncordoned"},
+		"quarantine for an unverified member that is not the drained one": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				r.WriteQuarantines[0].Members = []string{testMemberHA0}
+				return c
+			},
+			want: evidence.Fail, reason: "not the drained member"},
 		"quarantine released before the uncordon": {
 			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
 				quarantineS15(r)
@@ -840,5 +848,39 @@ func TestS15SecondEvictionMustBeRefusedByTheBudget(t *testing.T) {
 				t.Fatalf("recorded eviction %+v, want the second member's request and answer with their times", last)
 			}
 		})
+	}
+}
+
+// A change of the members a quarantine names, within one generation and
+// reason, is recorded as a new entry with those members and does not end
+// its closed span or count as a release.
+func TestS15QuarantineSeenRecordsAChangeOfMembers(t *testing.T) {
+	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
+	naming := func(members ...string) *databasev1alpha1.WriteQuarantine {
+		q := &databasev1alpha1.WriteQuarantine{GenerationID: "g1",
+			Reason: databasev1alpha1.WriteQuarantinedMemberUnverified}
+		for _, m := range members {
+			q.Members = append(q.Members, databasev1alpha1.WriteQuarantineMember{Name: m})
+		}
+		return q
+	}
+	rec := s15DrainRecord()
+	rec.quarantineSeen(naming(testDrainTarget), sec(1))
+	rec.readWriteSeenClosed(sec(2))
+	rec.quarantineSeen(naming(testMemberHA0, testDrainTarget), sec(3))
+	rec.quarantineSeen(nil, sec(5))
+	if len(rec.WriteQuarantines) != 2 || rec.WriteQuarantines[0].Ended != s15QuarantineMembersChanged ||
+		!slices.Equal(rec.WriteQuarantines[1].Members, []string{testMemberHA0, testDrainTarget}) {
+		t.Fatalf("quarantines = %+v, want the change of members recorded", rec.WriteQuarantines)
+	}
+	if c := rec.closures(); len(c) != 1 || !c[0].Closed.Equal(sec(3)) {
+		t.Fatalf("closures = %+v, want one span until the last read that showed the quarantine", c)
+	}
+	uncordoned := sec(4)
+	rec.UncordonedAt = &uncordoned
+	if rec.releasedBeforeUncordon() != nil || rec.unverifiedWithoutDrained() != "" {
+		t.Fatalf("release before the uncordon %v, quarantine without the drained member %q; want neither",
+			rec.releasedBeforeUncordon(), rec.unverifiedWithoutDrained())
 	}
 }

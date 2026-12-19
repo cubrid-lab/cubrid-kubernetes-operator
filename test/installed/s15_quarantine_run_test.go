@@ -76,6 +76,9 @@ type s15QuarantineRun struct {
 	// connection after the uncordon, while the quarantine still keeps the
 	// read-write path closed.
 	openAckWhileClosed bool
+	// members, when set, are the members the quarantine names in place of
+	// the evicted one.
+	members []string
 	// histories caches each client's history once it was made.
 	histories map[string]string
 }
@@ -129,9 +132,16 @@ func (q *s15QuarantineRun) evict(ctx context.Context, c client.Client, obj clien
 		return err
 	}
 	now := metav1.Now()
+	members := []databasev1alpha1.WriteQuarantineMember{{Name: obj.GetName()}}
+	if q.members != nil {
+		members = nil
+		for _, m := range q.members {
+			members = append(members, databasev1alpha1.WriteQuarantineMember{Name: m})
+		}
+	}
 	if err := q.setQuarantine(ctx, c, &databasev1alpha1.WriteQuarantine{GenerationID: "g1",
 		Reason: databasev1alpha1.WriteQuarantinedMemberUnverified, StartTime: now, Revision: 1,
-		Members: []databasev1alpha1.WriteQuarantineMember{{Name: obj.GetName()}}}, nil); err != nil {
+		Members: members}, nil); err != nil {
 		return err
 	}
 	q.s.f.mu.Lock()
@@ -597,5 +607,26 @@ func TestRunS15RecordsTheQuarantineFromTheEvictionUntilTheClientsStop(t *testing
 					databasev1alpha1.WriteQuarantinedMultipleMasters)
 			}
 		})
+	}
+}
+
+// The closed path is allowed for a quarantine of the drained member: an
+// unverified-member quarantine that names only another member does not
+// show that the drained member caused it, and fails the run. The members
+// each quarantine named are recorded.
+func TestRunS15RequiresTheQuarantineToNameTheDrainedMember(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, q := newS15QuarantineFixture(t, cfg)
+	q.members = []string{testMemberLast}
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 failed")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if s15.Result != evidence.Fail || !strings.Contains(s15.Reason, testMemberLast) ||
+		!strings.Contains(s15.Reason, "not the drained member "+testMemberHA0) || len(rec.WriteQuarantines) == 0 ||
+		!slices.Equal(rec.WriteQuarantines[0].Members, []string{testMemberLast}) {
+		t.Fatalf("S15 = %s %q, quarantines %+v; want a fail naming the quarantine of %s alone", s15.Result,
+			s15.Reason, rec.WriteQuarantines, testMemberLast)
 	}
 }

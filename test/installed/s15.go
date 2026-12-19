@@ -102,9 +102,12 @@ var (
 // s15Quarantine is one write quarantine the cluster's status showed, with
 // one reason, from when it was first seen until it was no longer seen.
 type s15Quarantine struct {
-	GenerationID string    `json:"generationID,omitempty"`
-	Reason       string    `json:"reason"`
-	From         time.Time `json:"from"`
+	GenerationID string `json:"generationID,omitempty"`
+	Reason       string `json:"reason"`
+	// Members are the members the quarantine named (status.writeQuarantine
+	// .members), sorted.
+	Members []string  `json:"members,omitempty"`
+	From    time.Time `json:"from"`
 	// LastSeen is the last read that still showed it. ReadWriteClosedAt is
 	// when the read-write Service was first seen without an endpoint while
 	// it was shown.
@@ -113,7 +116,9 @@ type s15Quarantine struct {
 	Until             *time.Time `json:"until,omitempty"`
 	// Ended says how the entry ended: s15QuarantineReleased when a read saw
 	// no quarantine, s15QuarantineReasonChanged when the same quarantine
-	// (same generation) was seen with another reason, s15QuarantineReplaced
+	// (same generation) was seen with another reason,
+	// s15QuarantineMembersChanged when it was seen with the same reason and
+	// other members, s15QuarantineReplaced
 	// when a read saw another generation. A replaced quarantine was released
 	// between two reads at a time the run did not see, so Until is only when
 	// the replacement was first seen.
@@ -121,10 +126,17 @@ type s15Quarantine struct {
 }
 
 const (
-	s15QuarantineReleased      = "released"
-	s15QuarantineReasonChanged = "reasonChanged"
-	s15QuarantineReplaced      = "replacedByNewGeneration"
+	s15QuarantineReleased       = "released"
+	s15QuarantineReasonChanged  = "reasonChanged"
+	s15QuarantineMembersChanged = "membersChanged"
+	s15QuarantineReplaced       = "replacedByNewGeneration"
 )
+
+// s15Continued reports whether an entry that ended so is followed by the
+// same quarantine (same generation) under another reason or other members.
+func s15Continued(ended string) bool {
+	return ended == s15QuarantineReasonChanged || ended == s15QuarantineMembersChanged
+}
 
 // s15Eviction is one eviction request and the API server's answer.
 type s15Eviction struct {
@@ -1146,7 +1158,7 @@ func (rec *s15Record) awaitingClosure() bool {
 		if rec.WriteQuarantines[i].ReadWriteClosedAt != nil {
 			return false
 		}
-		if i == 0 || rec.WriteQuarantines[i-1].Ended != s15QuarantineReasonChanged {
+		if i == 0 || !s15Continued(rec.WriteQuarantines[i-1].Ended) {
 			break
 		}
 	}
@@ -1189,21 +1201,33 @@ func (rec *s15Record) quarantineSeen(q *databasev1alpha1.WriteQuarantine, now ti
 	if n := len(rec.WriteQuarantines); n > 0 && rec.WriteQuarantines[n-1].Until == nil {
 		open = &rec.WriteQuarantines[n-1]
 	}
+	var members []string
+	if q != nil {
+		for _, m := range q.Members {
+			members = append(members, m.Name)
+		}
+		slices.Sort(members)
+	}
 	switch {
-	case q != nil && (open == nil || open.GenerationID != q.GenerationID || open.Reason != string(q.Reason)):
+	case q != nil && (open == nil || open.GenerationID != q.GenerationID || open.Reason != string(q.Reason) ||
+		!slices.Equal(open.Members, members)):
 		if open != nil {
-			open.Until, open.Ended = &now, s15QuarantineReasonChanged
-			if open.GenerationID != q.GenerationID {
-				open.Ended = s15QuarantineReplaced
+			switch {
+			case open.GenerationID != q.GenerationID:
+				open.Until, open.Ended = &now, s15QuarantineReplaced
+			case open.Reason != string(q.Reason):
+				open.Until, open.Ended = &now, s15QuarantineReasonChanged
+			default:
+				open.Until, open.Ended = &now, s15QuarantineMembersChanged
 			}
 		}
-		rec.WriteQuarantines = append(rec.WriteQuarantines,
-			s15Quarantine{GenerationID: q.GenerationID, Reason: string(q.Reason), From: now, LastSeen: now})
+		rec.WriteQuarantines = append(rec.WriteQuarantines, s15Quarantine{GenerationID: q.GenerationID,
+			Reason: string(q.Reason), Members: members, From: now, LastSeen: now})
 		if rec.WriteQuarantinedAt == nil {
 			rec.WriteQuarantinedAt, rec.WriteQuarantineReason = &now, string(q.Reason)
 		}
 		rec.WriteQuarantineReleasedAt = nil
-		rec.note("write_quarantined", string(q.Reason))
+		rec.note("write_quarantined", string(q.Reason)+" "+strings.Join(members, ","))
 	case q != nil:
 		open.LastSeen = now
 	case open != nil:
@@ -1219,7 +1243,8 @@ func (rec *s15Record) quarantineSeen(q *databasev1alpha1.WriteQuarantine, now ti
 // until the last read that still showed it (Closed). It was released after
 // Closed and no later than Reopened, the first read that no longer showed
 // it, or replaced by a new generation then; Reopened is nil when no read
-// showed that. A change of reason within one generation does not end it.
+// showed that. A change of reason or members within one generation does
+// not end it.
 type s15Closure struct {
 	From, Closed time.Time
 	Reopened     *time.Time
@@ -1232,7 +1257,7 @@ func (rec *s15Record) closures() []s15Closure {
 	var out []s15Closure
 	open := false
 	for i, q := range rec.WriteQuarantines {
-		if i == 0 || rec.WriteQuarantines[i-1].Ended != s15QuarantineReasonChanged {
+		if i == 0 || !s15Continued(rec.WriteQuarantines[i-1].Ended) {
 			open = false
 		}
 		if !open {
@@ -1300,14 +1325,28 @@ func (rec *s15Record) otherQuarantineReason() string {
 	return ""
 }
 
+// unverifiedWithoutDrained names the members of the first quarantine for
+// an unverified member that does not name the drained member, or "": such a
+// quarantine does not show that the drained member caused it.
+func (rec *s15Record) unverifiedWithoutDrained() string {
+	for _, q := range rec.WriteQuarantines {
+		if q.Reason == string(databasev1alpha1.WriteQuarantinedMemberUnverified) &&
+			!slices.Contains(q.Members, rec.TargetPod.Pod) {
+			return cmpOr(strings.Join(q.Members, " and "), "no member")
+		}
+	}
+	return ""
+}
+
 // releasedBeforeUncordon is the first time a quarantine was seen released,
 // or seen replaced by another generation, before the node was uncordoned,
 // or nil. The replacement cannot answer while its node is cordoned, so such
 // a release reopened the managed path next to a member that was not
-// verified. A change of reason within one generation is not a release.
+// verified. A change of reason or members within one generation is not a
+// release.
 func (rec *s15Record) releasedBeforeUncordon() *time.Time {
 	for _, q := range rec.WriteQuarantines {
-		if q.Until != nil && q.Ended != s15QuarantineReasonChanged &&
+		if q.Until != nil && !s15Continued(q.Ended) &&
 			(rec.UncordonedAt == nil || q.Until.Before(*rec.UncordonedAt)) {
 			return q.Until
 		}
@@ -1823,12 +1862,16 @@ func s15QuarantineReleaseBroken(rec *s15Record) string {
 // while the member was missing, or "": writes through new connections must
 // have gone on or, for drain-slave-node, a write quarantine for the
 // unverified member must have closed the read-write path. A quarantine for
-// any other reason breaks it either way.
+// any other reason, or one for an unverified member that does not name the
+// drained member, breaks it either way.
 func s15WritesBroken(rec *s15Record) string {
 	switch {
 	case rec.otherQuarantineReason() != "":
 		return fmt.Sprintf("a write quarantine with reason %s was recorded, not only because the drained "+
 			"member could not be verified", rec.otherQuarantineReason())
+	case rec.unverifiedWithoutDrained() != "":
+		return fmt.Sprintf("a write quarantine for an unverified member named %s, not the drained member %s",
+			rec.unverifiedWithoutDrained(), rec.TargetPod.Pod)
 	case rec.closedByQuarantine():
 		return ""
 	case rec.Variant == FaultDrainSlaveNode && rec.WriteQuarantinedAt != nil:
