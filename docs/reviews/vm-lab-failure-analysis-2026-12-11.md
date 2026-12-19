@@ -114,7 +114,7 @@ to `!exempt[u]`. Before it, a slave ranked below the master that was not the las
    - Cost: planned maintenance of a slave's node with no spare node stops writes through the managed path. This must appear in the release notes' known limitations.
    - It narrows a release acceptance condition, so it needs your explicit decision (AGENTS.md "Release scope").
 2. **Keep the rule and document an operator procedure.** Two existing mechanisms apply:
-   - **Manual release with the token annotation**, after checking that the old Pod is gone. It exempts that member while the same Pod and container start persist and the release's master stays the only active master. A person accepts the risk, as the ADR already allows.
+   - **Manual release with the token annotation.** That the old Pod is gone is Kubernetes evidence, not a process fence (ADR-0005), so it is not enough on its own. ADR-0005's manual-release rule (section 8) first needs independent evidence that the member was actually fenced and a review of possible divergent data, and the person releasing accepts in writing that acknowledged writes may be lost; the checklist is in `docs/observability.md`. The release then exempts that member while the same Pod and container start persist and the release's master stays the only active master.
    - **The out-of-service taint**, only when the node really is powered off for the maintenance. It asserts a fence and needs the manual return-to-service procedure, so it must not be used for a node that stays up.
 
    S15 would then judge the procedure, not "SQL continues".
@@ -191,13 +191,13 @@ to `!exempt[u]`. Before it, a slave ranked below the master that was not the las
   - the Event `WriteQuarantineReleased`, which is emitted only after the status write;
   - the Operator log line `Released the write quarantine` (`event=write_quarantine_released`).
 
-  If the Broker Pod was created after `releaseTime`, H2-a is confirmed.
+  A Broker Pod created after `releaseTime` does not by itself confirm H2-a. `releaseTime` is the decision time, taken before the status write, on the Operator's clock and cut to whole seconds, so a third party scaling the Deployment between the decision and the write would look the same. H2-a needs evidence that the release was persisted before the serving Broker became available: for example a record of the release's status write, or the Operator's `spec.replicas` change on the `-rw` Deployment, earlier than the Broker Pod's creation and `Ready` times. Compare the times on one clock, or allow for the clock offsets and the whole-second rounding; a later write can replace a `managedFields` time, so check that the time belongs to the release. Without such evidence the boundary stays unresolved.
 - **The member's verification:** `status.memberVerifications[]` for the cut-off slave (`nonMasterSince` at least 10 s before `releaseTime`), if a status snapshot exists. Otherwise the harness's own sweeps showing that slave as `slave` for at least 12 s before 06:26:53 are indirect support.
 
 ### Options for the maintainer
 
 1. **Keep the record as failed and disclose it.** State that the boundary is unproven and that 0 acknowledged rows are missing and 0 diverged. Runs 2 and 3 do not cancel run 1. Re-running until a pass is against AGENTS.md.
-2. **Settle it from the existing record.** Use `readWritePath`, the probes and the clock offsets listed above. If they show the Broker absent until after `releaseTime`, record run 1 as a measurement-boundary false positive by your decision. The record and its raw evidence stay as they are.
+2. **Settle it from the existing record.** Use `readWritePath`, the probes and the clock offsets listed above. If they show the Broker absent until after the release was persisted, as described in the evidence above and allowing for the clock uncertainty, record run 1 as a measurement-boundary false positive by your decision. The record and its raw evidence stay as they are.
 3. **Change the harness judgment (test-only, needs your decision during the freeze).** Measure against the Operator's `releaseTime`, corrected by the manager's clock offset and rounded up. Classify writes between it and `releaseSeenAt` as inconclusive, as #1081 does for the open session, or require the Broker Pod's creation and Ready times. Optionally stamp the read time rather than the pass start, and read the cluster before the sweeps. Any such change must keep failing a write that is acknowledged before the recorded release.
 4. **Change nothing in the Operator.** The code gives no sign of a pre-verification reopen, so a product change is not indicated by this evidence.
 

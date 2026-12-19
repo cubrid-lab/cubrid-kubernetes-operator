@@ -732,8 +732,12 @@ force while you investigate.
       `generationID` and recorded members, read from
       `status.writeQuarantine` just before the release.
 - [ ] Each recorded member is fenced, shown by evidence from outside the
-      Operator (for example the member's node is powered off, or no client
-      can reach that member's server), not only by the cluster's status.
+      Operator, not only by the cluster's status: the member's node is
+      confirmed powered off, or an enforced isolation blocks every write
+      path to that member's server, including clients, Brokers and open
+      sessions on its side of a partition. Failed connection attempts from
+      your side are not such evidence: they cannot rule out clients or
+      sessions that still reach the member.
 - [ ] Every member's volume and logs are kept: no PersistentVolumeClaim is
       deleted and no member is rebuilt before the data check below.
 - [ ] The data on every member was compared as described below for a change
