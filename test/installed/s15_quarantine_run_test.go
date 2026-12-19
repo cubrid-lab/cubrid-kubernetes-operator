@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -343,5 +344,65 @@ func TestRunS15FailsWhenTheOpenConnectionIsAcknowledgedWhileClosed(t *testing.T)
 		!strings.Contains(strings.Join(s15.NeverEvents, "; "), want) {
 		t.Fatalf("S15 = %s %q, never-events %v, clientsAcknowledgedAfterClosure %v; want a fail naming %s",
 			s15.Result, s15.Reason, s15.NeverEvents, rec.ClientsAcknowledgedAfterClosure, want)
+	}
+}
+
+// The never-event an acknowledgement while the path was closed makes is in
+// the result whatever ends the run after the clients' histories were read:
+// here the data rules break too, and the summary still names it.
+func TestRunS15KeepsTheClosedPathNeverEventWhenTheDataCheckFails(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, q := newS15QuarantineFixture(t, cfg)
+	q.openAckWhileClosed = true
+	history := f.liveHistory
+	f.liveHistory = func(id string) string {
+		h := history(id)
+		if id == s15Clients[0] {
+			// The first acknowledged write of s15r1 is on no member.
+			f.mu.Lock()
+			f.rows = slices.DeleteFunc(f.rows, func(r workload.Row) bool { return r.OpID == id+"-000001" })
+			f.mu.Unlock()
+		}
+		return h
+	}
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 failed")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	want := s15OpenClient + " " + s15OpenClient + "-000006"
+	if s15.Result != evidence.Fail || !strings.Contains(strings.Join(s15.NeverEvents, "; "), want) {
+		t.Fatalf("S15 = %s %q, never-events %v; want a fail whose never-events name %s", s15.Result, s15.Reason,
+			s15.NeverEvents, want)
+	}
+}
+
+// A run that ends during the stable period, before it read the clients'
+// histories, still judges the histories it keeps: an acknowledgement on
+// the open connection while the path was closed fails it, rather than
+// leaving it blocked.
+func TestRunS15JudgesTheKeptHistoriesWhenTheRunEndsEarly(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	cfg.StablePeriod = 10 * time.Second
+	f, q := newS15QuarantineFixture(t, cfg)
+	q.openAckWhileClosed = true
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	q.onRelease = func(ctx context.Context, c client.WithWatch) error {
+		time.AfterFunc(300*time.Millisecond, cancel)
+		return q.release(ctx, c)
+	}
+	if err := f.runner.RunHA(ctx, cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 failed")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	want := s15OpenClient + " " + s15OpenClient + "-000006"
+	if rec.ClientsRead || len(rec.ClientHistories) == 0 {
+		t.Fatalf("clientsRead %t, %d histories kept; want the run to end before it read them", rec.ClientsRead,
+			len(rec.ClientHistories))
+	}
+	if s15.Result != evidence.Fail || !strings.Contains(strings.Join(s15.NeverEvents, "; "), want) {
+		t.Fatalf("S15 = %s %q, never-events %v; want a fail whose never-events name %s", s15.Result, s15.Reason,
+			s15.NeverEvents, want)
 	}
 }

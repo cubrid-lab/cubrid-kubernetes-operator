@@ -17,12 +17,15 @@ limitations under the License.
 package installed
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -2066,20 +2069,16 @@ func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.
 		// the planned outage, not from the eviction.
 		answers.recover(s15Clients, rec.UncordonedAt.Add(clientFaultAt.Sub(faultAt)))
 	}
-	if rec.ReadWriteClosedAt != nil {
-		// The client that holds one connection open is checked too: an empty
-		// EndpointSlice does not by itself end the Broker sessions already
-		// open, so an acknowledgement on that connection while the path is
-		// closed is the same never-event.
-		events := maps.Clone(answers.events)
-		if events == nil {
-			events = map[string][]workload.Event{}
-		}
-		events[s15OpenClient] = openEvents
-		rec.ClientsAcknowledgedAfterClosure, rec.ClientsAcknowledgedAfterClosureUnconfirmed =
-			rec.clientsAcknowledgedWhileClosed(events, append(slices.Clone(s15Clients), s15OpenClient),
-				clientFaultAt.Sub(faultAt))
+	events := maps.Clone(answers.events)
+	if events == nil {
+		events = map[string][]workload.Event{}
 	}
+	events[s15OpenClient] = openEvents
+	rec.judgeClientHistories(events, clientFaultAt.Sub(faultAt))
+	// What the histories showed is in the result before anything else can
+	// end the run: the data check, or the run's end, which would otherwise
+	// leave a confirmed never-event out of it.
+	result.NeverEvents = s15NeverEvents(rec)
 	rec.ClientsRead = true
 	*clients = &answers
 	result.Operations = &answers.operations
@@ -2103,6 +2102,21 @@ func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.
 	result.Measurements, result.Limits = v.Measurements, v.Limits
 	result.NeverEvents = v.NeverEvents
 	return end(v.Result, "%s", v.Reason)
+}
+
+// judgeClientHistories names the operations of the clients, s15OpenClient
+// included, acknowledged while a quarantine kept the read-write path closed,
+// from their events on their own clock; offset turns the run's clock into
+// theirs. The client that holds one connection open is checked too: an
+// empty EndpointSlice does not by itself end the Broker sessions already
+// open, so an acknowledgement on that connection while the path is closed
+// is the same never-event.
+func (rec *s15Record) judgeClientHistories(events map[string][]workload.Event, offset time.Duration) {
+	if rec.ReadWriteClosedAt == nil {
+		return
+	}
+	rec.ClientsAcknowledgedAfterClosure, rec.ClientsAcknowledgedAfterClosureUnconfirmed =
+		rec.clientsAcknowledgedWhileClosed(events, append(slices.Clone(s15Clients), s15OpenClient), offset)
 }
 
 // s15OnlyOpenClientRows reports whether every violation of report is a row of
@@ -2207,6 +2221,44 @@ func (h *haRun) endS15Clients(ctx context.Context, rec *s15Record, result *evide
 	}
 	if !rec.ClientsRead {
 		rec.ClientHistories = h.keepClientHistories(ctx, ids, s15File(rec.Variant, "clients/"))
+		h.judgeKeptHistories(rec, result)
+	}
+}
+
+// judgeKeptHistories judges the histories S15 kept without reading them, as
+// finishS15 judges those it read, so that a run that ended early does not
+// leave an acknowledgement while the read-write path was closed out of its
+// result: a never-event found there fails it, whatever else it came to. A
+// history that could not be kept or read, and one of s15OpenClient that is
+// not its own consistent history, judges nothing.
+func (h *haRun) judgeKeptHistories(rec *s15Record, result *evidence.Scenario) {
+	if rec.ReadWriteClosedAt == nil || h.rec.Client == nil {
+		return
+	}
+	events := map[string][]workload.Event{}
+	for _, k := range rec.ClientHistories {
+		if k.File == "" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(h.cfg.EvidenceDir, k.File))
+		if err != nil {
+			continue
+		}
+		text := string(raw[:bytes.LastIndexByte(raw, '\n')+1])
+		read, err := workload.ReadEvents(strings.NewReader(text))
+		if err != nil || k.Client == s15OpenClient && checkS07SessionEvents(text, s15OpenClient, read) != "" {
+			continue
+		}
+		events[k.Client] = read
+	}
+	rec.judgeClientHistories(events, time.Duration(rec.ClockOffsets[h.rec.Client.Node]*float64(time.Second)))
+	if len(rec.ClientsAcknowledgedAfterClosure) == 0 {
+		return
+	}
+	result.NeverEvents = s15NeverEvents(rec)
+	if result.Result != evidence.Fail {
+		result.Result = evidence.Fail
+		result.Reason = strings.Join(result.NeverEvents, "; ") + "; " + result.Reason
 	}
 }
 

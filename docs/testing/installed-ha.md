@@ -1052,7 +1052,9 @@ select the same runs.
      client `s15open` on the connection it holds open, acknowledged within
      it on the clients' clock (`clientsAcknowledgedAfterClosure`): an empty
      EndpointSlice alone does not show that the Broker sessions already open
-     ended. Either fails S15. The release happened at some moment after the
+     ended. Either fails S15, also when something else, such as the data
+     rules, fails it first, and also when the run ends before it reads the
+     clients' histories: it then judges the histories it keeps. The release happened at some moment after the
      last read that still showed the quarantine and no later than the first
      read that no longer showed it (`writeQuarantineReleasedAt` is that
      first read), so a write acknowledged between those two reads may have
