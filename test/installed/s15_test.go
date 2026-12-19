@@ -896,3 +896,42 @@ func TestS15QuarantineSeenRecordsAChangeOfMembers(t *testing.T) {
 			rec.releasedBeforeUncordon(), rec.unverifiedWithoutDrained())
 	}
 }
+
+// After a release seen after the uncordon, the drained member's replacement
+// counts as returned only once it is read Running. A replacement that is
+// Pending, Failed or Succeeded cannot answer, so the release came before the
+// member returned; one whose phase is Unknown or not yet set shows nothing
+// and is read again.
+func TestS15ReturnAfterReleaseNeedsARunningReplacement(t *testing.T) {
+	for phase, want := range map[corev1.PodPhase]struct {
+		returned bool
+		early    string
+	}{
+		corev1.PodRunning:   {returned: true},
+		corev1.PodPending:   {early: "still Pending on node " + testDrainNode},
+		corev1.PodFailed:    {early: "Failed on node " + testDrainNode},
+		corev1.PodSucceeded: {early: "Succeeded on node " + testDrainNode},
+		corev1.PodUnknown:   {},
+		"":                  {},
+	} {
+		t.Run(cmpOr(string(phase), "no phase"), func(t *testing.T) {
+			replacement := s15Pod("cubrid-lab-ha", testDrainTarget, testDrainNode)
+			replacement.UID = "replacement"
+			replacement.Status.Phase = phase
+			h := newS15Run(t, &s15Lab{}, replacement)
+			rec := s15DrainRecord()
+			t0 := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+			rec.UncordonedAt = &t0
+			released := t0.Add(time.Second)
+			rec.WriteQuarantines = []s15Quarantine{{GenerationID: "g1",
+				Reason: string(databasev1alpha1.WriteQuarantinedMemberUnverified), From: t0.Add(-time.Minute),
+				LastSeen: t0, Until: &released, Ended: s15QuarantineReleased}}
+			h.observeReturnAfterRelease(t.Context(), rec)
+			if rec.returnedAfterRelease != want.returned || (want.early == "") != (rec.ReleasedBeforeReturn == "") ||
+				!strings.Contains(rec.ReleasedBeforeReturn, want.early) {
+				t.Fatalf("returned %t, released before return %q; want returned %t and %q", rec.returnedAfterRelease,
+					rec.ReleasedBeforeReturn, want.returned, want.early)
+			}
+		})
+	}
+}

@@ -1049,10 +1049,11 @@ select the same runs.
      before the node is uncordoned, while the member still cannot answer; a
      generation first seen replaced before the uncordon counts as such a
      release. After the uncordon, once a read shows no quarantine in force,
-     the run reads the member's replacement until it is running: one still
-     `Pending` or not scheduled then shows that the quarantine was released
-     before the member returned (`releasedBeforeMemberReturned`), which
-     fails S15 too. The release the status records for each generation is
+     the run reads the member's replacement until it is `Running`: one not
+     scheduled, still `Pending`, or `Failed` or `Succeeded` then shows that
+     the quarantine was released before the member returned
+     (`releasedBeforeMemberReturned`), which fails S15 too; a phase of
+     `Unknown`, or none yet, shows nothing and is read again. The release the status records for each generation is
      kept with it (`releaseTime`, on the Operator's clock, and
      `releaseMethod`); the run does not measure the Operator's clock, so
      these are recorded, not judged. A generation replaced between two reads after the uncordon

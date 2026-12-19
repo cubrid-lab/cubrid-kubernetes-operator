@@ -324,10 +324,10 @@ type s15Record struct {
 	// not judged.
 	ReadWriteReopened []string `json:"readWriteReopenedWhileQuarantined,omitempty"`
 	// ReleasedBeforeReturn says when, after the uncordon, the run first saw
-	// no quarantine in force and then read the member's replacement still
-	// Pending or not scheduled: the quarantine was released before the
-	// member returned. returnedAfterRelease is set once the replacement was
-	// read running after the last release seen.
+	// no quarantine in force and then read the member's replacement not
+	// scheduled, still Pending, or Failed or Succeeded: the quarantine was
+	// released before the member returned. returnedAfterRelease is set once
+	// the replacement was read Running after the last release seen.
 	ReleasedBeforeReturn string `json:"releasedBeforeMemberReturned,omitempty"`
 	returnedAfterRelease bool
 	// NewMaster and PromotedAt are the member CUBRID promoted after the
@@ -1251,11 +1251,12 @@ func (rec *s15Record) releaseSeen(rel *databasev1alpha1.WriteQuarantineRelease) 
 
 // observeReturnAfterRelease reads the drained member's replacement after a
 // read of the status that showed no quarantine in force, once a quarantine
-// was released after the uncordon, until the replacement is read running.
-// A replacement still Pending or not scheduled then shows that the
-// quarantine was released before the member returned (ReleasedBeforeReturn):
-// it cannot answer, so it cannot have been verified. A Pod that cannot be
-// read shows nothing.
+// was released after the uncordon, until the replacement is read Running.
+// A replacement not scheduled, still Pending, or Failed or Succeeded then
+// shows that the quarantine was released before the member returned
+// (ReleasedBeforeReturn): it cannot answer, so it cannot have been verified.
+// A Pod that cannot be read, and a phase of Unknown or none, shows nothing
+// and is read again.
 func (h *haRun) observeReturnAfterRelease(ctx context.Context, rec *s15Record) {
 	n := len(rec.WriteQuarantines)
 	if n == 0 || rec.WriteQuarantines[n-1].Until == nil || rec.returnedAfterRelease ||
@@ -1264,20 +1265,29 @@ func (h *haRun) observeReturnAfterRelease(ctx context.Context, rec *s15Record) {
 	}
 	pod := &corev1.Pod{}
 	err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: rec.TargetPod.Pod}, pod)
-	switch {
-	case err != nil:
-	case string(pod.UID) != rec.TargetPod.UID && pod.Spec.NodeName != "" && pod.Status.Phase != corev1.PodPending:
-		rec.returnedAfterRelease = true
-	case string(pod.UID) != rec.TargetPod.UID:
-		state := "still Pending on node " + pod.Spec.NodeName
-		if pod.Spec.NodeName == "" {
-			state = "still Pending and not scheduled"
-		}
-		rec.ReleasedBeforeReturn = fmt.Sprintf("the write quarantine was seen released at %s, and member %s's "+
-			"replacement was then %s", rec.WriteQuarantines[n-1].Until.Format(time.RFC3339Nano), rec.TargetPod.Pod,
-			state)
-		rec.note("released_before_member_returned", state)
+	if err != nil || string(pod.UID) == rec.TargetPod.UID {
+		return
 	}
+	state := ""
+	switch phase := pod.Status.Phase; {
+	case pod.Spec.NodeName == "":
+		state = "still Pending and not scheduled"
+	case phase == corev1.PodRunning:
+		rec.returnedAfterRelease = true
+	case phase == corev1.PodPending:
+		state = "still Pending on node " + pod.Spec.NodeName
+	case phase == corev1.PodFailed || phase == corev1.PodSucceeded:
+		// Its containers ended: it cannot answer either.
+		state = string(phase) + " on node " + pod.Spec.NodeName
+	}
+	if state == "" {
+		// Running, or a phase that shows nothing (Unknown or not yet set).
+		return
+	}
+	rec.ReleasedBeforeReturn = fmt.Sprintf("the write quarantine was seen released at %s, and member %s's "+
+		"replacement was then %s", rec.WriteQuarantines[n-1].Until.Format(time.RFC3339Nano), rec.TargetPod.Pod,
+		state)
+	rec.note("released_before_member_returned", state)
 }
 
 // quarantineSeen records what one read of the cluster's write quarantine
