@@ -57,6 +57,14 @@ const (
 
 // pdbRefusal is the API server's answer to an eviction a PodDisruptionBudget
 // refuses: 429 with the DisruptionBudget cause.
+
+// testS15NotReleased and testS15AnotherReason are judge-case names and expected
+// reason text for a quarantine never released and one held for another reason.
+const (
+	testS15NotReleased   = "not released"
+	testS15AnotherReason = "another reason"
+)
+
 func pdbRefusal() error {
 	err := apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0)
 	err.ErrStatus.Details.Causes = []metav1.StatusCause{{Type: policyv1.DisruptionBudgetCause,
@@ -365,7 +373,7 @@ func TestJudgeS15(t *testing.T) {
 				r.WriteQuarantineReleasedAt = nil
 				return c
 			},
-			want: evidence.Fail, reason: "not released"},
+			want: evidence.Fail, reason: testS15NotReleased},
 		"write acknowledged after the write quarantine closed the read-write path": {
 			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
 				quarantineS15(r)
@@ -943,12 +951,12 @@ func TestS15ReturnAfterReleaseNeedsARunningReplacement(t *testing.T) {
 // failover, such as one for two masters, does not fail it by itself.
 func TestJudgeS15LeavesTheMasterDrainsQuarantineToItsNeverEvents(t *testing.T) {
 	for name, change := range map[string]func(*s15Record){
-		"another reason": func(rec *s15Record) {
+		testS15AnotherReason: func(rec *s15Record) {
 			rec.WriteQuarantineReason = string(databasev1alpha1.WriteQuarantinedMultipleMasters)
 			rec.WriteQuarantines[0].Reason = rec.WriteQuarantineReason
 		},
-		"another member": func(rec *s15Record) { rec.WriteQuarantines[0].Members = []string{testMemberLast} },
-		"not released":   func(rec *s15Record) { rec.WriteQuarantineReleasedAt, rec.WriteQuarantines[0].Until = nil, nil },
+		"another member":   func(rec *s15Record) { rec.WriteQuarantines[0].Members = []string{testMemberLast} },
+		testS15NotReleased: func(rec *s15Record) { rec.WriteQuarantineReleasedAt, rec.WriteQuarantines[0].Until = nil, nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := passingS15Record(FaultDrainMasterNode)
