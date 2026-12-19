@@ -269,6 +269,10 @@ type s15Record struct {
 	// unscheduled, with the scheduler's message.
 	PendingAt      *time.Time `json:"pendingAt,omitempty"`
 	PendingMessage string     `json:"pendingMessage,omitempty"`
+	// ReplacementUID is the UID of the member's replacement as last read
+	// unscheduled while the node was cordoned: the Pod whose return is
+	// checked after a release.
+	ReplacementUID string `json:"replacementUID,omitempty"`
 	// DegradedAt is when the cluster first reported Ready or HAReady not
 	// True after the eviction, with the conditions it reported.
 	DegradedAt         *time.Time        `json:"degradedAt,omitempty"`
@@ -336,6 +340,11 @@ type s15Record struct {
 	// cleared at each release seen, which is checked again.
 	ReleasedBeforeReturn string `json:"releasedBeforeMemberReturned,omitempty"`
 	returnedAfterRelease bool
+	// ReleaseReturnUnknown says when, after a release seen after the
+	// uncordon, the run read no Pod of the member, or a Pod other than
+	// ReplacementUID: which Pod stood there at the release, and so whether
+	// the member had returned, is not known. It blocks the closed path.
+	ReleaseReturnUnknown string `json:"releaseReturnUnknown,omitempty"`
 	// NewMaster and PromotedAt are the member CUBRID promoted after the
 	// master's node was drained; MasterMoved names a master that changed
 	// while a slave's node was drained.
@@ -1275,16 +1284,34 @@ func (rec *s15Record) releaseSeen(rel *databasev1alpha1.WriteQuarantineRelease) 
 // shows that the quarantine was released before the member returned
 // (ReleasedBeforeReturn): it cannot answer, so it cannot have been verified.
 // A Pod that cannot be read, and a phase of Unknown or none, shows nothing
-// and is read again.
+// and is read again. No Pod, or a Pod other than the replacement last read
+// while the node was cordoned, does not show which Pod stood there at the
+// release: the earlier one may have run and answered before it went. A
+// Pod's phase never goes back to Pending, so only that same replacement read
+// unscheduled or Pending shows it had not returned; anything else is
+// recorded as not known (ReleaseReturnUnknown).
 func (h *haRun) observeReturnAfterRelease(ctx context.Context, rec *s15Record) {
 	n := len(rec.WriteQuarantines)
 	if n == 0 || rec.WriteQuarantines[n-1].Until == nil || rec.returnedAfterRelease ||
-		rec.ReleasedBeforeReturn != "" || rec.UncordonedAt == nil {
+		rec.ReleasedBeforeReturn != "" || rec.ReleaseReturnUnknown != "" || rec.UncordonedAt == nil {
 		return
 	}
+	released := rec.WriteQuarantines[n-1].Until.Format(time.RFC3339Nano)
 	pod := &corev1.Pod{}
 	err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: rec.TargetPod.Pod}, pod)
-	if err != nil || string(pod.UID) == rec.TargetPod.UID {
+	switch {
+	case apierrors.IsNotFound(err) || err == nil && rec.ReplacementUID != "" &&
+		string(pod.UID) != rec.TargetPod.UID && string(pod.UID) != rec.ReplacementUID:
+		found := "no Pod"
+		if err == nil {
+			found = "another Pod, " + string(pod.UID)
+		}
+		rec.ReleaseReturnUnknown = fmt.Sprintf("the write quarantine was seen released at %s, and member %s was "+
+			"then %s, not the replacement read while its node was cordoned (%s)", released, rec.TargetPod.Pod, found,
+			cmpOr(rec.ReplacementUID, "none read"))
+		rec.note("release_return_unknown", found)
+		return
+	case err != nil || string(pod.UID) == rec.TargetPod.UID:
 		return
 	}
 	state := ""
@@ -1304,8 +1331,7 @@ func (h *haRun) observeReturnAfterRelease(ctx context.Context, rec *s15Record) {
 		return
 	}
 	rec.ReleasedBeforeReturn = fmt.Sprintf("the write quarantine was seen released at %s, and member %s's "+
-		"replacement was then %s", rec.WriteQuarantines[n-1].Until.Format(time.RFC3339Nano), rec.TargetPod.Pod,
-		state)
+		"replacement was then %s", released, rec.TargetPod.Pod, state)
 	rec.note("released_before_member_returned", state)
 }
 
@@ -1551,7 +1577,7 @@ func (rec *s15Record) clientsAcknowledgedWhileClosed(events map[string][]workloa
 
 // observePending records when the member's replacement, another Pod of the
 // same name, is first seen Pending and unscheduled, with the scheduler's
-// message. A replacement scheduled to a node is an error: its node is
+// message, and the UID of the replacement it last read. A replacement scheduled to a node is an error: its node is
 // cordoned and its volume bound there.
 func (h *haRun) observePending(ctx context.Context, rec *s15Record, now time.Time) error {
 	pod := &corev1.Pod{}
@@ -1563,6 +1589,7 @@ func (h *haRun) observePending(ctx context.Context, rec *s15Record, now time.Tim
 		return fmt.Errorf("the replacement of %s was scheduled to node %s while its node %s was cordoned",
 			pod.Name, pod.Spec.NodeName, rec.TargetNode)
 	}
+	rec.ReplacementUID = string(pod.UID)
 	if rec.PendingAt != nil || pod.Status.Phase != corev1.PodPending {
 		return nil
 	}
@@ -2091,6 +2118,10 @@ func judgeS15(rec *s15Record, clients *clientAnswers, limits s15Limits) s15Verdi
 		return v
 	case s15HistoryProblem(rec.OpenConnection) != "":
 		v.Result, v.Reason = evidence.Blocked, s15HistoryProblem(rec.OpenConnection)
+		return v
+	case rec.closedByQuarantine() && rec.ReleaseReturnUnknown != "":
+		v.Result, v.Reason = evidence.Blocked, rec.ReleaseReturnUnknown+": whether it was released before the "+
+			"member returned is not known"
 		return v
 	case rec.closedByQuarantine() && rec.replacedUnseen() != nil:
 		v.Result = evidence.Blocked

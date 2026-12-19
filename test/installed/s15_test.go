@@ -924,10 +924,11 @@ func TestS15ReturnAfterReleaseNeedsARunningReplacement(t *testing.T) {
 	} {
 		t.Run(cmpOr(string(phase), "no phase"), func(t *testing.T) {
 			replacement := s15Pod("cubrid-lab-ha", testDrainTarget, testDrainNode)
-			replacement.UID = "replacement"
+			replacement.UID = testReplacementUID
 			replacement.Status.Phase = phase
 			h := newS15Run(t, &s15Lab{}, replacement)
 			rec := s15DrainRecord()
+			rec.ReplacementUID = testReplacementUID
 			t0 := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 			rec.UncordonedAt = &t0
 			released := t0.Add(time.Second)
@@ -1001,7 +1002,7 @@ func TestS15ChecksTheMembersReturnAfterEveryRelease(t *testing.T) {
 	h := newS15Run(t, &s15Lab{})
 	ctx := t.Context()
 	replacement := s15Pod(h.cfg.Namespace, testDrainTarget, testDrainNode)
-	replacement.UID, replacement.Status.Phase = "replacement", corev1.PodRunning
+	replacement.UID, replacement.Status.Phase = testReplacementUID, corev1.PodRunning
 	cluster := &databasev1alpha1.CubridCluster{ObjectMeta: metav1.ObjectMeta{Namespace: h.cfg.Namespace,
 		Name: haClusterName}}
 	for _, obj := range []client.Object{replacement, cluster} {
@@ -1045,5 +1046,71 @@ func TestS15ChecksTheMembersReturnAfterEveryRelease(t *testing.T) {
 	if !strings.Contains(rec.ReleasedBeforeReturn, "Failed on node "+testDrainNode) {
 		t.Fatalf("released before return = %q after the second release, want the Failed replacement named",
 			rec.ReleasedBeforeReturn)
+	}
+}
+
+// After a release seen after the uncordon, a read of the drained member that
+// finds no Pod, or a Pod other than the replacement last read while the node
+// was cordoned, does not show which Pod stood there at the release: the one
+// the run knew may have run and answered before it went. Whether the release
+// came before the member returned is then not known, so the closed path is
+// blocked, not failed, and not passed when a later Pod runs.
+func TestS15ReturnAfterReleaseIsUnknownWhenTheReplacementChanged(t *testing.T) {
+	for name, replacement := range map[string]*corev1.Pod{
+		"no Pod":            nil,
+		"another Pending":   {Status: corev1.PodStatus{Phase: corev1.PodPending}},
+		"another unplaced":  {Status: corev1.PodStatus{Phase: corev1.PodPending}},
+		"another Running":   {Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+		"another Succeeded": {Status: corev1.PodStatus{Phase: corev1.PodSucceeded}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newS15Run(t, &s15Lab{})
+			if replacement != nil {
+				pod := s15Pod(h.cfg.Namespace, testDrainTarget, testDrainNode)
+				if name == "another unplaced" {
+					pod.Spec.NodeName = ""
+				}
+				pod.UID, pod.Status = "later-replacement", replacement.Status
+				if err := h.Client.Create(t.Context(), pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec := passingS15Record(FaultDrainSlaveNode)
+			quarantineS15(rec)
+			rec.ReplacementUID = testReplacementUID
+			h.observeReturnAfterRelease(t.Context(), rec)
+			if rec.ReleaseReturnUnknown == "" || rec.ReleasedBeforeReturn != "" || rec.returnedAfterRelease {
+				t.Fatalf("unknown %q, released before return %q, returned %t; want the return not known",
+					rec.ReleaseReturnUnknown, rec.ReleasedBeforeReturn, rec.returnedAfterRelease)
+			}
+			if v := judgeS15(rec, passingS15Clients(), testS15Limits); v.Result != evidence.Blocked {
+				t.Fatalf("S15 = %s %q, want blocked", v.Result, v.Reason)
+			}
+		})
+	}
+}
+
+// While the node is cordoned the run keeps the UID of the member's
+// replacement as last read, the Pod whose return after a release is checked.
+func TestS15ObservePendingKeepsTheReplacementLastRead(t *testing.T) {
+	h := newS15Run(t, &s15Lab{})
+	ctx := t.Context()
+	rec := s15DrainRecord()
+	for _, uid := range []types.UID{"first-replacement", "second-replacement"} {
+		pod := s15Pod(h.cfg.Namespace, testDrainTarget, "")
+		pod.UID, pod.Status.Phase = uid, corev1.PodPending
+		if err := h.Client.Delete(ctx, pod); client.IgnoreNotFound(err) != nil {
+			t.Fatal(err)
+		}
+		pod.ResourceVersion = ""
+		if err := h.Client.Create(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.observePending(ctx, rec, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		if rec.ReplacementUID != string(uid) {
+			t.Fatalf("replacement UID = %q, want %q", rec.ReplacementUID, uid)
+		}
 	}
 }
