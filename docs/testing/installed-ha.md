@@ -1110,9 +1110,15 @@ select the same runs.
    a cluster still converging, and fail S15 without waiting out the ten
    minutes. Every member other than the drained one must still be the
    same Pod with the same database container: one replaced or restarted is a
-   never-event (`otherMembersChanged`), as in S03. When a write quarantine
-   was seen, the cluster's status must show it released by then
-   (`writeQuarantineReleasedAt`); otherwise S15 fails.
+   never-event (`otherMembersChanged`), as in S03. For `drain-slave-node`,
+   when a write quarantine was seen, the cluster's status must show it
+   released by then (`writeQuarantineReleasedAt`); otherwise S15 fails.
+   `drain-master-node` keeps its expectation that writes go on: the run
+   records the write quarantine for it in the same way, and the contract's
+   never-event of a write acknowledged while a quarantine kept `-rw` closed,
+   or of `-rw` reopened while it was in force, fails it too, but the
+   quarantine's reason, members and release are judged for
+   `drain-slave-node` only.
 7. The clients go on for `-stable-period`, then stop. Each reconnecting client
    must be acknowledged again without interruption for at least the stable
    period. What happened to the connection `s15open` held is recorded, not

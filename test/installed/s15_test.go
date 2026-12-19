@@ -935,3 +935,33 @@ func TestS15ReturnAfterReleaseNeedsARunningReplacement(t *testing.T) {
 		})
 	}
 }
+
+// The contract's closed-path expectations on the write quarantine (only the
+// drained member's unverified-member reason, released once the member
+// rejoined) are made for drain-slave-node. The master-node drain keeps its
+// expectation that writes go on: a transient quarantine during CUBRID's
+// failover, such as one for two masters, does not fail it by itself.
+func TestJudgeS15LeavesTheMasterDrainsQuarantineToItsNeverEvents(t *testing.T) {
+	for name, change := range map[string]func(*s15Record){
+		"another reason": func(rec *s15Record) {
+			rec.WriteQuarantineReason = string(databasev1alpha1.WriteQuarantinedMultipleMasters)
+			rec.WriteQuarantines[0].Reason = rec.WriteQuarantineReason
+		},
+		"another member": func(rec *s15Record) { rec.WriteQuarantines[0].Members = []string{testMemberLast} },
+		"not released":   func(rec *s15Record) { rec.WriteQuarantineReleasedAt, rec.WriteQuarantines[0].Until = nil, nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := passingS15Record(FaultDrainMasterNode)
+			quarantineS15(rec)
+			rec.ReadWriteClosedAt, rec.SQLContinuedAt = nil, rec.PendingAt
+			change(rec)
+			if v := judgeS15(rec, passingS15Clients(), testS15Limits); v.Result != evidence.Pass {
+				t.Fatalf("drain-master-node = %s %q, want a pass", v.Result, v.Reason)
+			}
+			rec.Variant = FaultDrainSlaveNode
+			if v := judgeS15(rec, passingS15Clients(), testS15Limits); v.Result != evidence.Fail {
+				t.Fatalf("drain-slave-node = %s %q, want a fail", v.Result, v.Reason)
+			}
+		})
+	}
+}

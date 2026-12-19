@@ -1980,13 +1980,13 @@ func s15Broken(rec *s15Record, clients *clientAnswers, limits s15Limits) string 
 }
 
 // s15QuarantineReleaseBroken names how the write quarantine's release broke
-// S15's expectation, or "": a quarantine must be released once the member
-// rejoined and, when it closed the read-write path, not before the node was
-// uncordoned, nor seen released while the member's replacement was still
-// Pending after it: the member still could not answer.
+// S15's expectation for drain-slave-node, or "": a quarantine must be
+// released once the member rejoined and, when it closed the read-write path,
+// not before the node was uncordoned, nor seen released while the member's
+// replacement still could not answer after it.
 func s15QuarantineReleaseBroken(rec *s15Record) string {
 	switch {
-	case rec.WriteQuarantinedAt != nil && rec.WriteQuarantineReleasedAt == nil:
+	case rec.Variant == FaultDrainSlaveNode && rec.WriteQuarantinedAt != nil && rec.WriteQuarantineReleasedAt == nil:
 		return fmt.Sprintf("the write quarantine was not released after member %s rejoined", rec.TargetPod.Pod)
 	case rec.closedByQuarantine() && rec.releasedBeforeUncordon() != nil:
 		return fmt.Sprintf("the write quarantine was released at %s, before the node was uncordoned, while "+
@@ -2000,20 +2000,23 @@ func s15QuarantineReleaseBroken(rec *s15Record) string {
 // s15WritesBroken names how the managed write path broke S15's expectation
 // while the member was missing, or "": writes through new connections must
 // have gone on or, for drain-slave-node, a write quarantine for the
-// unverified member must have closed the read-write path. A quarantine for
-// any other reason, or one for an unverified member that does not name the
-// drained member, breaks it either way.
+// unverified member must have closed the read-write path. For
+// drain-slave-node a quarantine for any other reason, or one for an
+// unverified member that does not name the drained member, breaks it either
+// way. drain-master-node keeps the expectation that writes go on: a
+// quarantine during its failover is judged only by the never-events.
 func s15WritesBroken(rec *s15Record) string {
+	slave := rec.Variant == FaultDrainSlaveNode
 	switch {
-	case rec.otherQuarantineReason() != "":
+	case slave && rec.otherQuarantineReason() != "":
 		return fmt.Sprintf("a write quarantine with reason %s was recorded, not only because the drained "+
 			"member could not be verified", rec.otherQuarantineReason())
-	case rec.unverifiedWithoutDrained() != "":
+	case slave && rec.unverifiedWithoutDrained() != "":
 		return fmt.Sprintf("a write quarantine for an unverified member named %s, not the drained member %s",
 			rec.unverifiedWithoutDrained(), rec.TargetPod.Pod)
 	case rec.closedByQuarantine():
 		return ""
-	case rec.Variant == FaultDrainSlaveNode && rec.WriteQuarantinedAt != nil:
+	case slave && rec.WriteQuarantinedAt != nil:
 		// A quarantine that never closed the read-write path is not taken as
 		// the writes-continued path either, even when a write through a new
 		// connection was acknowledged: the evidence cannot show which path
