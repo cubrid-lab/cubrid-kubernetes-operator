@@ -1191,16 +1191,18 @@ func (h *haRun) whileDrained(ctx context.Context, rec *s15Record) (bool, error) 
 			return false, err
 		}
 	}
-	if rec.SQLContinuedAt == nil && rolesKnown {
+	if rolesKnown && (rec.SQLContinuedAt == nil || rec.awaitingClosedProbe()) {
 		h.newConnectionProbe(ctx, rec)
 	}
 	// The phase holds only on a poll that read both the quarantine and the
 	// survivors' roles, and, once a quarantine is seen during a slave's
-	// drain, only after it was seen closing the read-write path: a write
+	// drain, only after it was seen closing the read-write path and a write
+	// through a new connection was tried while it stayed closed: a write
 	// acknowledged before it does not stand in for that.
 	done := quarantineRead && rolesKnown && rec.DegradedAt != nil && rec.SecondEviction != "" &&
 		rec.SecondEviction != evictionThrottled && (rec.SQLContinuedAt != nil || rec.closedByQuarantine()) &&
-		!rec.awaitingClosure() && (rec.Variant == FaultDrainSlaveNode || rec.NewMaster != "")
+		!rec.awaitingClosure() && !rec.awaitingClosedProbe() &&
+		(rec.Variant == FaultDrainSlaveNode || rec.NewMaster != "")
 	return done, nil
 }
 
@@ -1221,6 +1223,29 @@ func (rec *s15Record) awaitingClosure() bool {
 		}
 	}
 	return true
+}
+
+// awaitingClosedProbe reports whether, for drain-slave-node, the quarantine
+// in force was seen closing the read-write path, but no write through a new
+// connection was yet tried after that closure's s15ClosureSlack and answered
+// no later than a read that still showed the quarantine. Until one is, the
+// run has not tried the new-connection never-event while the path was
+// closed, so the drained phase does not hold, and the node is not uncordoned
+// within the slack. An answer the run could not read shows nothing.
+func (rec *s15Record) awaitingClosedProbe() bool {
+	n := len(rec.WriteQuarantines)
+	if !rec.closedByQuarantine() || n == 0 || rec.WriteQuarantines[n-1].Until != nil || rec.awaitingClosure() {
+		return false
+	}
+	closures := rec.judgedClosures()
+	if len(closures) == 0 {
+		return false
+	}
+	c := closures[len(closures)-1]
+	return !slices.ContainsFunc(rec.Probes, func(p s15Probe) bool {
+		return slices.Contains([]string{workload.Acknowledged, workload.Failed, workload.Unknown}, p.Outcome) &&
+			p.StartedAt.After(c.From) && !p.AnsweredAt.After(c.Closed)
+	})
 }
 
 // closedByQuarantine reports whether, for drain-slave-node, a write
@@ -2208,6 +2233,9 @@ func s15Missing(rec *s15Record) string {
 		return s15QuarantineUnreadMissing + rec.QuarantineReadError
 	case rec.awaitingClosure():
 		return "a write quarantine was seen, but not yet closing the read-write path"
+	case rec.awaitingClosedProbe():
+		return "the write quarantine was seen closing the read-write path, but no write through a new " +
+			"connection was yet tried and answered while it stayed closed"
 	case rec.SQLContinuedAt == nil && rec.Variant == FaultDrainSlaveNode:
 		return "no write through a new connection was acknowledged and the read-write path was not seen " +
 			"closed by a write quarantine"

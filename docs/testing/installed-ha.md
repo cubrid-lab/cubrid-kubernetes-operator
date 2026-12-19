@@ -1097,7 +1097,14 @@ select the same runs.
      show which path the run took. Once a quarantine is seen, the run keeps
      polling until it sees that quarantine close `-rw` or sees it released,
      even after a write through a new connection was acknowledged, before it
-     makes the node schedulable again. A quarantine released before it was
+     makes the node schedulable again. Once it sees `-rw` closed, it goes on
+     writing through new connections until one that started more than 2
+     seconds after the closure was answered (acknowledged, failed or
+     unknown) and a later read still showed the same quarantine, also when a
+     write was acknowledged before the closure: only then has it tried the
+     never-event of a new connection while the path was closed, and the step
+     holds, so the node is never made schedulable again within those 2
+     seconds. A quarantine released before it was
      seen closing `-rw` does not hold the node cordoned, but it fails S15 when
      the run is judged: when a later generation closed `-rw`, as a release
      before the uncordon, and otherwise as a quarantine recorded while `-rw`

@@ -95,12 +95,13 @@ type s15QuarantineRun struct {
 	// down; ackAfterClose makes s15r1 acknowledge a write that long after
 	// the endpoint went.
 	brokerFor, ackAfterClose time.Duration
-	// ackAfterUncordon makes s15r1 acknowledge a write 5 ms after the node
-	// is first seen schedulable, while the quarantine still keeps the
-	// read-write path closed: the run sees the path closed before it
-	// uncordons the node, so the write comes after the closure the run
-	// judges from, however late the run saw it.
-	ackAfterUncordon bool
+	// ackAfterClosedProbe makes s15r1 acknowledge a write 1 ms after the run
+	// started its first write through a new connection while the read-write
+	// path was closed (closedProbeAt), while the quarantine still keeps it
+	// closed: the run starts that write only after it saw the path closed,
+	// so the acknowledgement comes after the closure the run judges from.
+	ackAfterClosedProbe bool
+	closedProbeAt       time.Time
 	// reopenEarly gives the read-write Service its endpoint back when the
 	// node is first seen schedulable, while the quarantine is still in
 	// force.
@@ -311,6 +312,11 @@ func (q *s15QuarantineRun) client(script string) (string, error, bool) {
 	case closed && strings.HasPrefix(script, "CLIENT_ID="+s15ProbePrefix):
 		id, _, _ := strings.Cut(strings.TrimPrefix(script, "CLIENT_ID="), " ")
 		at := time.Now().UTC()
+		q.s.f.mu.Lock()
+		if q.closedProbeAt.IsZero() {
+			q.closedProbeAt = at
+		}
+		q.s.f.mu.Unlock()
 		lines := make([]string, 0, 2)
 		for _, e := range []workload.Event{
 			{T: at, Client: id, Seq: 1, Op: workload.OpInsert, OpID: id + "-000001", Endpoint: "rw",
@@ -386,10 +392,10 @@ func (q *s15QuarantineRun) history(id string) string {
 			answers = append(answers, s15Answer{clock(q.releasedAt, time.Duration(5+20*i)*time.Millisecond),
 				workload.Acknowledged})
 		}
-	case id == s15Clients[0] && q.ackAfterUncordon:
+	case id == s15Clients[0] && q.ackAfterClosedProbe:
 		answers = append(answers, s15Answer{clock(q.closedAt, time.Millisecond), workload.Failed},
-			s15Answer{clock(q.uncordonSeenAt, 5*time.Millisecond), workload.Acknowledged},
-			s15Answer{clock(q.uncordonSeenAt, 6*time.Millisecond), workload.Failed})
+			s15Answer{clock(q.closedProbeAt, time.Millisecond), workload.Acknowledged},
+			s15Answer{clock(q.closedProbeAt, 2*time.Millisecond), workload.Failed})
 		for i := range 20 {
 			answers = append(answers, s15Answer{clock(q.releasedAt, time.Duration(5+20*i)*time.Millisecond),
 				workload.Acknowledged})
@@ -739,21 +745,24 @@ func TestRunS15JudgesTheClosedPathFromWhenTheReadWriteBrokersAreGone(t *testing.
 // An acknowledgement within s15ClosureSlack after the run saw the
 // read-write path closed is not judged: kube-proxy may still have routed
 // it, and the clients' clock offset is measured, not exact. The write is
-// acknowledged after the uncordon, so after the closure the run saw; a slack
-// longer than the whole run covers it, and without a slack it is judged.
+// acknowledged just after the first write through a new connection the run
+// tried while the path was closed, so after the closure the run saw; a slack
+// of a second covers it, and without a slack it is judged. The node is
+// uncordoned only after the slack, so no write after the uncordon is within
+// it.
 func TestRunS15DoesNotJudgeAcknowledgementsWithinTheClosureSlack(t *testing.T) {
 	for name, tc := range map[string]struct {
 		slack time.Duration
 		pass  bool
 	}{
-		"within the slack":        {slack: time.Minute, pass: true},
+		"within the slack":        {slack: time.Second, pass: true},
 		"without a slack, judged": {pass: false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := testS15Config(t, FaultDrainSlaveNode)
 			f, q := newS15QuarantineFixture(t, cfg)
 			s15ClosureSlack = tc.slack
-			q.ackAfterUncordon = true
+			q.ackAfterClosedProbe = true
 			if err := f.runner.RunHA(t.Context(), cfg); (err == nil) != tc.pass {
 				t.Fatalf("RunHA() = %v, want S15 passed %t", err, tc.pass)
 			}
@@ -957,5 +966,46 @@ func TestRunS15BlocksAPassWhenTheLastQuarantineReadFails(t *testing.T) {
 	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
 	if s15.Result != evidence.Blocked || !strings.Contains(s15.Reason, "write quarantine") {
 		t.Fatalf("S15 = %s %q, want blocked on the unread quarantine", s15.Result, s15.Reason)
+	}
+}
+
+// Once the write quarantine closed the read-write path, the drained phase
+// holds only after a write through a new connection was tried after
+// s15ClosureSlack and answered while a later read still showed the same
+// quarantine, also when a write was acknowledged before the closure and the
+// run stopped trying new connections then: otherwise the run would not have
+// tried the new-connection never-event while the path was closed, and could
+// uncordon the node within the slack.
+func TestRunS15TriesANewConnectionWhileTheQuarantineKeepsThePathClosed(t *testing.T) {
+	for name, closeDelay := range map[string]time.Duration{
+		"closed at once":               0,
+		"closed after a write went on": 20 * time.Millisecond,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testS15Config(t, FaultDrainSlaveNode)
+			f, q := newS15QuarantineFixture(t, cfg)
+			s15ClosureSlack = 30 * time.Millisecond
+			q.closeDelay = closeDelay
+			if err := f.runner.RunHA(t.Context(), cfg); err != nil {
+				t.Fatalf("RunHA() = %v", err)
+			}
+			rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+			closures := rec.judgedClosures()
+			if len(closures) != 1 || rec.UncordonedAt == nil {
+				t.Fatalf("closures %+v, uncordoned at %v; want one closure and an uncordon", closures,
+					rec.UncordonedAt)
+			}
+			if closeDelay > 0 && rec.SQLContinuedAt == nil {
+				t.Fatal("no write was acknowledged before the closure, want one")
+			}
+			c := closures[0]
+			if !slices.ContainsFunc(rec.Probes, func(p s15Probe) bool {
+				return p.Outcome == workload.Failed && p.StartedAt.After(c.From) && !p.AnsweredAt.After(c.Closed) &&
+					p.AnsweredAt.Before(*rec.UncordonedAt)
+			}) {
+				t.Fatalf("probes %+v; want one tried after the closure's slack (%s) and answered before a read that "+
+					"still showed the quarantine (%s) and before the uncordon", rec.Probes, c.From, c.Closed)
+			}
+		})
 	}
 }
