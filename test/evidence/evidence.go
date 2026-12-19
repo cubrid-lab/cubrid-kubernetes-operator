@@ -1492,9 +1492,13 @@ const xmlnsPrefix = "xmlns"
 // its own (xmlTexts), and a directive a quoted value at a time
 // (redactDirective). Text that a CDATA section splits is one text, as the
 // element holds it, and so is text that a comment or a processing
-// instruction splits where a credential runs over it (xmlTokens). ok is
-// false when data is not XML; the caller then redacts it as raw text.
+// instruction splits where a credential runs over it (xmlTokens). A byte
+// order mark at the start is kept out of the tokens and written back before
+// them, so that an XML declaration after it stays the first token, as the
+// encoder requires. ok is false when data is not XML; the caller then redacts
+// it as raw text.
 func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
+	data, bom := bytes.CutPrefix(data, []byte(byteOrderMark))
 	tokens, ok := r.xmlTokens(data)
 	if !ok {
 		return nil, false
@@ -1522,6 +1526,9 @@ func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
 		}
 	}
 	var out bytes.Buffer
+	if bom {
+		out.WriteString(byteOrderMark)
+	}
 	enc := xml.NewEncoder(&out)
 	for _, token := range tokens {
 		switch t := token.(type) {

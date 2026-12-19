@@ -1394,14 +1394,20 @@ func TestWriteFileKeepsAnXMLDocumentWithAByteOrderMark(t *testing.T) {
 		data, _ := os.ReadFile(filepath.Join(dir, testXMLFile))
 		t.Errorf("WriteFile stored x.xml without its root element: %q", data)
 	}
-	in := bom + `<run><reason>curl -u admin:synthetic-bom-pass</reason><fact>` + slaveRowCount + `</fact></run>`
-	data := writeRedacted(t, NewRedactor(), testXMLFile, in)
-	var got struct {
-		Fact string `xml:"fact"`
-	}
-	if err := xml.Unmarshal([]byte(data), &got); err != nil || got.Fact != slaveRowCount ||
-		strings.Contains(data, "synthetic") {
-		t.Errorf("x.xml keeps the password or lost the fact: %v\n%s", err, data)
+	// The XML declaration after the byte order mark is the first token of
+	// the document, as the encoder of the redacted document requires.
+	for _, declaration := range []string{"", `<?xml version="1.0" encoding="UTF-8"?>`} {
+		in := bom + declaration + `<run><reason>curl -u admin:synthetic-bom-pass</reason><fact>` +
+			slaveRowCount + `</fact></run>`
+		data := writeRedacted(t, NewRedactor(), testXMLFile, in)
+		var got struct {
+			Fact string `xml:"fact"`
+		}
+		if err := xml.Unmarshal([]byte(strings.TrimPrefix(data, bom)), &got); err != nil ||
+			got.Fact != slaveRowCount || strings.Contains(data, "synthetic") ||
+			!strings.HasPrefix(data, bom+declaration) {
+			t.Errorf("x.xml keeps the password, lost the fact or its start: %v\n%q", err, data)
+		}
 	}
 }
 
