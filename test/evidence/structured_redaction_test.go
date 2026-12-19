@@ -711,8 +711,8 @@ func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T
 		}
 	}
 	_, marked := b.events["lt"]
-	switch {
-	case source.Status == LogCollected:
+	switch source.Status {
+	case LogCollected:
 		data, err := os.ReadFile(filepath.Join(dir, source.File))
 		if err != nil {
 			t.Fatal(err)
@@ -720,7 +720,7 @@ func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T
 		if !json.Valid(data) {
 			t.Errorf("the Events source is collected, but its file is not valid JSON:\n%s", data)
 		}
-	case source.Status == LogUnavailable:
+	case LogUnavailable:
 		if marked || source.File != "" || source.Stored != 0 {
 			t.Errorf("the unavailable Events source claims the Event stored: %+v, marked %v", source, marked)
 		}
