@@ -1150,14 +1150,15 @@ by its limits with the rules of `faults.Judge`, as every scenario is:
 | Limit | Flag | Measured |
 |---|---|---|
 | `drain_limit` | `-drain-limit` (default `0`, unset) | `drainWithin`: from the cordon until the member's Pod and the run's Broker Pods left the node |
-| `failover_limit` | `-failover-limit` (unset unless given: its default of 30 seconds is the Kind value and is not used for S15) | `failoverWithin`: from the member's eviction request until the slower reconnecting client was acknowledged again without interruption, on the client's clock. When the write quarantine closed `-rw` during `drain-slave-node`, from the uncordon instead (`failoverFrom`: `uncordon`, otherwise `member eviction`) |
+| `failover_limit` | `-failover-limit` (unset unless given: its default of 30 seconds is the Kind value and is not used for S15) | `failoverWithin`: from the member's eviction request until the slower reconnecting client was acknowledged again without interruption, on the client's clock. When the write quarantine was seen closing `-rw` during `drain-slave-node` before the uncordon, from the uncordon instead (`failoverFrom`: `uncordon`, otherwise `member eviction`) |
 | `stable_period` | `-stable-period` (default 30 seconds) | `shortestStableFor` |
 
 The contract records the VM-lab values for this lane, set from six baseline runs:
 `drain_limit` and `failover_limit` are both 1 minute, so a judged run passes
 `-drain-limit 1m -failover-limit 1m`. Those runs measured `failoverWithin`
-from the member's eviction request. When the write quarantine closes `-rw`
-during `drain-slave-node`, it is measured from the uncordon, for which no
+from the member's eviction request. When the write quarantine is seen
+closing `-rw` during `drain-slave-node` before the uncordon, it is measured
+from the uncordon, for which no
 baseline exists yet: as the contract says, record the first runs of that
 closed path as baselines, without `-failover-limit`, before a judged run
 counts. The 1-minute value still applies to runs in which writes went on.

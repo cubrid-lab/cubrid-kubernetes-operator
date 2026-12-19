@@ -965,3 +965,21 @@ func TestJudgeS15LeavesTheMasterDrainsQuarantineToItsNeverEvents(t *testing.T) {
 		})
 	}
 }
+
+// The clients' recovery is measured from the uncordon only when the write
+// quarantine was seen closing the read-write path before the node was made
+// schedulable again. A closure first seen after the uncordon, during the
+// rejoin, does not show that writes were refused by design for the drain,
+// so recovery stays measured from the member's eviction, which can only make
+// it longer.
+func TestS15MeasuresRecoveryFromTheEvictionWhenTheClosureCameAfterTheUncordon(t *testing.T) {
+	rec := passingS15Record(FaultDrainSlaveNode)
+	quarantineS15(rec)
+	closed := rec.UncordonedAt.Add(10 * time.Second)
+	rec.ReadWriteClosedAt = &closed
+	v := judgeS15(rec, passingS15Clients(), testS15Limits)
+	if v.Measurements["failoverFrom"] != s15FailoverFromEviction {
+		t.Fatalf("failoverFrom = %v, want the member eviction for a closure first seen after the uncordon",
+			v.Measurements["failoverFrom"])
+	}
+}

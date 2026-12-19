@@ -1217,6 +1217,16 @@ func (rec *s15Record) closedByQuarantine() bool {
 	return rec.Variant == FaultDrainSlaveNode && rec.ReadWriteClosedAt != nil
 }
 
+// recoveryFromUncordon reports whether the clients' recovery is measured
+// from the uncordon: a write quarantine was seen closing the read-write path
+// during drain-slave-node before the node was made schedulable again, so it
+// refused writes by design until the member returned. A closure first seen
+// after the uncordon does not show that, and recovery is then measured from
+// the member's eviction.
+func (rec *s15Record) recoveryFromUncordon() bool {
+	return rec.closedByQuarantine() && rec.UncordonedAt != nil && rec.ReadWriteClosedAt.Before(*rec.UncordonedAt)
+}
+
 // observeQuarantine records the write quarantine the cluster's status shows
 // after the eviction: each quarantine, each change of its reason and each
 // release. It reports whether the status was read; a failed read is
@@ -1905,7 +1915,7 @@ func s15Measurements(rec *s15Record, clients *clientAnswers) map[string]any {
 	since("writeQuarantineReleasedWithin", rec.UncordonedAt, rec.WriteQuarantineReleasedAt)
 	m["writeQuarantineReason"] = cmpOr(rec.WriteQuarantineReason, "none seen")
 	m["failoverFrom"] = s15FailoverFromEviction
-	if rec.closedByQuarantine() && rec.UncordonedAt != nil {
+	if rec.recoveryFromUncordon() {
 		m["failoverFrom"] = s15FailoverFromUncordon
 	}
 	m["secondEvictionOutcome"] = cmpOr(rec.SecondEviction, evidence.Unknown)
@@ -2322,7 +2332,7 @@ func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.
 	if err != nil {
 		return end(evidence.Fail, "collect the clients: %v", err)
 	}
-	if rec.closedByQuarantine() && rec.UncordonedAt != nil {
+	if rec.recoveryFromUncordon() {
 		// The quarantine refuses writes by design until the member returns,
 		// so the clients' recovery is measured from the uncordon, the end of
 		// the planned outage, not from the eviction.
