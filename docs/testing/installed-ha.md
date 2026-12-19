@@ -1043,7 +1043,13 @@ select the same runs.
      (`readWriteClosedAt`), and goes on probing. `-rw` is seen closed when
      its Service has no endpoint and no read-write Broker Pod exists, as
      S07 requires: an empty EndpointSlice next to a Broker still shutting
-     down does not show that the sessions it holds ended. A
+     down does not show that the sessions it holds ended. A closure seen
+     after the last read that still showed the quarantine counts for it only
+     when a later read still shows the same generation: when the next read
+     shows it released, the closure is taken back, since it may have come
+     after the release. A failed read of the read-write Service's
+     EndpointSlices is recorded (`readWriteEndpointsUnreadAt`, with the last
+     error in `readWriteEndpointsReadError`). A
      quarantine seen again after a release clears `writeQuarantineReleasedAt`.
      Each entry keeps the members the quarantine named (`members`); a
      change of members within one generation is recorded like a change of
@@ -1069,7 +1075,12 @@ select the same runs.
      `releaseMethod`); the run does not measure the Operator's clock, so
      these are recorded, not judged. A generation replaced between two reads after the uncordon
      blocks S15 on the closed path, because the release between those reads
-     was not seen. Each quarantine generation is judged on its own closed
+     was not seen. A release the status records for a generation that no
+     read showed in force, other than the last release recorded before the
+     drain (`releaseBeforeDrain`), is a quarantine that started and ended
+     between two reads (`releaseOfUnseenQuarantine`): its reason, whether it
+     closed `-rw` and when it was released are not known, so it blocks
+     `drain-slave-node` on either write path. Each quarantine generation is judged on its own closed
      span, from 2 seconds after `-rw` was seen closed during it until the
      last read that still showed it; an acknowledgement within those 2
      seconds, which kube-proxy or the error of the clients' measured clock
@@ -1087,7 +1098,10 @@ select the same runs.
      (`readWriteReopenedWhileQuarantined`): the path reopened before the
      release, as S07 judges it; an endpoint seen after the last read that
      still showed the quarantine may have come after the release and is not
-     judged. Each of these fails S15, also when something else, such as the data
+     judged. A failed read of `-rw`'s EndpointSlices made after a quarantine
+     was seen closing it and no later than a read that still showed that
+     quarantine leaves a gap in which a reopening would not have been seen,
+     so it blocks S15. Each of these fails S15, also when something else, such as the data
      rules, fails it first, and also when the run ends before it reads the
      clients' histories: it then judges the histories it keeps. The release happened at some moment after the
      last read that still showed the quarantine and no later than the first
@@ -1138,7 +1152,8 @@ select the same runs.
 
    The quarantine is read once more after every client has stopped. When
    that last read fails, the record does not show the quarantine until the
-   clients stopped, so a run that would otherwise pass is blocked.
+   clients stopped, so a run that would otherwise pass, or be a baseline in
+   which every check held, is blocked.
 
    A budget that refused the member's eviction while every member was ready
    fails S15: ADR-0012 allows one.
@@ -1187,7 +1202,7 @@ by its limits with the rules of `faults.Judge`, as every scenario is:
 | Limit | Flag | Measured |
 |---|---|---|
 | `drain_limit` | `-drain-limit` (default `0`, unset) | `drainWithin`: from the cordon until the member's Pod and the run's Broker Pods left the node |
-| `failover_limit` | `-failover-limit` (unset unless given: its default of 30 seconds is the Kind value and is not used for S15) | `failoverWithin`: from the member's eviction request until the slower reconnecting client was acknowledged again without interruption, on the client's clock. When the write quarantine was seen closing `-rw` during `drain-slave-node` before the uncordon, from the uncordon instead (`failoverFrom`: `uncordon`, otherwise `member eviction`) |
+| `failover_limit` | `-failover-limit` (unset unless given: its default of 30 seconds is the Kind value and is not used for S15) | `failoverWithin`: from the member's eviction request until the slower reconnecting client was acknowledged again without interruption, on the client's clock. When the write quarantine was seen closing `-rw` during `drain-slave-node` before the uncordon, from the uncordon instead (`failoverFrom`: `uncordon`, otherwise `member eviction`), with the limit unset |
 | `stable_period` | `-stable-period` (default 30 seconds) | `shortestStableFor` |
 
 The contract records the VM-lab values for this lane, set from six baseline runs:
@@ -1196,9 +1211,10 @@ The contract records the VM-lab values for this lane, set from six baseline runs
 from the member's eviction request. When the write quarantine is seen
 closing `-rw` during `drain-slave-node` before the uncordon, it is measured
 from the uncordon, for which no
-baseline exists yet: as the contract says, record the first runs of that
-closed path as baselines, without `-failover-limit`, before a judged run
-counts. The 1-minute value still applies to runs in which writes went on.
+baseline exists yet: as the contract says, the run then leaves
+`failover_limit` unset, whatever `-failover-limit` says, so such a run is a
+baseline (`blocked` with `time_limit_unset`) until that path has a limit of
+its own. The 1-minute value still applies to runs in which writes went on.
 A limit of `0` is unset and makes the run a baseline: `blocked` with
 `time_limit_unset`, never `pass`. Without `-drain-limit` and
 `-failover-limit`, a run in which every check held is such a baseline run. A limit that is set but whose

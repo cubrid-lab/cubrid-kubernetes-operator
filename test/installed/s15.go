@@ -308,6 +308,17 @@ type s15Record struct {
 	QuarantineReadFailures int    `json:"quarantineReadFailures,omitempty"`
 	QuarantineReadError    string `json:"quarantineReadError,omitempty"`
 	quarantineUnread       bool
+	// ReleaseBeforeDrain is the quarantine generation of the last release the
+	// cluster's status recorded (status.lastWriteQuarantineRelease) before
+	// the drain started. UnseenRelease describes the first later release of a
+	// generation that no read of the run showed in force: that quarantine
+	// started and ended between two reads.
+	ReleaseBeforeDrain string `json:"releaseBeforeDrain,omitempty"`
+	UnseenRelease      string `json:"releaseOfUnseenQuarantine,omitempty"`
+	// ReadWriteUnread are the times a read of the read-write Service's
+	// EndpointSlices failed, ReadWriteUnreadError the last failure's error.
+	ReadWriteUnread      []time.Time `json:"readWriteEndpointsUnreadAt,omitempty"`
+	ReadWriteUnreadError string      `json:"readWriteEndpointsReadError,omitempty"`
 	// AcknowledgedAfterClosure names each write through a new connection
 	// acknowledged while a quarantine kept the read-write path closed: after
 	// the path was seen closed and no later than a read that still showed
@@ -701,6 +712,15 @@ func (h *haRun) uncordonNode(ctx context.Context, rec *s15Record, by string) err
 // after a conflicting write.
 const s15ConflictPause = 100 * time.Millisecond
 
+// uncordonedAt is rec.UncordonedAt read under drainMu: when the run's
+// context ends, the watch that undoes the cordon (uncordonOnEnd) can write it
+// while a step of the drain still reads the record.
+func (h *haRun) uncordonedAt(rec *s15Record) *time.Time {
+	h.drainMu.Lock()
+	defer h.drainMu.Unlock()
+	return rec.UncordonedAt
+}
+
 // settleUncordon records the run's cordon as undone; drainMu is held.
 func (h *haRun) settleUncordon(rec *s15Record, by string) {
 	now := time.Now().UTC()
@@ -913,6 +933,10 @@ func (h *haRun) observeEndpoints(ctx context.Context, rec *s15Record) {
 		list := &discoveryv1.EndpointSliceList{}
 		if err := h.Client.List(ctx, list, client.InNamespace(h.cfg.Namespace),
 			client.MatchingLabels{discoveryv1.LabelServiceName: service}); err != nil {
+			if service == haClusterName+"-rw" {
+				rec.ReadWriteUnread = append(rec.ReadWriteUnread, time.Now().UTC())
+				rec.ReadWriteUnreadError = err.Error()
+			}
 			continue
 		}
 		endpoints := []string{}
@@ -955,7 +979,9 @@ func (h *haRun) readWriteBrokersGone(ctx context.Context) bool {
 
 // readWriteSeenClosed records that the read-write Service was seen without
 // an endpoint at now: the quarantine the status last showed closed the
-// managed write path. ReadWriteClosedAt keeps the first such closure.
+// managed write path. ReadWriteClosedAt keeps the first such closure; a
+// closure the next read does not confirm is taken back
+// (withdrawUnconfirmedClosure).
 func (rec *s15Record) readWriteSeenClosed(now time.Time) {
 	n := len(rec.WriteQuarantines)
 	if n == 0 || rec.WriteQuarantines[n-1].Until != nil || rec.WriteQuarantines[n-1].ReadWriteClosedAt != nil {
@@ -1135,6 +1161,9 @@ func (h *haRun) beforeS15(ctx context.Context, rec *s15Record) error {
 	if err != nil || unmet != "" {
 		return errors.Join(err, errors.New(unmet))
 	}
+	if rel := cluster.Status.LastWriteQuarantineRelease; rel != nil {
+		rec.ReleaseBeforeDrain = rel.GenerationID
+	}
 	if roles.Master != rec.Master || cluster.Status.CurrentPrimary != rec.Master {
 		return fmt.Errorf("the master is %s and status.currentPrimary %q, %s at LAB01's end", roles.Master,
 			cluster.Status.CurrentPrimary, rec.Master)
@@ -1310,10 +1339,19 @@ func (h *haRun) observeQuarantineInStep(ctx context.Context, rec *s15Record, now
 }
 
 // releaseSeen records the release the cluster's status shows with each
-// ended entry of the same generation that has none yet.
+// ended entry of the same generation that has none yet. A release of a
+// generation that no read showed in force, other than the last release
+// before the drain, is recorded in UnseenRelease.
 func (rec *s15Record) releaseSeen(rel *databasev1alpha1.WriteQuarantineRelease) {
 	if rel == nil {
 		return
+	}
+	if rec.UnseenRelease == "" && rel.GenerationID != rec.ReleaseBeforeDrain &&
+		!slices.ContainsFunc(rec.WriteQuarantines, func(q s15Quarantine) bool { return q.GenerationID == rel.GenerationID }) {
+		rec.UnseenRelease = fmt.Sprintf("the cluster's status recorded the release of write quarantine generation "+
+			"%s (reason %s, %s, released at %s on the Operator's clock), which no read of the run showed in force",
+			rel.GenerationID, rel.Reason, rel.Method, rel.ReleaseTime.UTC().Format(time.RFC3339))
+		rec.note("unseen_quarantine_released", rel.GenerationID)
 	}
 	for i := range rec.WriteQuarantines {
 		q := &rec.WriteQuarantines[i]
@@ -1340,7 +1378,7 @@ func (rec *s15Record) releaseSeen(rel *databasev1alpha1.WriteQuarantineRelease) 
 func (h *haRun) observeReturnAfterRelease(ctx context.Context, rec *s15Record) {
 	n := len(rec.WriteQuarantines)
 	if n == 0 || rec.WriteQuarantines[n-1].Until == nil || rec.returnedAfterRelease ||
-		rec.ReleasedBeforeReturn != "" || rec.ReleaseReturnUnknown != "" || rec.UncordonedAt == nil {
+		rec.ReleasedBeforeReturn != "" || rec.ReleaseReturnUnknown != "" || h.uncordonedAt(rec) == nil {
 		return
 	}
 	released := rec.WriteQuarantines[n-1].Until.Format(time.RFC3339Nano)
@@ -1435,6 +1473,7 @@ func (rec *s15Record) quarantineSeenAt(q *databasev1alpha1.WriteQuarantine, now,
 		open.LastSeen = now
 	case open != nil:
 		open.Until, open.Ended = &answered, s15QuarantineReleased
+		rec.withdrawUnconfirmedClosure(open)
 		rec.WriteQuarantineReleasedAt = &answered
 		// The member's return is checked again for this release.
 		rec.returnedAfterRelease = false
@@ -1442,6 +1481,39 @@ func (rec *s15Record) quarantineSeenAt(q *databasev1alpha1.WriteQuarantine, now,
 	}
 	rec.judgeProbes()
 	rec.judgeReopenings()
+}
+
+// withdrawUnconfirmedClosure takes back the closure of -rw credited to q,
+// just released, when -rw was seen closed after the last read that still
+// showed q: q was released between that read and this one, possibly before
+// the path was seen closed, so the closure does not show that q closed it.
+// ReadWriteClosedAt then keeps the first closure that stands, if any.
+func (rec *s15Record) withdrawUnconfirmedClosure(q *s15Quarantine) {
+	if q.ReadWriteClosedAt == nil || !q.ReadWriteClosedAt.After(q.LastSeen) {
+		return
+	}
+	rec.note("read_write_closure_unconfirmed", fmt.Sprintf("%s-rw was seen closed at %s, after the last read "+
+		"that showed the quarantine, which the next read showed released", haClusterName,
+		q.ReadWriteClosedAt.Format(time.RFC3339Nano)))
+	q.ReadWriteClosedAt, rec.ReadWriteClosedAt = nil, nil
+	if closures := rec.closures(); len(closures) > 0 {
+		first := closures[0].From
+		rec.ReadWriteClosedAt = &first
+	}
+}
+
+// readWriteUnreadWhileClosed is the first failed read of the read-write
+// Service's endpoints made after a quarantine was seen closing the path and
+// no later than a read that still showed it, or nil: a reopening then would
+// not have been seen.
+func (rec *s15Record) readWriteUnreadWhileClosed() *time.Time {
+	closures := rec.closures()
+	for i, at := range rec.ReadWriteUnread {
+		if slices.ContainsFunc(closures, func(c s15Closure) bool { return at.After(c.From) && !at.After(c.Closed) }) {
+			return &rec.ReadWriteUnread[i]
+		}
+	}
+	return nil
 }
 
 // judgeReopenings names each endpoint list of the read-write Service, seen
@@ -2178,6 +2250,12 @@ func judgeS15(rec *s15Record, clients *clientAnswers, limits s15Limits) s15Verdi
 		{Limit: faults.Limit{Name: drainLimitName, Value: limits.Drain}},
 		{Limit: faults.Limit{Name: stablePeriodName, Value: limits.Stable}, AtLeast: true},
 	}
+	if rec.recoveryFromUncordon() {
+		// The failover limit given is the one measured from the eviction: the
+		// contract keeps it unset for recovery measured from the uncordon
+		// until that path has baselines of its own.
+		bounds[0].Limit.Value = 0
+	}
 	v.Limits = map[string]string{}
 	for _, b := range bounds {
 		v.Limits[b.Limit.Name] = b.Limit.String()
@@ -2216,6 +2294,17 @@ func judgeS15(rec *s15Record, clients *clientAnswers, limits s15Limits) s15Verdi
 			"at %s), so when the earlier one was released and whether %s-rw stayed closed until the uncordon "+
 			"is not known", rec.replacedUnseen().Format(time.RFC3339), haClusterName)
 		return v
+	case rec.Variant == FaultDrainSlaveNode && rec.UnseenRelease != "":
+		v.Result = evidence.Blocked
+		v.Reason = fmt.Sprintf("%s: that quarantine started and ended between two reads, so its reason, whether it "+
+			"closed %s-rw and when it was released are not known", rec.UnseenRelease, haClusterName)
+		return v
+	case rec.readWriteUnreadWhileClosed() != nil:
+		v.Result = evidence.Blocked
+		v.Reason = fmt.Sprintf("a read of the endpoints of %s-rw failed at %s while the write quarantine kept it "+
+			"closed (%s), so whether it reopened before the release is not known", haClusterName,
+			rec.readWriteUnreadWhileClosed().Format(time.RFC3339Nano), rec.ReadWriteUnreadError)
+		return v
 	}
 	if clients == nil {
 		bounds[0].Unmeasured, bounds[2].Unmeasured = true, true
@@ -2230,13 +2319,18 @@ func judgeS15(rec *s15Record, clients *clientAnswers, limits s15Limits) s15Verdi
 	}
 	judged := faults.Judge(bounds...)
 	v.Result, v.Reason = judged.Result, judged.Reason
-	if v.Result == evidence.Pass && rec.quarantineUnread {
+	if v.Result != evidence.Fail && rec.quarantineUnread {
 		// The record does not show the write quarantine until the clients
-		// stopped, so it cannot show that none was in force meanwhile.
+		// stopped, so it cannot show that none was in force meanwhile: not a
+		// pass, nor a baseline in which every check held.
 		v.Result = evidence.Blocked
 		v.Reason = "the cluster's write quarantine could not be read after the clients stopped: " +
 			rec.QuarantineReadError
 		return v
+	}
+	if rec.recoveryFromUncordon() && v.Reason == faults.ReasonTimeLimitUnset && limits.Failover > 0 {
+		v.Reason += fmt.Sprintf(": failover_limit %s applies to recovery measured from the member's eviction, "+
+			"and recovery measured from the uncordon has no limit until its own baselines", limits.Failover)
 	}
 	if v.Result == evidence.Pass && rec.closedByQuarantine() {
 		v.Reason = fmt.Sprintf("the drain of node %s evicted %s alone, the PodDisruptionBudget refused %s, the "+

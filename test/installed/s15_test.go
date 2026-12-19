@@ -27,6 +27,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -299,9 +300,20 @@ func TestJudgeS15(t *testing.T) {
 		// accepts that in place of writes going on, if no write is
 		// acknowledged after the closure and the quarantine is released after
 		// the member rejoined.
+		// The clients' recovery is then measured from the uncordon, for which
+		// the contract keeps failover_limit unset until that path has its own
+		// baselines: the limit given is the one measured from the eviction.
 		"slave node drained with the read-write path closed by the write quarantine": {
 			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
 				quarantineS15(r)
+				return c
+			},
+			want: evidence.Blocked, reason: faults.ReasonTimeLimitUnset},
+		"slave node drained with the read-write path first seen closed after the uncordon": {
+			change: func(r *s15Record, c *clientAnswers, _ *s15Limits) *clientAnswers {
+				quarantineS15(r)
+				late := r.UncordonedAt.Add(10 * time.Second)
+				r.ReadWriteClosedAt = &late
 				return c
 			},
 			want: evidence.Pass, reason: "write quarantine closed"},
@@ -477,6 +489,8 @@ type s15Lab struct {
 		opts ...client.PatchOption) error
 	get func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
 		opts ...client.GetOption) error
+	// list, when set, plays the API server for a list.
+	list func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error
 }
 
 func (l *s15Lab) hooks() interceptor.Funcs {
@@ -486,6 +500,11 @@ func (l *s15Lab) hooks() interceptor.Funcs {
 			return l.get(ctx, c, key, obj, opts...)
 		}
 		return c.Get(ctx, key, obj, opts...)
+	}, List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if l.list != nil {
+			return l.list(ctx, c, list, opts...)
+		}
+		return c.List(ctx, list, opts...)
 	}, Patch: func(ctx context.Context, c client.WithWatch, obj client.Object,
 		patch client.Patch, opts ...client.PatchOption) error {
 		if l.patch != nil {
@@ -1218,5 +1237,180 @@ func TestS15ProbesAreJudgedByTheirAcknowledgementWhenKnown(t *testing.T) {
 	if want := []string{"s15n9"}; !slices.Equal(rec.AcknowledgedAfterClosureUnconfirmed, want) {
 		t.Fatalf("recorded without an acknowledgement time = %v, want %v", rec.AcknowledgedAfterClosureUnconfirmed,
 			want)
+	}
+}
+
+// With recovery measured from the uncordon the failover limit given for the
+// run is not applied: it is the value measured from the eviction, and the
+// contract keeps the closed path's limit unset until its own baselines. A
+// run in which writes went on is still judged by it.
+func TestJudgeS15LeavesTheFailoverLimitUnsetForRecoveryFromTheUncordon(t *testing.T) {
+	rec := passingS15Record(FaultDrainSlaveNode)
+	quarantineS15(rec)
+	v := judgeS15(rec, passingS15Clients(), testS15Limits)
+	if v.Result != evidence.Blocked || !strings.Contains(v.Reason, faults.ReasonTimeLimitUnset) ||
+		v.Limits[failoverLimitName] != (faults.Limit{}).String() {
+		t.Fatalf("closed path: judgeS15() = %s %q, limits %v; want a baseline with failover_limit unset", v.Result,
+			v.Reason, v.Limits)
+	}
+	v = judgeS15(passingS15Record(FaultDrainSlaveNode), passingS15Clients(), testS15Limits)
+	if v.Result != evidence.Pass || v.Limits[failoverLimitName] != testS15Limits.Failover.String() {
+		t.Fatalf("writes went on: judgeS15() = %s %q, limits %v; want a pass judged by failover_limit", v.Result,
+			v.Reason, v.Limits)
+	}
+}
+
+// A release the cluster's status records for a quarantine generation that
+// no read of the run showed in force, and that was not the last release
+// before the drain, is a whole quarantine that started and ended between two
+// reads: its reason, whether it closed -rw and when it was released are not
+// known, so a slave-node drain is blocked, whichever write path it took.
+func TestS15BlocksTheReleaseOfAQuarantineNeverSeen(t *testing.T) {
+	release := func(gen string) *databasev1alpha1.WriteQuarantineRelease {
+		return &databasev1alpha1.WriteQuarantineRelease{GenerationID: gen,
+			Reason: databasev1alpha1.WriteQuarantinedMemberUnverified,
+			Method: databasev1alpha1.WriteQuarantineReleasedAutomatically}
+	}
+	for name, change := range map[string]func(*s15Record){
+		"closed path":       quarantineS15,
+		"writes went on":    func(*s15Record) {},
+		"seen before drain": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := passingS15Record(FaultDrainSlaveNode)
+			rec.ReleaseBeforeDrain = "released-before-drain"
+			if change == nil {
+				rec.releaseSeen(release(rec.ReleaseBeforeDrain))
+				if v := judgeS15(rec, passingS15Clients(), testS15Limits); v.Result != evidence.Pass ||
+					rec.UnseenRelease != "" {
+					t.Fatalf("judgeS15() = %s %q, unseen %q; want the release from before the drain ignored",
+						v.Result, v.Reason, rec.UnseenRelease)
+				}
+				return
+			}
+			change(rec)
+			if len(rec.WriteQuarantines) > 0 {
+				rec.WriteQuarantines[0].GenerationID = "seen"
+				rec.releaseSeen(release("seen"))
+			}
+			if rec.UnseenRelease != "" {
+				t.Fatalf("unseen = %q after the release of a quarantine the run saw", rec.UnseenRelease)
+			}
+			rec.releaseSeen(release("between-reads"))
+			v := judgeS15(rec, passingS15Clients(), testS15Limits)
+			if v.Result != evidence.Blocked || !strings.Contains(v.Reason, "between-reads") {
+				t.Fatalf("judgeS15() = %s %q; want blocked on the release of generation between-reads", v.Result,
+					v.Reason)
+			}
+		})
+	}
+}
+
+// A closure of -rw seen after the last read that still showed the
+// quarantine is taken back when the next read shows the quarantine
+// released: it may have come after the release, so it does not show that
+// the quarantine closed the path. A later read that still shows the same
+// generation confirms it.
+func TestS15TakesBackAClosureSeenAfterTheQuarantinesLastRead(t *testing.T) {
+	t0 := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
+	unverified := &databasev1alpha1.WriteQuarantine{GenerationID: "g1",
+		Reason: databasev1alpha1.WriteQuarantinedMemberUnverified}
+	rec := &s15Record{Variant: FaultDrainSlaveNode}
+	rec.quarantineSeen(unverified, sec(1))
+	rec.readWriteSeenClosed(sec(3))
+	rec.quarantineSeen(nil, sec(5))
+	if rec.ReadWriteClosedAt != nil || rec.WriteQuarantines[0].ReadWriteClosedAt != nil || rec.closedByQuarantine() {
+		t.Fatalf("closed at %v, quarantines %+v; want the closure taken back", rec.ReadWriteClosedAt,
+			rec.WriteQuarantines)
+	}
+	rec = &s15Record{Variant: FaultDrainSlaveNode}
+	rec.quarantineSeen(unverified, sec(1))
+	rec.readWriteSeenClosed(sec(3))
+	rec.quarantineSeen(unverified, sec(4))
+	rec.quarantineSeen(nil, sec(5))
+	if closed := rec.ReadWriteClosedAt; closed == nil || !closed.Equal(sec(3)) || len(rec.closures()) != 1 {
+		t.Fatalf("closed at %v, closures %+v; want the closure a later read confirmed kept", closed, rec.closures())
+	}
+}
+
+// A read of -rw's endpoints that failed while a quarantine kept the path
+// closed leaves a gap in which a reopening would not have been seen: the
+// run is blocked. A failed read before the closure leaves none.
+func TestS15BlocksAnUnreadReadWriteServiceWhileClosed(t *testing.T) {
+	lab := &s15Lab{}
+	refused := errors.New("the API server refused the list")
+	lab.list = func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*discoveryv1.EndpointSliceList); ok {
+			return refused
+		}
+		return c.List(ctx, list, opts...)
+	}
+	h := newS15Run(t, lab)
+	for name, after := range map[string]time.Duration{"while closed": 10 * time.Second, "before the closure": 0} {
+		t.Run(name, func(t *testing.T) {
+			rec := passingS15Record(FaultDrainSlaveNode)
+			quarantineS15(rec)
+			q := &rec.WriteQuarantines[0]
+			closed := time.Now().UTC().Add(-after)
+			q.From, q.LastSeen = closed.Add(-time.Minute), closed.Add(time.Hour)
+			if after > 0 {
+				q.ReadWriteClosedAt = &closed
+			}
+			h.observeEndpoints(t.Context(), rec)
+			if len(rec.ReadWriteUnread) != 1 || !strings.Contains(rec.ReadWriteUnreadError, refused.Error()) {
+				t.Fatalf("unread %v (%q), want the failed read of -rw recorded", rec.ReadWriteUnread,
+					rec.ReadWriteUnreadError)
+			}
+			v := judgeS15(rec, passingS15Clients(), testS15Limits)
+			if blocked := strings.Contains(v.Reason, "endpoints"); blocked != (after > 0) || v.Result != evidence.Blocked {
+				t.Fatalf("judgeS15() = %s %q; want blocked on the unread endpoints %t", v.Result, v.Reason, after > 0)
+			}
+		})
+	}
+}
+
+// The watch that undoes the cordon when the run's context ends writes the
+// uncordon while a step may still read the record: the check of the member's
+// return after a release reads it under the same lock (run with -race).
+func TestS15ReadsTheUncordonUnderTheLockWhileTheRunEnds(t *testing.T) {
+	lab := &s15Lab{}
+	h := newS15Run(t, lab, s15Pod("cubrid-lab-ha", testDrainTarget, testDrainNode))
+	rec := s15DrainRecord()
+	ctx, cancel := context.WithCancel(t.Context())
+	if err := (nodeDrain{h: h, rec: rec}).Inject(ctx); err != nil {
+		t.Fatal(err)
+	}
+	released := time.Now().UTC()
+	rec.WriteQuarantines = []s15Quarantine{{GenerationID: "g1", From: released, LastSeen: released,
+		Until: &released, Ended: s15QuarantineReleased}}
+	stop := h.uncordonOnEnd(ctx, rec)
+	defer stop()
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				h.observeReturnAfterRelease(t.Context(), rec)
+			}
+		}
+	})
+	cancel()
+	deadline := time.Now().Add(2 * time.Second)
+	for readDrainNode(t, h).Spec.Unschedulable {
+		if time.Now().After(deadline) {
+			t.Fatal("the node was still cordoned 2s after the run ended")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stop()
+	close(done)
+	wg.Wait()
+	if !rec.Uncordoned || rec.ReleaseReturnUnknown == "" {
+		t.Fatalf("uncordoned %t, return %q; want the uncordon and then the member's Pod read as gone",
+			rec.Uncordoned, rec.ReleaseReturnUnknown)
 	}
 }

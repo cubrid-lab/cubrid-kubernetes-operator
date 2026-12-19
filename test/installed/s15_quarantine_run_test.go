@@ -34,6 +34,7 @@ import (
 
 	databasev1alpha1 "github.com/cubrid-lab/cubrid-kubernetes-operator/api/v1alpha1"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/evidence"
+	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/faults"
 	"github.com/cubrid-lab/cubrid-kubernetes-operator/test/workload"
 )
 
@@ -422,6 +423,28 @@ func (q *s15QuarantineRun) history(id string) string {
 	return h
 }
 
+// s15ClosedPathBaseline reports whether s15 is the result of a closed-path
+// drain in which every check held: its clients' recovery is measured from
+// the uncordon, for which failover_limit stays unset until that path has
+// its own baselines, so the run is a baseline, blocked with
+// time_limit_unset, not a pass.
+func s15ClosedPathBaseline(s15 evidence.Scenario) bool {
+	return s15.Result == evidence.Blocked && strings.HasPrefix(s15.Reason, faults.ReasonTimeLimitUnset) &&
+		s15.Limits[failoverLimitName] == (faults.Limit{}).String()
+}
+
+// runS15ClosedPath runs the slave-node drain and returns its S15 result,
+// which must be the closed path's baseline.
+func runS15ClosedPath(t *testing.T, f *haFixture, cfg HAConfig) evidence.Scenario {
+	t.Helper()
+	err := f.runner.RunHA(t.Context(), cfg)
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if !s15ClosedPathBaseline(s15) {
+		t.Fatalf("S15 = %s %q (RunHA() = %v), want the closed path's baseline", s15.Result, s15.Reason, err)
+	}
+	return s15
+}
+
 // The first acknowledgement after the release, on the clients' clock: where
 // the reconnecting clients recovered.
 func (q *s15QuarantineRun) recoveredAt() time.Time {
@@ -429,21 +452,16 @@ func (q *s15QuarantineRun) recoveredAt() time.Time {
 }
 
 // When the write quarantine closes the read-write path during the
-// slave-node drain and is released after the member returns, S15 passes on
-// the closed path. The clients' clock runs ahead of the run's, so their
-// recovery is measured from the uncordon converted to their clock, not from
-// the eviction.
-func TestRunS15PassesOnTheClosedPath(t *testing.T) {
+// slave-node drain and is released after the member returns, every check of
+// the closed path holds and the run is that path's baseline: its
+// failover_limit stays unset until it has baselines of its own. The
+// clients' clock runs ahead of the run's, so their recovery is measured
+// from the uncordon converted to their clock, not from the eviction.
+func TestRunS15RecordsTheClosedPathAsABaseline(t *testing.T) {
 	cfg := testS15Config(t, FaultDrainSlaveNode)
 	f, q := newS15QuarantineFixture(t, cfg)
-	if err := f.runner.RunHA(t.Context(), cfg); err != nil {
-		t.Fatalf("RunHA() = %v", err)
-	}
-	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	s15 := runS15ClosedPath(t, f, cfg)
 	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
-	if s15.Result != evidence.Pass {
-		t.Fatalf("S15 = %s %q, want a pass on the closed path", s15.Result, s15.Reason)
-	}
 	if rec.ReadWriteClosedAt == nil || rec.SQLContinuedAt != nil || len(rec.WriteQuarantines) != 1 ||
 		rec.WriteQuarantines[0].Ended != s15QuarantineReleased || rec.WriteQuarantines[0].ReleaseTime == nil ||
 		rec.ReleasedBeforeReturn != "" || len(rec.ClientsAcknowledgedAfterClosure) != 0 ||
@@ -582,9 +600,7 @@ func TestRunS15WaitsForASeenQuarantineToCloseThePath(t *testing.T) {
 	cfg := testS15Config(t, FaultDrainSlaveNode)
 	f, q := newS15QuarantineFixture(t, cfg)
 	q.closeDelay = 20 * time.Millisecond
-	if err := f.runner.RunHA(t.Context(), cfg); err != nil {
-		t.Fatalf("RunHA() = %v", err)
-	}
+	runS15ClosedPath(t, f, cfg)
 	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
 	if rec.SQLContinuedAt == nil || rec.ReadWriteClosedAt == nil || rec.UncordonedAt == nil ||
 		!rec.ReadWriteClosedAt.Before(*rec.UncordonedAt) {
@@ -734,9 +750,7 @@ func TestRunS15JudgesTheClosedPathFromWhenTheReadWriteBrokersAreGone(t *testing.
 	cfg := testS15Config(t, FaultDrainSlaveNode)
 	f, q := newS15QuarantineFixture(t, cfg)
 	q.brokerFor, q.ackAfterClose = 20*time.Millisecond, 5*time.Millisecond
-	if err := f.runner.RunHA(t.Context(), cfg); err != nil {
-		t.Fatalf("RunHA() = %v", err)
-	}
+	runS15ClosedPath(t, f, cfg)
 	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
 	if rec.ReadWriteClosedAt == nil || rec.ReadWriteClosedAt.Before(q.closedAt.Add(q.brokerFor)) ||
 		len(rec.ClientsAcknowledgedAfterClosure) != 0 {
@@ -757,23 +771,26 @@ func TestRunS15JudgesTheClosedPathFromWhenTheReadWriteBrokersAreGone(t *testing.
 func TestRunS15DoesNotJudgeAcknowledgementsWithinTheClosureSlack(t *testing.T) {
 	for name, tc := range map[string]struct {
 		slack time.Duration
-		pass  bool
+		held  bool
 	}{
-		"within the slack":        {slack: time.Second, pass: true},
-		"without a slack, judged": {pass: false},
+		"within the slack":        {slack: time.Second, held: true},
+		"without a slack, judged": {held: false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := testS15Config(t, FaultDrainSlaveNode)
 			f, q := newS15QuarantineFixture(t, cfg)
 			s15ClosureSlack = tc.slack
 			q.ackAfterClosedProbe = true
-			if err := f.runner.RunHA(t.Context(), cfg); (err == nil) != tc.pass {
-				t.Fatalf("RunHA() = %v, want S15 passed %t", err, tc.pass)
+			err := f.runner.RunHA(t.Context(), cfg)
+			if s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode); s15ClosedPathBaseline(s15) != tc.held ||
+				!tc.held && s15.Result != evidence.Fail {
+				t.Fatalf("S15 = %s %q (RunHA() = %v), want every check held %t", s15.Result, s15.Reason, err,
+					tc.held)
 			}
 			rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
-			if judged := len(rec.ClientsAcknowledgedAfterClosure) > 0; judged == tc.pass {
+			if judged := len(rec.ClientsAcknowledgedAfterClosure) > 0; judged == tc.held {
 				t.Fatalf("acknowledged while closed %v; want it judged %t", rec.ClientsAcknowledgedAfterClosure,
-					!tc.pass)
+					!tc.held)
 			}
 		})
 	}
@@ -990,9 +1007,7 @@ func TestRunS15TriesANewConnectionWhileTheQuarantineKeepsThePathClosed(t *testin
 			f, q := newS15QuarantineFixture(t, cfg)
 			s15ClosureSlack = 30 * time.Millisecond
 			q.closeDelay = closeDelay
-			if err := f.runner.RunHA(t.Context(), cfg); err != nil {
-				t.Fatalf("RunHA() = %v", err)
-			}
+			runS15ClosedPath(t, f, cfg)
 			rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
 			closures := rec.judgedClosures()
 			if len(closures) != 1 || rec.UncordonedAt == nil {
