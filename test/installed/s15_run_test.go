@@ -75,9 +75,9 @@ type s15Cluster struct {
 	pending, pendingNode string
 }
 
-func newS15Fixture(t *testing.T, cfg HAConfig) (*haFixture, *s15Cluster) {
+func newS15Fixture(t *testing.T, cfg HAConfig, extra ...client.Object) (*haFixture, *s15Cluster) {
 	t.Helper()
-	nodes := make([]client.Object, 0, 7)
+	nodes := make([]client.Object, 0, 7+len(extra))
 	// A Broker Pod of the run on each node a variant drains, and one of
 	// another release on the same node, which the run must leave alone.
 	for i := range 2 {
@@ -94,7 +94,7 @@ func newS15Fixture(t *testing.T, cfg HAConfig) (*haFixture, *s15Cluster) {
 			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady,
 				Status: corev1.ConditionTrue}}}})
 	}
-	f := newHAFixture(t, cfg, nodes...)
+	f := newHAFixture(t, cfg, append(nodes, extra...)...)
 	s := &s15Cluster{f: f}
 	f.backgroundHistory = func(id string) string { return s.history(id) }
 	f.podRead = s.podRead
