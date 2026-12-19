@@ -182,8 +182,8 @@ empty evidence directory and its own plan-check output
 |---|---|---|
 | 1 | **Fault authority for S04 on `ae43ed43`.** The maintainer approval of 2026-12-10 covers "Power-off of the primary's worker VM (S04 `power-off`), 3 runs, workers only", on the frozen candidate only, with the Lease held and each run announced on #122 first. | #126 comment 7575024317 (plan, item 6) |
 | 2 | **A fresh signature for each run.** The 2026-12-07 decision says: "each VM power run is announced separately and needs its own signing key". The 2026-12-08 decision amends that: "**Power-off signing key:** the same key may be used, with a fresh signature for each run." So: one key may sign all three runs, but each run needs its own new signature; a signature is not reused across runs. The 2026-12-10 approval does not include a signature, which is why no power-off run has been started (#126 comments 7575024317 and 7580506307). | #126 comment 7472755874 item 2; #126 comment 7502435346 item 2 |
-| 3 | **How the signature is checked (lab repository).** Earlier runs powered VMs through `terraform-zadara-k8s/scripts/vm-power-node.py` "with the signed preflight". A draft plan on #80 records the script's environment variables `VM_POWER_ANNOUNCEMENT`, `VM_POWER_HOLDER`, `VM_POWER_SIGNING_KEY`, the signing key listed in the lab repository's `.github/vm-power-allowed-signers`, and an announcement on cubrid-lab/terraform-zadara-k8s#56 **under 6 hours old naming the worker and `stop` and `start`** (lab `docs/vm-power.md`). **[Not confirmed]**: the lab repository was not readable from here; check `docs/vm-power.md` there for the exact signature step and variable names. | #546 comment 7118139298; #80 comment 7315779549 (rows 4 and A4, marked there as a record, not verified) |
-| 4 | **The VM power announcement must be on terraform-zadara-k8s#56.** On 2026-11-24 the VM power workflow refused a stop because the announcement was elsewhere; that attempt ended `blocked` before any VM was touched. On this candidate such a refusal is an indexed `blocked` attempt and makes S04 No-Go. | #122 comment 7117883476; contract, "Every attempt is indexed" |
+| 3 | **How the signature is checked (lab repository).** The VM power commands, their signature check and the announcement rules belong to the lab repository and are not described in this public repository. Follow the lab repository's own VM power documentation for the signature step. **[Not confirmed]**: that procedure was not readable from here. | #546 comment 7118139298; #80 comment 7315779549 (rows 4 and A4, marked there as a record, not verified) |
+| 4 | **The VM power announcement must be in the place the lab repository names.** On 2026-11-24 the VM power workflow refused a stop because the announcement was elsewhere; that attempt ended `blocked` before any VM was touched. On this candidate such a refusal is an indexed `blocked` attempt and makes S04 No-Go. | #122 comment 7117883476; contract, "Every attempt is indexed" |
 | 5 | **A #122 announcement for each run, separately, before it starts**, naming the worker VM and what it touches outside the run namespace (see b.2). | #126 comments 7472755874 and 7575024317; candidate-campaign.md, "One run at a time on the lab" |
 | 6 | **Worker VMs only, never the server.** The harness blocks S04 with no VM touched when the master's node carries a control-plane, master or etcd role label or serves the `kubernetes` Service. | #126 comment 7472755874; installed-ha.md, "S04 power-off" step 1 |
 | 7 | **Master alone on its node.** S04 is blocked when another member, the workload client or the manager runs on the master's node, or when no manager Pod is known. The harness starts the workload client off the master's node itself. Earlier records say the manager runs on the server. | installed-ha.md step 1; #122 comment 7349936206 |
@@ -205,8 +205,8 @@ the lab's VM power announcement may name all three workers for one run is
 
 ### b.2 Per-run announcement on #122 (text to adapt)
 
-Post before each run, then the VM power announcement on
-terraform-zadara-k8s#56 with that run's fresh signature (prerequisites 2 to 4).
+Post before each run, then the lab's VM power announcement with that run's
+fresh signature (prerequisites 2 to 4).
 Suggested content, following the earlier S04 announcements:
 
 - Candidate `ae43ed43` qualification run `installed-ha-primary-vm-failure-power-off-runN`
@@ -267,19 +267,18 @@ with `NODE` set to the node's name. The status command must print `stopped`
 while the VM is off and `running` while it runs.
 
 ```sh
-export VM_STOP_CMD='<lab checkout>/scripts/vm-power-node.py stop'
-export VM_START_CMD='<lab checkout>/scripts/vm-power-node.py start'
-export VM_STATUS_CMD='<lab checkout>/scripts/vm-power-node.py status'
-# and the lab script's own variables, with this run's fresh signature (b.1 item 3)
+export VM_STOP_CMD='<lab VM power command> stop'
+export VM_START_CMD='<lab VM power command> start'
+export VM_STATUS_CMD='<lab VM power command> status'
+# plus whatever the lab procedure needs for this run's fresh signature (b.1 item 3)
 ```
 
-**[Not confirmed]**: the script name and the `stop`/`start`/`status`
-arguments come from the #80 draft plan, not from this repository. Check in
-the lab repository whether the script reads the node from `$NODE` or needs it
-as an argument (then write `... stop "$NODE"`, still inside the single
-quotes so the harness, not your shell, expands it), and give its absolute
-path: the harness runs the command from this clone's directory, which has no
-`scripts/vm-power-node.py`.
+**[Not confirmed]**: the command and its arguments come from the lab
+repository, not from this repository. Check there whether the command reads
+the node from `$NODE` or needs it as an argument (then write `... stop "$NODE"`,
+still inside the single quotes so the harness, not your shell, expands it),
+and give its absolute path: the harness runs the command from this clone's
+directory.
 
 **4. The run.**
 
@@ -367,7 +366,7 @@ Per run, the whole evidence directory, unchanged:
 - `S04/power-off/clients/<client>.jsonl` if the run ended before the clients
   were judged;
 - off-lab beside it: the plan, the `prepare` output, the console log, links to
-  the #122 and terraform-zadara-k8s#56 announcements, and the resident
+  the #122 announcement and the lab's VM power announcement, and the resident
   clusters' companion times (annotation set, barrier enforced, released,
   annotation removed);
 - one handoff row per **attempt**, blocked preflights included
@@ -862,21 +861,17 @@ limit counts (scenario contract, S15).
 
 ## 5. What this runbook could not confirm
 
-1. **The VM power commands.** The script `scripts/vm-power-node.py` with
-   `stop`, `start`, `status`, and its environment variables
-   `VM_POWER_ANNOUNCEMENT`, `VM_POWER_HOLDER`, `VM_POWER_SIGNING_KEY`, come
-   from a draft plan on #80 (comment 7315779549) and earlier run notes, not
-   from this repository; the lab repository (cubrid-lab/terraform-zadara-k8s)
-   could not be read from here. Not confirmed: the exact arguments, whether
-   the node is read from `$NODE`, the absolute path on the harness host, and
-   what the status command prints.
+1. **The VM power commands.** The command, its arguments and the
+   variables it reads come from the lab repository and earlier run notes
+   (#80 comment 7315779549), not from this repository, and could not be read
+   from here. Not confirmed: the exact arguments, whether the node is read
+   from `$NODE`, the absolute path on the harness host, and what the status
+   command prints.
 2. **What the "fresh signature" is mechanically.** The decisions require a
    fresh signature for each power-off run with the same key allowed
    (#126 comments 7472755874 and 7502435346). How a signature is made and
-   checked (key in `.github/vm-power-allowed-signers`, announcement on
-   terraform-zadara-k8s#56 under 6 hours old naming the worker and `stop`
-   and `start`) is recorded only in the #80 draft and must be checked in the
-   lab repository's `docs/vm-power.md`.
+   checked is defined by the lab repository's VM power documentation and
+   must be checked there.
 3. **Naming the worker in advance.** Whether one VM power announcement may
    name all three workers. If it can name only one and the run's master is
    elsewhere, the attempt ends blocked and, being indexed, makes S04 No-Go.
