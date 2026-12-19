@@ -527,7 +527,7 @@ func (b *StateBundle) store(list StateList, items []stateItem, room int64, sourc
 			return
 		}
 		rel := b.rel(b.checkpoint().Name + "/" + fileName(list.Source) + ".json")
-		written, err := b.redactor.writeObjects(b.dir, rel, append(clean, '\n'))
+		written, err := b.redactor.writeObjects(b.dir, rel, append(clean, '\n'), room)
 		if err != nil {
 			b.setProblem(err)
 			source.Status, source.Reason = LogUnavailable, "the file could not be written: "+
@@ -589,9 +589,7 @@ func (b *StateBundle) encode(items []stateItem, room int64) ([]json.RawMessage, 
 		if err != nil {
 			break
 		}
-		// Redacted a string at a time, so that the object stays JSON and the
-		// file holds the bytes counted here (#254).
-		clean, ok := b.redactor.redactJSON(data)
+		clean, ok := b.redactObject(data)
 		if !ok {
 			break
 		}
@@ -602,6 +600,18 @@ func (b *StateBundle) encode(items []stateItem, room int64) ([]json.RawMessage, 
 	}
 	slices.Reverse(lines)
 	return lines, len(lines)
+}
+
+// redactObject redacts one JSON object of a file a string at a time, so that
+// it stays JSON and the file holds the bytes counted for it (#254), and as
+// raw text where a registered value remains, as the redaction of the file
+// does: that may make it longer. ok is false when data is not JSON.
+func (b *StateBundle) redactObject(data []byte) (clean []byte, ok bool) {
+	clean, ok = b.redactor.redactJSON(data)
+	if ok && b.redactor.holdsSecret(clean) {
+		clean = b.redactor.Redact(clean)
+	}
+	return clean, ok
 }
 
 // lost returns the objects of a source an earlier checkpoint saw that are not
@@ -815,7 +825,7 @@ func (b *StateBundle) writeObservations() {
 		if err != nil {
 			continue
 		}
-		clean, ok := b.redactor.redactJSON(data)
+		clean, ok := b.redactObject(data)
 		if !ok {
 			continue
 		}

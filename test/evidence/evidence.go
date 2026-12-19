@@ -406,8 +406,9 @@ func (s Summary) Checkpoint(dir string, r *Redactor, lane string, at time.Time) 
 // leaves a summary.json no newer than junit.xml. When junit.xml cannot be
 // stored, as when its redaction would leave it undecodable, summary.json is
 // still written with the verdict and the error says why junit.xml is
-// missing; a junit.xml of an earlier write then no longer matches it, which
-// ReadRun reports.
+// missing. A junit.xml of an earlier write is then removed, as its
+// diagnostics may be older than those of summary.json, so that ReadRun
+// reports the report missing; an error to remove it is returned too.
 func (s Summary) Write(dir string, r *Redactor) error {
 	out := s
 	out.SchemaVersion = SchemaVersion
@@ -441,6 +442,11 @@ func (s Summary) Write(dir string, r *Redactor) error {
 		reportErr = r.WriteFile(dir, "junit.xml", append([]byte(xml.Header), append(report, '\n')...))
 	} else {
 		reportErr = err
+	}
+	if reportErr != nil {
+		if err := os.Remove(filepath.Join(dir, "junit.xml")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			reportErr = errors.Join(reportErr, fmt.Errorf("could not remove the junit.xml of an earlier write: %w", err))
+		}
 	}
 	data, err := json.MarshalIndent(out.versioned(), "", "  ")
 	if err != nil {
@@ -616,16 +622,18 @@ const credentialFieldKey = `(?i)((?:password|passwd|token|secret[_-]?access[_-]?
 
 // multilinePatterns are the quoted forms of fieldPatterns, and the quoted
 // password of CREATE USER and ALTER USER, over line breaks up to the closing
-// quote. A string of a JSON or XML document is redacted on its own, and its
-// line breaks are no longer the escape \n of the serialized file; so a
-// complete quoted credential that runs over a line break inside one string
-// is removed whole (redactValue). The raw text of a log is not redacted
-// with these.
+// quote, and curl -u user:password in a command that a backslash continues
+// on the next line, as a shell script writes it. A string of a JSON or XML
+// document is redacted on its own, and its line breaks are no longer the
+// escape \n of the serialized file; so a complete quoted credential that runs
+// over a line break inside one string is removed whole (redactValue). The
+// raw text of a log is not redacted with these.
 var multilinePatterns = []*regexp.Regexp{
 	regexp.MustCompile(credentialFieldKey + `")(?:\\.|[^"\\])+(")`),
 	regexp.MustCompile(credentialFieldKey + `')(?:''|[^'])+(')`),
 	regexp.MustCompile(`(?i)(\bpassword\s+')(?:''|[^'])+(')`),
 	regexp.MustCompile(`(?i)(\bpassword\s+")(?:""|[^"])+(")`),
+	regexp.MustCompile(`(\bcurl\b(?:\\\r?\n|[^\n])*?\s(?:-u|--user)(?:=|\s+)[^\s:]+:)()\S+`),
 }
 
 // Redactor removes credentials from text: the values it was given, and text
@@ -724,14 +732,7 @@ func (r *Redactor) Leaks(dir string) ([]string, error) {
 
 // Redact returns data with credentials replaced by "[REDACTED]".
 func (r *Redactor) Redact(data []byte) []byte {
-	text := string(data)
-	if r != nil {
-		r.mu.Lock()
-		for _, s := range r.secrets {
-			text = strings.ReplaceAll(text, s, redacted)
-		}
-		r.mu.Unlock()
-	}
+	text := r.removeSecrets(string(data))
 	text = pemPattern.ReplaceAllString(text, redacted)
 	text = pemEndPattern.ReplaceAllString(text, redacted)
 	text = jwtPattern.ReplaceAllString(text, redacted)
@@ -752,6 +753,19 @@ func (r *Redactor) Redact(data []byte) []byte {
 	text = accessKeyPattern.ReplaceAllString(text, redacted)
 	text = urlUserPattern.ReplaceAllString(text, "${1}"+redacted+"@")
 	return []byte(text)
+}
+
+// removeSecrets replaces the values registered with Add.
+func (r *Redactor) removeSecrets(text string) string {
+	if r == nil {
+		return text
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.secrets {
+		text = strings.ReplaceAll(text, s, redacted)
+	}
+	return text
 }
 
 // credentialMember is the name of a JSON member whose value is a credential,
@@ -863,7 +877,22 @@ func (s structuredText) follows(next structuredText) bool {
 
 func (s structuredText) blank() bool { return strings.TrimSpace(s.text) == "" }
 
-func (s structuredText) header() bool { return keyHeader.MatchString(strings.TrimSpace(s.text)) }
+// header reports whether s holds header lines of an encrypted private key,
+// which come between its begin marker and its body: at least one header
+// line, and besides them only blank lines and lines of base64, as the start
+// of the body after them.
+func (s structuredText) header() bool {
+	found := false
+	for line := range strings.Lines(s.text) {
+		switch line = strings.TrimSpace(line); {
+		case keyHeader.MatchString(line):
+			found = true
+		case line != "" && !keyMaterial.MatchString(line):
+			return false
+		}
+	}
+	return found
+}
 
 // prefixEnds reports whether text ends with the start of a credential: whole
 // when a credential pattern that reaches the end of text would take the
@@ -879,17 +908,26 @@ func (r *Redactor) prefixEnds(text string) (whole, userURL bool) {
 }
 
 // redactValue is Redact for a string of a JSON or XML document, which also
-// removes a complete quoted credential over its line breaks
-// (multilinePatterns).
+// removes a complete credential over its line breaks (multilinePatterns).
+// Those patterns take the value first, after the registered values only: a
+// line-bounded pattern of Redact would end the value of its first line at a
+// quote that the value escapes, and leave a quote that ends the match of a
+// multiline pattern there.
 func (r *Redactor) redactValue(text string) string {
-	clean := string(r.Redact([]byte(text)))
-	if !strings.ContainsAny(clean, "\r\n") {
-		return clean
+	if !strings.ContainsAny(text, "\r\n") {
+		return string(r.Redact([]byte(text)))
 	}
+	text = redactLines(r.removeSecrets(text))
+	return redactLines(string(r.Redact([]byte(text))))
+}
+
+// redactLines removes a credential that runs over line breaks
+// (multilinePatterns).
+func redactLines(text string) string {
 	for _, p := range multilinePatterns {
-		clean = p.ReplaceAllString(clean, "${1}"+redacted+"${2}")
+		text = p.ReplaceAllString(text, "${1}"+redacted+"${2}")
 	}
-	return clean
+	return text
 }
 
 func (s structuredText) keyPart(lenient bool) bool {
@@ -988,6 +1026,10 @@ func opensKey(t string) bool {
 // sibling strings (redactSiblings).
 func markKeys(texts []structuredText) []bool {
 	whole := make([]bool, len(texts))
+	var (
+		ends    map[int]int // the last string of each container
+		nextEnd []int       // the next string with an end marker
+	)
 	for i := 0; i < len(texts); i++ {
 		s, t := texts[i], texts[i].text
 		if end := pemEndMarker.FindStringIndex(t); !whole[i] && end != nil &&
@@ -999,12 +1041,17 @@ func markKeys(texts []structuredText) []bool {
 			continue
 		}
 		// Every string up to the end marker of the key, in the same scope, is
-		// a part of it.
-		end := i + 1
-		for end < len(texts) && texts[end].in(s.scope) && !pemEndMarker.MatchString(texts[end].text) {
-			end++
+		// a part of it. The strings of a scope come one after another, so its
+		// end marker is the next one up to the last string of the scope.
+		if nextEnd == nil {
+			ends, nextEnd = recordEnds(texts), endMarkers(texts)
 		}
-		if end == len(texts) || !texts[end].in(s.scope) {
+		last := len(texts) - 1
+		if s.scope >= 0 {
+			last = ends[s.scope]
+		}
+		end := nextEnd[i+1]
+		if end > last {
 			// The end marker was cut off.
 			begins := pemBeginMarker.FindAllStringIndex(t, -1)
 			markKeyRun(texts, whole, i, 1, strings.TrimSpace(t[begins[len(begins)-1][1]:]) == "")
@@ -1017,6 +1064,21 @@ func markKeys(texts []structuredText) []bool {
 		i = end - 1
 	}
 	return whole
+}
+
+// endMarkers returns for each index of texts, and for len(texts), the index
+// of the first string from there on that holds the end marker of a private
+// key, or len(texts).
+func endMarkers(texts []structuredText) []int {
+	next := make([]int, len(texts)+1)
+	next[len(texts)] = len(texts)
+	for i := len(texts) - 1; i >= 0; i-- {
+		next[i] = next[i+1]
+		if pemEndMarker.MatchString(texts[i].text) {
+			next[i] = i
+		}
+	}
+	return next
 }
 
 // markKeyRun marks the siblings of the marker texts[i], in the direction of
@@ -1265,13 +1327,14 @@ func scanJSONScalar(data []byte, i int, member bool) jsonString {
 
 // xmlTokens reads the tokens of an XML document as written, with a directive
 // redacted a quoted value at a time. Text that a CDATA section splits is
-// merged into one text, and so is text that a comment or a processing
-// instruction splits when a credential runs over that boundary: the merged
-// text takes the place of the first part, and the comment or the
-// instruction stays after it. ok is false when data is not XML.
+// merged into one text, and so is text that comments or processing
+// instructions split when a credential runs over a boundary between its
+// parts (joinRun): the merged text takes the place of the first part, and
+// the comments and the instructions stay after it. ok is false when data is
+// not XML.
 func (r *Redactor) xmlTokens(data []byte) (tokens []xml.Token, ok bool) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
-	last := -1 // the last text, with nothing but comments and instructions after it
+	var run textRun
 	for {
 		token, err := dec.RawToken()
 		if errors.Is(err, io.EOF) {
@@ -1283,34 +1346,71 @@ func (r *Redactor) xmlTokens(data []byte) (tokens []xml.Token, ok bool) {
 		token = xml.CopyToken(token)
 		switch t := token.(type) {
 		case xml.CharData:
-			if last >= 0 {
-				prev := tokens[last].(xml.CharData)
-				// A CDATA section is a token of its own, beside the text
-				// around it.
-				if last == len(tokens)-1 || r.runsOver(prev, t) {
-					tokens[last] = append(prev, t...)
-					continue
-				}
-			}
-			last = len(tokens)
+			r.addText(&tokens, &run, t)
+			continue
 		case xml.Comment, xml.ProcInst:
 		case xml.Directive:
 			// A DOCTYPE may declare an entity whose text is a credential.
 			token = xml.Directive(r.redactDirective(t))
-			last = -1
+			run = textRun{}
 		default:
-			last = -1
+			run = textRun{}
 		}
+		run.adjacent = false
 		tokens = append(tokens, token)
 	}
-	return tokens, true
+	return slices.DeleteFunc(tokens, func(t xml.Token) bool { return t == nil }), true
 }
 
-// runsOver reports whether a credential runs from the text a into the text b
-// that follows it: the redaction of the two together is not that of each.
-func (r *Redactor) runsOver(a, b []byte) bool {
-	joined := r.Redact(append(slices.Clip(a), b...))
-	return !bytes.Equal(joined, append(r.Redact(a), r.Redact(b)...))
+// textRun is the text of an element that only comments and processing
+// instructions split: the index of each part among the tokens, the
+// redaction of each part on its own, and whether the last token read is
+// its last part.
+type textRun struct {
+	at       []int
+	clean    []string
+	adjacent bool
+}
+
+// addText adds the text t to run: to its last part when a CDATA section
+// splits them, as it is a token of its own beside the text around it, or as
+// a part of its own; and merges the parts when a credential runs over them
+// (joinRun).
+func (r *Redactor) addText(tokens *[]xml.Token, run *textRun, t xml.CharData) {
+	if n := len(run.at); run.adjacent && n > 0 {
+		k := run.at[n-1]
+		(*tokens)[k] = append((*tokens)[k].(xml.CharData), t...)
+		run.clean[n-1] = r.redactValue(string((*tokens)[k].(xml.CharData)))
+	} else {
+		*tokens = append(*tokens, t)
+		run.at = append(run.at, len(*tokens)-1)
+		run.clean = append(run.clean, r.redactValue(string(t)))
+	}
+	run.adjacent = true
+	r.joinRun(*tokens, run)
+}
+
+// joinRun merges the parts of run into its first part when a credential runs
+// over the comments or the instructions between them: the redaction of the
+// parts together is not that of each. The tokens of the other parts are set
+// to nil.
+func (r *Redactor) joinRun(tokens []xml.Token, run *textRun) {
+	if len(run.at) < 2 {
+		return
+	}
+	var joined strings.Builder
+	for _, k := range run.at {
+		joined.Write(tokens[k].(xml.CharData))
+	}
+	clean := r.redactValue(joined.String())
+	if clean == strings.Join(run.clean, "") {
+		return
+	}
+	for _, k := range run.at[1:] {
+		tokens[k] = nil
+	}
+	tokens[run.at[0]] = xml.CharData(joined.String())
+	run.at, run.clean = run.at[:1], []string{clean}
 }
 
 // xmlTexts lists the values of XML tokens that redactSiblings redacts: each
@@ -1451,14 +1551,22 @@ var quotedValue = regexp.MustCompile(`"[^"]*"|'[^']*'`)
 // redactDirective redacts the text of a directive, such as a DOCTYPE, a quoted
 // value at a time and each text between them on its own, so that a pattern
 // that runs to a space, as that of curl -u user:password does, cannot take
-// the quote, the bracket or the > that close an entity declaration.
+// the quote, the bracket or the > that close an entity declaration. The
+// quoted values are siblings (redactSiblings): a private key whose markers
+// and body are the values of separate entities is removed whole.
 func (r *Redactor) redactDirective(d []byte) []byte {
+	found := quotedValue.FindAllIndex(d, -1)
+	texts := make([]structuredText, len(found))
+	for i, m := range found {
+		texts[i] = structuredText{text: string(d[m[0]+1 : m[1]-1]), scope: -1, record: -1}
+	}
+	values := r.redactSiblings(texts)
 	out := make([]byte, 0, len(d))
 	last := 0
-	for _, m := range quotedValue.FindAllIndex(d, -1) {
+	for i, m := range found {
 		out = append(out, r.Redact(d[last:m[0]])...)
 		out = append(out, d[m[0]])
-		out = append(out, r.Redact(d[m[0]+1:m[1]-1])...)
+		out = append(out, values[i]...)
 		out = append(out, d[m[1]-1])
 		last = m[1]
 	}
@@ -1496,7 +1604,11 @@ func (r *Redactor) redactFile(rel string, data []byte) ([]byte, error) {
 	case ".jsonl":
 		clean, ok = r.redactJSONLines(data)
 	case ".xml":
-		clean, ok = r.redactXML(data)
+		// Text that is not one document, such as two root elements, is
+		// redacted as raw text, as invalid JSON is.
+		if validXML(data) {
+			clean, ok = r.redactXML(data)
+		}
 	}
 	switch {
 	case !ok:
@@ -1527,9 +1639,9 @@ func validStructured(rel string, data []byte) bool {
 
 // validXML reports whether data is a well-formed XML document: one root
 // element, and outside it nothing but space, comments, processing
-// instructions and directives.
+// instructions and directives, after one UTF-8 byte order mark at the start.
 func validXML(data []byte) bool {
-	dec := xml.NewDecoder(bytes.NewReader(data))
+	dec := xml.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte(byteOrderMark))))
 	depth, roots := 0, 0
 	for {
 		token, err := dec.Token()
@@ -1554,6 +1666,9 @@ func validXML(data []byte) bool {
 		}
 	}
 }
+
+// byteOrderMark is the UTF-8 byte order mark that may start an XML document.
+const byteOrderMark = "\uFEFF"
 
 // holdsSecret reports whether data holds a value registered with Add, raw or
 // in one of its encodings, as a structured redaction may keep one in a place
@@ -1591,7 +1706,9 @@ func (r *Redactor) WriteFile(dir, rel string, data []byte) error {
 // when only the raw redaction removes a value, and that breaks the document,
 // as a value that is the body of an escape such as u003c does, nothing is
 // written and an error says why, so that the caller counts nothing stored.
-func (r *Redactor) writeObjects(dir, rel string, data []byte) (int64, error) {
+// Nor is anything written when the redaction makes the file longer than
+// limit, the room its objects were selected for.
+func (r *Redactor) writeObjects(dir, rel string, data []byte, limit int64) (int64, error) {
 	var clean []byte
 	ok := json.Valid(data)
 	if ok {
@@ -1605,6 +1722,9 @@ func (r *Redactor) writeObjects(dir, rel string, data []byte) (int64, error) {
 	}
 	if !json.Valid(clean) {
 		return 0, errors.New("the redacted snapshot is not valid JSON")
+	}
+	if int64(len(clean)) > limit {
+		return 0, fmt.Errorf("the redacted snapshot holds %d bytes, more than its bound of %d", len(clean), limit)
 	}
 	if err := writeFile(dir, rel, clean); err != nil {
 		return 0, err

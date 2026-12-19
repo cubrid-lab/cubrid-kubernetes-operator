@@ -821,14 +821,22 @@ func TestWriteFileKeepsTheOtherMembersOfAnObjectAfterACredentialPrefix(t *testin
 // Proc-Type and DEK-Info headers of an encrypted key and over a blank string.
 // The strings outside the key stay, and the document still decodes.
 func TestWriteFileRedactsEveryLineOfAKeyBetweenItsMarkers(t *testing.T) {
-	const verdict = "a verdict of fail"
+	const (
+		verdict  = "a verdict of fail"
+		rsaBegin = "-----BEGIN RSA PRIVATE KEY-----"
+		headers  = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF"
+	)
 	layouts := map[string][]string{
 		"a key whose lines carry a timestamp or an indent": {verdict, "-----BEGIN PRIVATE KEY-----",
 			"2026-12-19T10:00:00Z SYNTHETICPREFIXEDKEYLINE1", "    SYNTHETICPREFIXEDKEYLINE2",
 			"I1219 10:00:00.000 key.go:1] SYNTHETICPREFIXEDKEYLINE3", testKeyEnd, verdict},
-		"an encrypted key whose end marker was cut off": {verdict, "-----BEGIN RSA PRIVATE KEY-----",
+		"an encrypted key whose end marker was cut off": {verdict, rsaBegin,
 			"Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF", "",
 			"SYNTHETICENCRYPTEDKEYBODY1", verdict},
+		"an encrypted key whose two header lines are one string": {verdict, rsaBegin, headers,
+			"SYNTHETICENCRYPTEDKEYBODY2", verdict},
+		"an encrypted key whose header lines and body start are one string": {verdict, rsaBegin,
+			headers + "\n\nSYNTHETICHEADEDKEYBODY3", "SYNTHETICENCRYPTEDKEYBODY4", verdict},
 		"a key body separated from its end marker by a blank string": {verdict,
 			"SYNTHETICBLANKSEPARATEDKEYBODY1", "", testKeyEnd, verdict},
 	}
@@ -1134,15 +1142,21 @@ func TestWriteFileNeverStoresAnXMLDocumentWithoutItsRoot(t *testing.T) {
 }
 
 // writeObjects reports the size of what it stored: nothing when the file
-// could not be stored, as when its path is a directory.
+// could not be stored, as when its path is a directory, or when its
+// redaction makes it longer than the room its objects were selected for.
 func TestWriteObjectsCountsNothingWhenTheWriteFails(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, testJSONFile), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	n, err := NewRedactor().writeObjects(dir, testJSONFile, []byte(`{"a":"b"}`+"\n"))
+	n, err := NewRedactor().writeObjects(dir, testJSONFile, []byte(`{"a":"b"}`+"\n"), 1<<20)
 	if err == nil || n != 0 {
 		t.Errorf("writeObjects = %d, %v, want 0 and an error", n, err)
+	}
+	data := []byte(`{"a":"\u003c\u003c"}` + "\n")
+	n, err = NewRedactor(`\u003c`).writeObjects(dir, "y.json", data, int64(len(data)))
+	if _, statErr := os.Stat(filepath.Join(dir, "y.json")); err == nil || n != 0 || !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("writeObjects = %d, %v, and stored a file longer than its room: %v", n, err, statErr)
 	}
 }
 
@@ -1199,11 +1213,16 @@ func TestWriteFileKeepsTheNumbersAndLiteralsBesideAKeyMarker(t *testing.T) {
 
 // A quoted password that runs over a line break inside one string, as a SQL
 // statement a diagnostic quotes may, is removed whole up to its closing
-// quote. The raw redaction of a log is not changed.
+// quote, also when it escapes a quote before the line break; and so is the
+// password of a curl command that a backslash continues on the next line.
+// The raw redaction of a log is not changed.
 func TestWriteFileRedactsAMultilineQuotedPasswordInAString(t *testing.T) {
 	for name, reason := range map[string]string{
 		"a CREATE USER statement": "CREATE USER app PASSWORD 'synthetic-first\nsynthetic-tail'",
 		"a quoted field":          "password: \"synthetic-first\nsynthetic-tail\" was refused",
+		"a quoted field with an escaped quote": "password: \"synthetic-first\\\"synthetic-middle\nsynthetic-tail\" " +
+			"was refused",
+		"a curl command continued on the next line": "curl -sf \\\n    -u admin:synthetic-continued-pass http://x",
 	} {
 		t.Run(name, func(t *testing.T) {
 			doc, err := json.Marshal(map[string]string{"reason": reason, "fact": slaveRowCount})
@@ -1223,16 +1242,26 @@ func TestWriteFileRedactsAMultilineQuotedPasswordInAString(t *testing.T) {
 	}
 }
 
-// A credential whose value a comment or a processing instruction splits is
-// one text, as the element holds it: the parts are redacted together, and
-// the comment or the instruction stays in the document.
+// A credential whose value comments or processing instructions split is one
+// text, as the element holds it: the parts are redacted together, also when
+// the split comes after the first line of a quoted password or between the
+// words of a curl command, and the comments and the instructions stay in
+// the document.
 func TestWriteFileRedactsACredentialSplitByACommentOrAnInstruction(t *testing.T) {
-	for name, markup := range map[string]string{"a comment": "<!--boundary-->", "an instruction": "<?pi boundary?>"} {
+	for name, c := range map[string]struct{ reason, markup string }{
+		"a comment":      {`curl -u admin:synthetic<!--boundary-->-credential-tail -sf`, "<!--boundary-->"},
+		"an instruction": {`curl -u admin:synthetic<?pi boundary?>-credential-tail -sf`, "<?pi boundary?>"},
+		"a comment after the first line of a password": {
+			`password: "synthetic-first` + "\n" + `synthetic<!--split-->-credential-tail" was refused`, "<!--split-->"},
+		"an instruction after the first line of a password": {
+			`password: "synthetic-first` + "\n" + `synthetic<?pi split?>-credential-tail" was refused`, "<?pi split?>"},
+		"two comments in a curl command": {
+			`curl <!--a--> -u admin<!--split-->:synthetic-credential-tail -sf`, "<!--split-->"},
+	} {
 		t.Run(name, func(t *testing.T) {
-			in := `<run><reason>curl -u admin:synthetic` + markup + `-credential-tail -sf</reason>` +
-				`<fact>` + slaveRowCount + `</fact></run>`
+			in := `<run><reason>` + c.reason + `</reason><fact>` + slaveRowCount + `</fact></run>`
 			data := writeRedacted(t, NewRedactor(), testXMLFile, in)
-			if strings.Contains(data, "credential-tail") || !strings.Contains(data, markup) {
+			if strings.Contains(data, "credential-tail") || !strings.Contains(data, c.markup) {
 				t.Errorf("x.xml keeps a part of the password or lost the markup:\n%s", data)
 			}
 			var got struct {
@@ -1289,11 +1318,140 @@ func TestWriteFileRedactsAKeyBodyInACommentOrAnInstruction(t *testing.T) {
 func TestSummaryWritesItsJSONWhenTheJUnitReportFails(t *testing.T) {
 	dir := t.TempDir()
 	s := Summary{Scenarios: []Scenario{{ID: s01ID, Result: Fail, Reason: slaveRowCount}}}
+	// A report of an earlier write would hold the diagnostics of that write.
+	if err := s.Write(dir, NewRedactor()); err != nil {
+		t.Fatal(err)
+	}
+	s.Scenarios[0].Reason = "the slave did not answer"
 	err := s.Write(dir, NewRedactor("testsuite"))
 	if err == nil {
 		t.Fatal("Write stored a JUnit report whose element names were redacted")
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, "summary.json")); statErr != nil {
 		t.Errorf("summary.json was not written after the JUnit report failed: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "junit.xml")); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("the JUnit report of the earlier write is kept beside the newer summary.json: %v", statErr)
+	}
+}
+
+// A private key whose markers and body a DOCTYPE declares as the values of
+// separate entities is redacted as one key: the body between the markers is
+// removed, and the declarations stay.
+func TestWriteFileRedactsAKeySplitOverEntityValues(t *testing.T) {
+	in := `<!DOCTYPE run [<!ENTITY a "` + testKeyBegin + `"><!ENTITY b "SYNTHETICENTITYKEYBODY">` +
+		`<!ENTITY c "` + testKeyEnd + `">]><run><fact>` + slaveRowCount + `</fact></run>`
+	data := writeRedacted(t, NewRedactor(), testXMLFile, in)
+	if strings.Contains(data, "SYNTHETIC") || !strings.Contains(data, `<!ENTITY b "`) {
+		t.Errorf("x.xml keeps the key body or lost the entity declaration:\n%s", data)
+	}
+	var got struct {
+		Fact string `xml:"fact"`
+	}
+	if err := xml.Unmarshal([]byte(data), &got); err != nil || got.Fact != slaveRowCount {
+		t.Errorf("x.xml lost the fact after the key: %v\n%s", err, data)
+	}
+}
+
+// An .xml file that is not one document, as two root elements are not, is
+// redacted as raw text, where a private key whose end marker was cut off
+// takes the rest of the text.
+func TestWriteFileRedactsAnXMLTextWithTwoRootsAsRawText(t *testing.T) {
+	in := `<a>` + testKeyBegin + `</a><b>diagnostic SYNTHETICKEYTAIL</b>`
+	if data := writeRedacted(t, NewRedactor(), testXMLFile, in); strings.Contains(data, "SYNTHETIC") {
+		t.Errorf("x.xml keeps the key after its begin marker:\n%s", data)
+	}
+}
+
+// A UTF-8 byte order mark before the root element is a part of a valid XML
+// document: such a file keeps the structured redaction, and is never stored
+// without its root element.
+func TestWriteFileKeepsAnXMLDocumentWithAByteOrderMark(t *testing.T) {
+	const bom = "\uFEFF"
+	if !validStructured(testXMLFile, []byte(bom+"<a/>")) {
+		t.Error("an XML document after a byte order mark is not valid")
+	}
+	if validStructured(testXMLFile, []byte(bom+bom+"<a/>")) {
+		t.Error("a second byte order mark, text outside the root, is valid")
+	}
+	dir := t.TempDir()
+	if err := NewRedactor("<r></r>").WriteFile(dir, testXMLFile, []byte(bom+"<r></r>")); err == nil {
+		data, _ := os.ReadFile(filepath.Join(dir, testXMLFile))
+		t.Errorf("WriteFile stored x.xml without its root element: %q", data)
+	}
+	in := bom + `<run><reason>curl -u admin:synthetic-bom-pass</reason><fact>` + slaveRowCount + `</fact></run>`
+	data := writeRedacted(t, NewRedactor(), testXMLFile, in)
+	var got struct {
+		Fact string `xml:"fact"`
+	}
+	if err := xml.Unmarshal([]byte(data), &got); err != nil || got.Fact != slaveRowCount ||
+		strings.Contains(data, "synthetic") {
+		t.Errorf("x.xml keeps the password or lost the fact: %v\n%s", err, data)
+	}
+}
+
+// markKeys finds the end of each key once: many begin markers whose end was
+// cut off take time in proportion to their number, not to its square.
+func TestMarkKeysTakesLinearTimeForManyUnterminatedKeys(t *testing.T) {
+	const n = 30000
+	texts := make([]structuredText, n)
+	for i := range texts {
+		texts[i] = structuredText{text: testKeyBegin, path: []int{1}, scope: 1, record: 1}
+	}
+	start := time.Now()
+	markKeys(texts)
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("markKeys took %v for %d begin markers", took, n)
+	}
+}
+
+// When the raw redaction of a registered value lengthens the objects of a
+// snapshot, as "[REDACTED]" for each escape \u003c does, the objects are
+// selected by their final size: the file stays within the size bound of its
+// source, and the index counts the bytes it holds.
+func TestSnapshotStaysWithinItsSizeBoundAfterTheRawRedaction(t *testing.T) {
+	dir := t.TempDir()
+	f := newFakeState()
+	event := func(name, message, at string) string {
+		return `{"metadata":{"name":"` + name + `","uid":"` + name + `"},"reason":"SQLRowMismatch",` +
+			`"message":"` + message + `","lastTimestamp":"2026-11-06T09:0` + at + `:00Z",` +
+			`"involvedObject":{"kind":"Pod","name":"ha-1"}}`
+	}
+	// The newer Event, which the snapshot takes first, fits; the older one
+	// fits beside it only before the raw redaction lengthens it.
+	f.lists[StateEvents] = testStateList(event("lt", strings.Repeat("<", 300), "1"),
+		event("small", "row count 3 < 4", "2"))
+	limits := DefaultStateLimits()
+	limits.SourceBytes = 3000
+	b := NewStateBundle(dir, testLogScenario, NewRedactor(`\u003c`), f, testStatePlan(), limits,
+		NewLogBudget(1<<30, time.Hour), testStateSince)
+	b.Checkpoint(t.Context(), LogsAfterVerdict)
+	requireStoredWithin(t, dir, b, limits.SourceBytes)
+	if source := stateSource(t, readStateIndex(t, dir), LogsAfterVerdict, StateEvents); source.Stored != 1 ||
+		source.Status != LogTruncated {
+		t.Errorf("the Events source = %+v, want the newer Event stored and the source truncated", source)
+	}
+}
+
+// requireStoredWithin checks that each file the checkpoint of b names holds
+// no more than limit bytes, and that b counts the bytes they hold.
+func requireStoredWithin(t *testing.T, dir string, b *StateBundle, limit int64) {
+	t.Helper()
+	var stored int64
+	for _, s := range b.checkpoint().Sources {
+		if s.File == "" {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(dir, s.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() > limit {
+			t.Errorf("the %s file holds %d bytes, more than its bound of %d", s.Source, info.Size(), limit)
+		}
+		stored += info.Size()
+	}
+	if stored != b.stored {
+		t.Errorf("the index accounts %d bytes, the files hold %d", b.stored, stored)
 	}
 }
