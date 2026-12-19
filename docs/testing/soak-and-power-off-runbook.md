@@ -531,6 +531,18 @@ second time would make a different run ID:
 echo "$RUN_ID"    # must print the same run ID as the first terminal
 ```
 
+Before starting anything, check on that host that the `timeout` command
+(GNU coreutils) is available. Step 3 limits each of its `kubectl` reads with
+it; without it every read fails, the loop finds no start signal, and the
+soak ends blocked for missing start readings (criterion 10) even if the
+harness starts:
+
+```bash
+command -v timeout >/dev/null && timeout 5 true && echo "timeout is available" || echo "timeout is missing: do not start the soak on this host"
+```
+
+If it reports `missing`, install coreutils or use another host before step 1.
+
 **1. Start the sampler first**, in its own terminal, outside `make test-lab`
 (it is read-only and takes no Lease):
 

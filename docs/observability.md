@@ -734,8 +734,27 @@ refused, and a release with every write path to it isolated restores no
 writes. The administrator does not choose that member: CUBRID's heartbeat
 does, and the administrator only verifies and reviews it.
 
-Before setting the annotation, check and record each item in your change
-record. Stop at the first item you cannot confirm; the quarantine stays in
+First remove any release annotation already on the cluster, and confirm
+that the quarantine is still in force. A release that the controller refused
+leaves its annotation in place, and the controller accepts it on a later
+observation that sees exactly one active master while its token is still
+current, even after you stop at an item below. An empty annotation releases
+nothing:
+
+```sh
+NS="<namespace>"
+kubectl -n "$NS" annotate cubridcluster <name> database.cubrid.io/release-write-quarantine-
+kubectl -n "$NS" get cubridcluster <name> -o jsonpath='[{.metadata.annotations.database\.cubrid\.io/release-write-quarantine}] {.status.writeQuarantine.generationID} {.status.writeQuarantine.revision}{"\n"}'
+```
+
+The output must start with `[]` (no annotation) and name the generation and
+revision of a quarantine in force. If no quarantine is in force, the earlier
+annotation may have been accepted before you removed it: read
+`status.lastWriteQuarantineRelease`, record it, and do not continue with
+this checklist.
+
+Then check and record each item in your change record. Stop at the first
+item you cannot confirm; with no annotation set, the quarantine stays in
 force while you investigate.
 
 - [ ] The quarantine you are reviewing: its reason, `startTime`,
@@ -753,9 +772,13 @@ force while you investigate.
       the member's node is confirmed powered off, or an enforced isolation
       blocks every write
       path to that member's server, including clients, Brokers and open
-      sessions on its side of a partition. Failed connection attempts from
+      sessions on its side of a partition, and also keeps CUBRID from making
+      that member its active master. Failed connection attempts from
       your side are not such evidence: they cannot rule out clients or
-      sessions that still reach the member.
+      sessions that still reach the member. Isolation that blocks clients
+      but leaves the member able to become master is not enough, because
+      the release token does not name the master you reviewed (see below);
+      if you cannot confirm that, power the node off.
 - [ ] Every member's volume and logs are kept: no PersistentVolumeClaim is
       deleted and no member is rebuilt before the data check below.
 - [ ] The data on every member was compared as described below for a change
@@ -805,22 +828,48 @@ The Operator kept the write path closed with `WriteQuarantinedMasterChanged`
   ([#702](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/702)).
   Releasing in this state is a decision to accept that loss.
 
+The release token is not bound to the master you reviewed. The controller
+releases against whichever member is the only active master in the
+observation that accepts the annotation, and exempts every other recorded
+member. When CUBRID moves the active master from one recorded member to
+another without a Pod or member change, as in a quarantine for several
+active masters, the revision and the token stay the same
+(`reviseQuarantine`, `internal/controller/quarantine.go`), so a release can
+exempt the member you reviewed as master while another member you fenced
+becomes master. Powering off the other recorded members rules this out;
+the steps below only narrow the window and record the outcome.
+
 Then set the quarantine's current `status.writeQuarantine.releaseToken` as an
-annotation, only while its generation and revision are the ones you reviewed:
+annotation, only while its generation and revision are the ones you reviewed
+and the cluster's status still names the master you reviewed:
 
 ```sh
 NS="<namespace>"
 REVIEWED="<generationID> <revision>"   # the values recorded in the first checklist item
-set -- $(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.writeQuarantine.generationID} {.status.writeQuarantine.revision} {.status.writeQuarantine.releaseToken}')
-if [ "$#" -eq 3 ] && [ "$1 $2" = "$REVIEWED" ]; then
+REVIEWED_MASTER="<member>"             # the active master recorded in the second checklist item
+set -- $(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.writeQuarantine.generationID} {.status.writeQuarantine.revision} {.status.writeQuarantine.releaseToken} {.status.currentPrimary}')
+if [ "$#" -eq 4 ] && [ "$1 $2" = "$REVIEWED" ] && [ "$4" = "$REVIEWED_MASTER" ]; then
   kubectl -n "$NS" annotate cubridcluster <name> database.cubrid.io/release-write-quarantine="$3" --overwrite
 else
-  echo "The quarantine is not the reviewed generation and revision ($REVIEWED); review its members again" >&2
+  echo "The quarantine is not the reviewed generation and revision ($REVIEWED), or the master is not $REVIEWED_MASTER; review again" >&2
 fi
 ```
 
 If the members change between that read and the annotation, the controller
-ignores the annotation, because its token is no longer the current one.
+ignores the annotation, because its token is no longer the current one. A
+change of master between recorded members is not caught that way, so after
+the release check that `status.lastWriteQuarantineRelease.observedMaster`
+is the member you reviewed:
+
+```sh
+kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.lastWriteQuarantineRelease.releaseToken} {.status.lastWriteQuarantineRelease.observedMaster} {.status.lastWriteQuarantineRelease.exemptMembers}{"\n"}'
+```
+
+If it names another member, the release was accepted against a master you
+did not review, and the member you reviewed as master is exempt without
+having been fenced. Record it in the change record, keep every member's
+volume and logs, and report it in the issue tracker; this procedure has no
+step that puts the released quarantine back.
 
 A member whose former Pod's end the kubelet confirmed (a record in
 `status.memberTerminations`) is spared a quarantine for 90 seconds, and a
