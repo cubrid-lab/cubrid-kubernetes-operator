@@ -1247,7 +1247,8 @@ func (rec *s15Record) recoveryFromUncordon() bool {
 // release, and after a release seen after the uncordon whether the member
 // had returned (observeReturnAfterRelease), whichever step of the run reads
 // it. It reports whether the status was read; a failed read is counted,
-// with its error.
+// with its error. now is when the read was requested, as quarantineSeenAt
+// takes it.
 func (h *haRun) observeQuarantine(ctx context.Context, rec *s15Record, now time.Time) bool {
 	cluster := &databasev1alpha1.CubridCluster{}
 	if err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: haClusterName}, cluster); err != nil {
@@ -1256,7 +1257,7 @@ func (h *haRun) observeQuarantine(ctx context.Context, rec *s15Record, now time.
 		return false
 	}
 	rec.quarantineUnread = false
-	rec.quarantineSeen(cluster.Status.WriteQuarantine, now)
+	rec.quarantineSeenAt(cluster.Status.WriteQuarantine, now, time.Now().UTC())
 	rec.releaseSeen(cluster.Status.LastWriteQuarantineRelease)
 	h.observeReturnAfterRelease(ctx, rec)
 	return true
@@ -1342,6 +1343,17 @@ func (h *haRun) observeReturnAfterRelease(ctx context.Context, rec *s15Record) {
 // the last read showed none. Every quarantine and change of reason is kept
 // in WriteQuarantines.
 func (rec *s15Record) quarantineSeen(q *databasev1alpha1.WriteQuarantine, now time.Time) {
+	rec.quarantineSeenAt(q, now, now)
+}
+
+// quarantineSeenAt is quarantineSeen for a read requested at now and
+// answered at answered. The read shows the status at some moment between
+// the two: a quarantine it shows was in force no earlier than the request,
+// so it is timed from now, and a quarantine it no longer shows (released,
+// or replaced by another generation) ended no later than the answer, so
+// that end is timed from answered. A quarantine released while the answer
+// was on its way then never seems in force later than it was.
+func (rec *s15Record) quarantineSeenAt(q *databasev1alpha1.WriteQuarantine, now, answered time.Time) {
 	var open *s15Quarantine
 	if n := len(rec.WriteQuarantines); n > 0 && rec.WriteQuarantines[n-1].Until == nil {
 		open = &rec.WriteQuarantines[n-1]
@@ -1359,7 +1371,7 @@ func (rec *s15Record) quarantineSeen(q *databasev1alpha1.WriteQuarantine, now ti
 		if open != nil {
 			switch {
 			case open.GenerationID != q.GenerationID:
-				open.Until, open.Ended = &now, s15QuarantineReplaced
+				open.Until, open.Ended = &answered, s15QuarantineReplaced
 			case open.Reason != string(q.Reason):
 				open.Until, open.Ended = &now, s15QuarantineReasonChanged
 			default:
@@ -1376,8 +1388,8 @@ func (rec *s15Record) quarantineSeen(q *databasev1alpha1.WriteQuarantine, now ti
 	case q != nil:
 		open.LastSeen = now
 	case open != nil:
-		open.Until, open.Ended = &now, s15QuarantineReleased
-		rec.WriteQuarantineReleasedAt = &now
+		open.Until, open.Ended = &answered, s15QuarantineReleased
+		rec.WriteQuarantineReleasedAt = &answered
 		// The member's return is checked again for this release.
 		rec.returnedAfterRelease = false
 		rec.note("write_quarantine_released", "")
@@ -1817,13 +1829,14 @@ func (h *haRun) waitRejoin(ctx context.Context, rec *s15Record) error {
 
 func (h *haRun) rejoined(ctx context.Context, rec *s15Record) (bool, string, error) {
 	cluster := &databasev1alpha1.CubridCluster{}
+	requested := time.Now().UTC()
 	if err := h.Client.Get(ctx, client.ObjectKey{Namespace: h.cfg.Namespace, Name: haClusterName}, cluster); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, "", fmt.Errorf("read the HA cluster after the drain: %w", err)
 		}
 		return false, "the cluster" + unread + err.Error(), nil
 	}
-	rec.quarantineSeen(cluster.Status.WriteQuarantine, time.Now().UTC())
+	rec.quarantineSeenAt(cluster.Status.WriteQuarantine, requested, time.Now().UTC())
 	rec.releaseSeen(cluster.Status.LastWriteQuarantineRelease)
 	h.observeReturnAfterRelease(ctx, rec)
 	members, unmet, err := h.memberIdentities(ctx, cluster)

@@ -471,13 +471,22 @@ type s15Lab struct {
 	// refuse answers every member eviction after the first with the budget's
 	// refusal; allowAll lets a second member go, as a missing budget would.
 	refuse bool
-	// patch, when set, plays the API server for a node patch.
+	// patch, when set, plays the API server for a node patch, and get for a
+	// read.
 	patch func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,
 		opts ...client.PatchOption) error
+	get func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+		opts ...client.GetOption) error
 }
 
 func (l *s15Lab) hooks() interceptor.Funcs {
-	return interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object,
+	return interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+		obj client.Object, opts ...client.GetOption) error {
+		if l.get != nil {
+			return l.get(ctx, c, key, obj, opts...)
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}, Patch: func(ctx context.Context, c client.WithWatch, obj client.Object,
 		patch client.Patch, opts ...client.PatchOption) error {
 		if l.patch != nil {
 			return l.patch(ctx, c, obj, patch, opts...)
@@ -1112,5 +1121,67 @@ func TestS15ObservePendingKeepsTheReplacementLastRead(t *testing.T) {
 		if rec.ReplacementUID != string(uid) {
 			t.Fatalf("replacement UID = %q, want %q", rec.ReplacementUID, uid)
 		}
+	}
+}
+
+// A read of the cluster's status shows it at some moment between the
+// request and the answer. A quarantine it shows was in force no earlier than
+// the request, so it is timed from the request; a release it shows came no
+// later than the answer, so it is timed from the answer. Otherwise a
+// quarantine released while the answer was on its way would seem in force
+// later than it was, and a write acknowledged after the release would be
+// judged as acknowledged while the path was closed.
+func TestS15TimesAQuarantineReadFromTheRequestAndAReleaseFromTheAnswer(t *testing.T) {
+	var requested, answered time.Time
+	lab := &s15Lab{get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+		opts ...client.GetOption) error {
+		if _, ok := obj.(*databasev1alpha1.CubridCluster); !ok {
+			return c.Get(ctx, key, obj, opts...)
+		}
+		requested = time.Now().UTC()
+		time.Sleep(5 * time.Millisecond)
+		err := c.Get(ctx, key, obj, opts...)
+		time.Sleep(5 * time.Millisecond)
+		answered = time.Now().UTC()
+		return err
+	}}
+	h := newS15Run(t, lab)
+	ctx := t.Context()
+	cluster := &databasev1alpha1.CubridCluster{ObjectMeta: metav1.ObjectMeta{Namespace: h.cfg.Namespace,
+		Name: haClusterName}}
+	if err := h.Client.Create(ctx, cluster); err != nil {
+		t.Fatal(err)
+	}
+	show := func(q *databasev1alpha1.WriteQuarantine) {
+		t.Helper()
+		if err := h.Client.Get(ctx, client.ObjectKeyFromObject(cluster), cluster); err != nil {
+			t.Fatal(err)
+		}
+		cluster.Status.WriteQuarantine = q
+		if err := h.Client.Update(ctx, cluster); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unverified := &databasev1alpha1.WriteQuarantine{GenerationID: "g1",
+		Reason:  databasev1alpha1.WriteQuarantinedMemberUnverified,
+		Members: []databasev1alpha1.WriteQuarantineMember{{Name: testDrainTarget}}}
+	for name, read := range map[string]func(rec *s15Record){
+		"while drained":   func(rec *s15Record) { h.observeQuarantine(ctx, rec, time.Now().UTC()) },
+		"while rejoining": func(rec *s15Record) { _, _, _ = h.rejoined(ctx, rec) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := s15DrainRecord()
+			show(unverified)
+			read(rec)
+			if len(rec.WriteQuarantines) != 1 || rec.WriteQuarantines[0].LastSeen.After(requested) {
+				t.Fatalf("quarantines = %+v, want one last seen no later than the request at %s",
+					rec.WriteQuarantines, requested)
+			}
+			show(nil)
+			read(rec)
+			if until := rec.WriteQuarantines[0].Until; until == nil || until.Before(answered) {
+				t.Fatalf("released at %v, want no earlier than the answer at %s", until, answered)
+			}
+		})
 	}
 }
