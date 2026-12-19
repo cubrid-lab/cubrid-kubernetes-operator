@@ -1025,8 +1025,10 @@ select the same runs.
    - for `drain-slave-node` only, the read-write path closed by the write
      quarantine meets this expectation instead. The Pending replacement
      cannot answer, so the Operator names the member unverified and closes
-     `-rw` (ADR-0005 section 8, #1220). The run records the first quarantine
-     the cluster's status shows (`writeQuarantinedAt`,
+     `-rw` (ADR-0005 section 8, #1220). From the accepted eviction of the
+     member until the clients stop, also while the drain is confirmed, after
+     the uncordon and during the stable period, the run records the first
+     quarantine the cluster's status shows (`writeQuarantinedAt`,
      `writeQuarantineReason`), every quarantine generation and change of its
      reason with when it started, the last read that still showed it
      (`lastSeen`), when `-rw` was first seen without an endpoint during it

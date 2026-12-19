@@ -755,6 +755,10 @@ func (f nodeDrain) Confirm(ctx context.Context) (bool, error) {
 		// Not asked again: an answer such as 403 does not pass by itself.
 		return false, fmt.Errorf("the member's eviction was answered %d: %s", last.Code, last.Message)
 	}
+	if last != nil && last.Outcome == evictionEvicted {
+		// The quarantine is recorded from the accepted eviction on.
+		h.observeQuarantine(ctx, rec, time.Now().UTC())
+	}
 	if last == nil || last.Outcome != evictionEvicted {
 		if gone, err := f.evictTarget(ctx); err != nil || !gone {
 			return false, err
@@ -1100,11 +1104,11 @@ func (h *haRun) whileDrained(ctx context.Context, rec *s15Record) (bool, error) 
 			"ready; ADR-0012 allows one")
 	}
 	now := time.Now().UTC()
+	quarantineRead := h.observeQuarantine(ctx, rec, now)
 	if err := h.observePending(ctx, rec, now); err != nil || rec.PendingAt == nil {
 		return false, err
 	}
 	h.observeDegraded(ctx, rec, now)
-	quarantineRead := h.observeQuarantine(ctx, rec, now)
 	rolesKnown, err := h.observeSurvivors(ctx, rec, now)
 	if err != nil {
 		return false, err
@@ -2090,15 +2094,26 @@ func (h *haRun) runS15(ctx context.Context) (result evidence.Scenario) {
 // rejoined, stops and reads them, applies the data rules and judges S15.
 func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.Scenario, clients **clientAnswers,
 	end func(evidence.Result, string, ...any) evidence.Scenario) evidence.Scenario {
-	select {
-	case <-ctx.Done():
-		return end(evidence.Blocked, "the run ended during the stable period: %v", ctx.Err())
-	case <-time.After(h.cfg.StablePeriod + 2*time.Second):
+	// The quarantine and the endpoints are still recorded during the stable
+	// period, until the clients stopped.
+	stable := time.After(h.cfg.StablePeriod + 2*time.Second)
+	for waiting := true; waiting; {
+		h.observeEndpoints(ctx, rec)
+		h.observeQuarantine(ctx, rec, time.Now().UTC())
+		select {
+		case <-ctx.Done():
+			return end(evidence.Blocked, "the run ended during the stable period: %v", ctx.Err())
+		case <-stable:
+			waiting = false
+		case <-time.After(h.cfg.Poll):
+		}
 	}
 	if err := h.stopBackgroundClients(ctx, append(slices.Clone(s15Clients), s15OpenClient)); err != nil {
 		return end(evidence.Fail, "stop the clients: %v", err)
 	}
 	rec.ClientsStopped = true
+	h.observeEndpoints(ctx, rec)
+	h.observeQuarantine(ctx, rec, time.Now().UTC())
 	evicted := rec.firstTargetEviction()
 	if evicted == nil {
 		return end(evidence.Blocked, "member %s was gone before the run evicted it", rec.TargetPod.Pod)

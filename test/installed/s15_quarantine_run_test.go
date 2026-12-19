@@ -282,7 +282,7 @@ func s15History(id string, answers []s15Answer) (string, []workload.Row) {
 
 // history is what client id recorded on its own clock: acknowledged writes
 // before the quarantine; for the reconnecting clients refused ones while it
-// held and acknowledged ones from 5 ms after its release; for s15open,
+// held and acknowledged ones every 20 ms from 5 ms after its release; for s15open,
 // whose connection the quarantine ended, one refused write when it
 // started, or, with openAckWhileClosed, one acknowledged 5 ms after the
 // uncordon instead.
@@ -304,7 +304,7 @@ func (q *s15QuarantineRun) history(id string) string {
 		answers = append(answers, s15Answer{clock(q.closedAt, time.Millisecond), workload.Failed},
 			s15Answer{clock(q.closedAt, 2*time.Millisecond), workload.Failed})
 		for i := range 20 {
-			answers = append(answers, s15Answer{clock(q.releasedAt, time.Duration(5+2*i)*time.Millisecond),
+			answers = append(answers, s15Answer{clock(q.releasedAt, time.Duration(5+20*i)*time.Millisecond),
 				workload.Acknowledged})
 		}
 	case q.openAckWhileClosed:
@@ -536,5 +536,66 @@ func TestRunS15BlocksWhenTheQuarantineCannotBeReadWhileDrained(t *testing.T) {
 		rec.QuarantineReadFailures == 0 {
 		t.Fatalf("S15 = %s %q, quarantine read failures %d; want blocked on the unread quarantine", s15.Result,
 			s15.Reason, rec.QuarantineReadFailures)
+	}
+}
+
+// The write quarantine is recorded from the accepted eviction until the
+// clients stop, so a quarantine with another reason than the unverified
+// member fails the run also when it is in force only while the drain is
+// confirmed or during the stable period after the rejoin.
+func TestRunS15RecordsTheQuarantineFromTheEvictionUntilTheClientsStop(t *testing.T) {
+	other := func(gen string) *databasev1alpha1.WriteQuarantine {
+		return &databasev1alpha1.WriteQuarantine{GenerationID: gen, Revision: 1,
+			Reason: databasev1alpha1.WriteQuarantinedMultipleMasters, StartTime: metav1.Now()}
+	}
+	for name, setup := range map[string]func(*haFixture, *s15QuarantineRun, *HAConfig){
+		"while the drain is confirmed": func(f *haFixture, q *s15QuarantineRun, _ *HAConfig) {
+			f.evicted = func(ctx context.Context, c client.Client, obj client.Object) error {
+				first := len(q.s.evicted) == 0
+				pod := &corev1.Pod{}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), pod); err != nil {
+					return err
+				}
+				if err := q.evict(ctx, c, obj); err != nil {
+					return err
+				}
+				switch {
+				case first && pod.Labels[componentLabel] == memberComponent:
+					// Another quarantine than the member's, until the Broker goes.
+					return q.setQuarantine(ctx, c, other("g0"), nil)
+				case pod.Labels[componentLabel] == brokerComponent:
+					return q.setQuarantine(ctx, c, &databasev1alpha1.WriteQuarantine{GenerationID: "g1",
+						Reason: databasev1alpha1.WriteQuarantinedMemberUnverified, StartTime: metav1.Now(),
+						Revision: 1, Members: []databasev1alpha1.WriteQuarantineMember{{Name: testMemberHA0}}}, nil)
+				}
+				return nil
+			}
+		},
+		"during the stable period": func(_ *haFixture, q *s15QuarantineRun, cfg *HAConfig) {
+			cfg.StablePeriod = 300 * time.Millisecond
+			q.onRelease = func(ctx context.Context, c client.WithWatch) error {
+				if err := q.release(ctx, c); err != nil {
+					return err
+				}
+				time.AfterFunc(50*time.Millisecond, func() { _ = q.setQuarantine(ctx, c, other("g2"), nil) })
+				time.AfterFunc(150*time.Millisecond, func() { _ = q.setQuarantine(ctx, c, nil, nil) })
+				return nil
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testS15Config(t, FaultDrainSlaveNode)
+			f, q := newS15QuarantineFixture(t, cfg)
+			setup(f, q, &cfg)
+			if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+				t.Fatal("RunHA() = nil, want S15 failed")
+			}
+			s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+			if s15.Result != evidence.Fail ||
+				!strings.Contains(s15.Reason, string(databasev1alpha1.WriteQuarantinedMultipleMasters)) {
+				t.Fatalf("S15 = %s %q, want a fail naming the quarantine with reason %s", s15.Result, s15.Reason,
+					databasev1alpha1.WriteQuarantinedMultipleMasters)
+			}
+		})
 	}
 }
