@@ -1144,17 +1144,12 @@ func scanJSONScalar(data []byte, i int, member bool) jsonString {
 	return s
 }
 
-// redactXML redacts an XML document a text or an attribute value at a time,
-// for the reason redactJSON does (redactSiblings), and encodes it again. An
-// attribute named like a credential is replaced whole, unless it declares a
-// namespace prefix; the text of a comment or a processing instruction is
-// redacted as raw text, and a directive a quoted value at a time
-// (redactDirective). Text that a CDATA section splits is one text, as the
-// element holds it. ok is false when data is not XML; the caller then redacts
-// it as raw text.
-func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
+// xmlTokens reads the tokens of an XML document as written, with the text of
+// a comment or a processing instruction redacted as raw text and a directive
+// a quoted value at a time. Text that a CDATA section splits is merged into
+// one text. ok is false when data is not XML.
+func (r *Redactor) xmlTokens(data []byte) (tokens []xml.Token, ok bool) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
-	var tokens []xml.Token
 	for {
 		token, err := dec.RawToken()
 		if errors.Is(err, io.EOF) {
@@ -1183,6 +1178,22 @@ func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
 			token = t
 		}
 		tokens = append(tokens, token)
+	}
+	return tokens, true
+}
+
+// redactXML redacts an XML document a text or an attribute value at a time,
+// for the reason redactJSON does (redactSiblings), and encodes it again. An
+// attribute named like a credential is replaced whole, unless it declares a
+// namespace prefix; the text of a comment or a processing instruction is
+// redacted as raw text, and a directive a quoted value at a time
+// (redactDirective). Text that a CDATA section splits is one text, as the
+// element holds it. ok is false when data is not XML; the caller then redacts
+// it as raw text.
+func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
+	tokens, ok := r.xmlTokens(data)
+	if !ok {
+		return nil, false
 	}
 	var (
 		texts []structuredText

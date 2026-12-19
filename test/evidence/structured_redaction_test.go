@@ -53,6 +53,13 @@ var structuredCredentialCases = map[string]structuredCredentialCase{
 		secret:     "SYNTHETICKEYWHOLEBODY8"},
 }
 
+// testKeyEnd ends a private key that a test splits, and testJSONFile is the
+// name of a JSON evidence file a test writes.
+const (
+	testKeyEnd   = "-----END PRIVATE KEY-----"
+	testJSONFile = "x.json"
+)
+
 func forEachStructuredCredential(t *testing.T, run func(t *testing.T, c structuredCredentialCase, r *Redactor)) {
 	for name, c := range structuredCredentialCases {
 		for _, registered := range []bool{false, true} {
@@ -321,10 +328,10 @@ func TestWriteFileRedactsCredentialMembersOfJSON(t *testing.T) {
 	dir := t.TempDir()
 	in := `{"password":"synthetic-member-10","dbPassword":12345678,"token":{"note":"password=synthetic-member-11"},` +
 		`"passwordFile":"/etc/x","secret":"","list":["Bearer synthetic-member-12"]}` + "\n"
-	if err := NewRedactor().WriteFile(dir, "x.json", []byte(in)); err != nil {
+	if err := NewRedactor().WriteFile(dir, testJSONFile, []byte(in)); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "x.json"))
+	data, err := os.ReadFile(filepath.Join(dir, testJSONFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +355,7 @@ const splitSecret = "SYNTHETICSPLITKEYLINE1"
 // splitKeyLines is a synthetic private key laid out one line per string or
 // element, as a structured log or a list of lines may hold it.
 var splitKeyLines = []string{"-----BEGIN PRIVATE KEY-----", "SYNTHETICSPLITKEYLINE1aaaaaaaaaaaaaaaaaaaa",
-	"SYNTHETICSPLITKEYLINE2bbbbbbbbbbbbbbbbbbbb", "SYNTHETICSPLITKEYLINE3", "-----END PRIVATE KEY-----"}
+	"SYNTHETICSPLITKEYLINE2bbbbbbbbbbbbbbbbbbbb", "SYNTHETICSPLITKEYLINE3", testKeyEnd}
 
 // A private key split over sibling strings or elements loses every line
 // between its markers, also when one marker was cut off, as the redaction of
@@ -383,10 +390,10 @@ func TestWriteFileRedactsACredentialSplitOverSiblingStrings(t *testing.T) {
 			in := `{"result":"` + verdict + `","lines":` + string(lineJSON) + `,"objects":[` +
 				strings.Join(objects, ",") + `],"fact":"` + fact + `"}` + "\n"
 			dir := t.TempDir()
-			if err := NewRedactor().WriteFile(dir, "x.json", []byte(in)); err != nil {
+			if err := NewRedactor().WriteFile(dir, testJSONFile, []byte(in)); err != nil {
 				t.Fatal(err)
 			}
-			data, err := os.ReadFile(filepath.Join(dir, "x.json"))
+			data, err := os.ReadFile(filepath.Join(dir, testJSONFile))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -816,12 +823,12 @@ func TestWriteFileRedactsEveryLineOfAKeyBetweenItsMarkers(t *testing.T) {
 	layouts := map[string][]string{
 		"a key whose lines carry a timestamp or an indent": {verdict, "-----BEGIN PRIVATE KEY-----",
 			"2026-12-19T10:00:00Z SYNTHETICPREFIXEDKEYLINE1", "    SYNTHETICPREFIXEDKEYLINE2",
-			"I1219 10:00:00.000 key.go:1] SYNTHETICPREFIXEDKEYLINE3", "-----END PRIVATE KEY-----", verdict},
+			"I1219 10:00:00.000 key.go:1] SYNTHETICPREFIXEDKEYLINE3", testKeyEnd, verdict},
 		"an encrypted key whose end marker was cut off": {verdict, "-----BEGIN RSA PRIVATE KEY-----",
 			"Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF", "",
 			"SYNTHETICENCRYPTEDKEYBODY1", verdict},
 		"a key body separated from its end marker by a blank string": {verdict,
-			"SYNTHETICBLANKSEPARATEDKEYBODY1", "", "-----END PRIVATE KEY-----", verdict},
+			"SYNTHETICBLANKSEPARATEDKEYBODY1", "", testKeyEnd, verdict},
 	}
 	for name, lines := range layouts {
 		t.Run(name+" in JSON", func(t *testing.T) {
@@ -829,7 +836,7 @@ func TestWriteFileRedactsEveryLineOfAKeyBetweenItsMarkers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			data := writeRedacted(t, NewRedactor(), "x.json", string(doc)+"\n")
+			data := writeRedacted(t, NewRedactor(), testJSONFile, string(doc)+"\n")
 			var got struct {
 				Lines []string `json:"lines"`
 			}
@@ -874,8 +881,8 @@ func TestWriteFileRedactsEveryLineOfAKeyBetweenItsMarkers(t *testing.T) {
 func TestWriteFileRedactsAURLPasswordInTheNextString(t *testing.T) {
 	const secret = "synthetic-url-password"
 	for rel, in := range map[string]string{
-		"x.json": `["https://user:","` + secret + `@db-host:8443","row count 3"]`,
-		"x.xml":  `<run><line>https://user:</line><line>` + secret + `@db-host:8443</line></run>`,
+		testJSONFile: `["https://user:","` + secret + `@db-host:8443","row count 3"]`,
+		"x.xml":      `<run><line>https://user:</line><line>` + secret + `@db-host:8443</line></run>`,
 	} {
 		data := writeRedacted(t, NewRedactor(), rel, in)
 		if strings.Contains(data, secret) {
@@ -889,7 +896,7 @@ func TestWriteFileRedactsAURLPasswordInTheNextString(t *testing.T) {
 // the string "[REDACTED]", and the diagnostic after it stays.
 func TestWriteFileRedactsANumberThatContinuesACredential(t *testing.T) {
 	const secret = "918273645"
-	data := writeRedacted(t, NewRedactor(), "x.json", `["curl -u admin:",`+secret+`,"row mismatch"]`)
+	data := writeRedacted(t, NewRedactor(), testJSONFile, `["curl -u admin:",`+secret+`,"row mismatch"]`)
 	var got []any
 	if err := json.Unmarshal([]byte(data), &got); err != nil {
 		t.Fatalf("x.json does not decode: %v\n%s", err, data)
@@ -979,8 +986,8 @@ func TestWriteFileNeverRestoresARemovedValueWhenARegisteredValueRemains(t *testi
 func TestWriteFileNeverStoresInvalidJSONThatWasValid(t *testing.T) {
 	r := NewRedactor("u003c")
 	for rel, in := range map[string]string{
-		"x.json":  `{"reason":"row count 3 \u003c 4"}` + "\n",
-		"x.jsonl": `{"reason":"healthy"}` + "\n" + `{"reason":"row count 3 \u003c 4"}` + "\n",
+		testJSONFile: `{"reason":"row count 3 \u003c 4"}` + "\n",
+		"x.jsonl":    `{"reason":"healthy"}` + "\n" + `{"reason":"row count 3 \u003c 4"}` + "\n",
 	} {
 		dir := t.TempDir()
 		err := r.WriteFile(dir, rel, []byte(in))
@@ -1006,8 +1013,8 @@ func TestWriteFileNeverStoresInvalidJSONThatWasValid(t *testing.T) {
 func TestWriteFileRedactsSeveralValuesOfOneFileOrLineAsRawText(t *testing.T) {
 	const values = `"-----BEGIN PRIVATE KEY-----" "SYNTHETIC TWO VALUES"`
 	for rel, in := range map[string]string{
-		"x.json":  values + "\n",
-		"x.jsonl": `"healthy"` + "\n" + values + "\n",
+		testJSONFile: values + "\n",
+		"x.jsonl":    `"healthy"` + "\n" + values + "\n",
 	} {
 		data := writeRedacted(t, NewRedactor(), rel, in)
 		if strings.Contains(data, "SYNTHETIC") {
