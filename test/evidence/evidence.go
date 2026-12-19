@@ -1145,6 +1145,17 @@ func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
 	var out bytes.Buffer
 	enc := xml.NewEncoder(&out)
 	for _, token := range tokens {
+		switch t := token.(type) {
+		case xml.StartElement:
+			t.Name = rawName(t.Name)
+			for i := range t.Attr {
+				t.Attr[i].Name = rawName(t.Attr[i].Name)
+			}
+			token = t
+		case xml.EndElement:
+			t.Name = rawName(t.Name)
+			token = t
+		}
 		if err := enc.EncodeToken(token); err != nil {
 			return nil, false
 		}
@@ -1153,6 +1164,18 @@ func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
 		return nil, false
 	}
 	return out.Bytes(), true
+}
+
+// rawName is a name as the document wrote it, prefix and all. RawToken
+// leaves a namespace prefix, such as p of p:report or xmlns of xmlns:p, in
+// Space, which the encoder would take for a namespace URI and bind anew; as
+// one local name the prefix and its declaration are written back unchanged,
+// so every element and attribute keeps its namespace.
+func rawName(name xml.Name) xml.Name {
+	if name.Space == "" {
+		return name
+	}
+	return xml.Name{Local: name.Space + ":" + name.Local}
 }
 
 // redactFile redacts the content of the file rel. A .json, .jsonl or .xml file

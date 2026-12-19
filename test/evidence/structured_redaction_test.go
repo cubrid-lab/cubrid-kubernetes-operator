@@ -1,10 +1,14 @@
 package evidence
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -637,5 +641,47 @@ func TestWriteFileRedactsAKeyBodyAfterABlankSibling(t *testing.T) {
 	}
 	if len(got) != 4 || got[1] != "" || got[3] != "a verdict" {
 		t.Errorf("the blank string or the verdict changed: %q", got)
+	}
+}
+
+// An XML document that binds a namespace prefix keeps the namespace of each
+// element and attribute when it is redacted: the root, its child, a child in
+// the default namespace and a prefixed attribute decode with the same
+// expanded names as before (#254).
+func TestWriteFileKeepsTheNamespacesOfXML(t *testing.T) {
+	in := `<p:report xmlns:p="urn:evidence" xmlns="urn:default">` +
+		`<case p:id="c1"/><p:fact>` + slaveRowCount + `</p:fact></p:report>`
+	names := func(data []byte) []string {
+		t.Helper()
+		var got []string
+		dec := xml.NewDecoder(bytes.NewReader(data))
+		for {
+			token, err := dec.Token()
+			if errors.Is(err, io.EOF) {
+				return got
+			}
+			if err != nil {
+				t.Fatalf("%v\n%s", err, data)
+			}
+			if start, ok := token.(xml.StartElement); ok {
+				got = append(got, start.Name.Space+" "+start.Name.Local)
+				for _, a := range start.Attr {
+					if a.Name.Space != "xmlns" && a.Name.Local != "xmlns" {
+						got = append(got, "@"+a.Name.Space+" "+a.Name.Local+"="+a.Value)
+					}
+				}
+			}
+		}
+	}
+	dir := t.TempDir()
+	if err := NewRedactor().WriteFile(dir, "x.xml", []byte(in)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "x.xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := names(data), names([]byte(in)); !slices.Equal(got, want) {
+		t.Errorf("x.xml decodes to %q, want %q:\n%s", got, want, data)
 	}
 }
