@@ -1534,3 +1534,33 @@ func TestKeySpansFindsTheKeysThatRedactRemoves(t *testing.T) {
 		}
 	}
 }
+
+// A private key that a JSON Lines log writes one line to a record, in one
+// field of each, is followed over the records in that field: the key body is
+// removed, whole or with a marker cut off, and the other fields of those
+// records and the records around the key stay.
+func TestWriteFileRedactsAKeySplitOverJSONLRecords(t *testing.T) {
+	const ts = `"ts":"2026-11-06T09:00:00Z"`
+	records := func(messages ...string) string {
+		var out strings.Builder
+		for _, m := range messages {
+			out.WriteString(`{"level":"info",` + ts + `,"msg":"` + m + `"}` + "\n")
+		}
+		return out.String()
+	}
+	const line1, line2, last = "SYNTHETICJSONLKEYLINE1aaaaaaaaaaaa", "SYNTHETICJSONLKEYLINE2bbbbbbbbbbbb", "SYNTHlast"
+	for name, key := range map[string][]string{
+		"a whole key":                          {testKeyBegin, line1, line2, last, testKeyEnd},
+		"a key whose end marker was cut off":   {testKeyBegin, line1, line2},
+		"a key whose begin marker was cut off": {line1, line2, last, testKeyEnd},
+	} {
+		t.Run(name, func(t *testing.T) {
+			messages := slices.Concat([]string{"starting"}, key, []string{slaveRowCount})
+			data := writeRedacted(t, NewRedactor(), testJSONLFile, records(messages...))
+			if strings.Contains(data, "SYNTH") || !strings.Contains(data, `"msg":"starting"`) ||
+				!strings.Contains(data, slaveRowCount) || strings.Count(data, `"level":"info",`+ts) != len(messages) {
+				t.Errorf("x.jsonl keeps a part of the key or changed another field or record:\n%s", data)
+			}
+		})
+	}
+}

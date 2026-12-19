@@ -832,6 +832,9 @@ const redactionProbe = "Zq7redactionprobe7qZ"
 // text reaches the next text, past the attributes of the element of that
 // text, and the text of a comment or a processing instruction reaches only
 // the next of those (reaches). All of them may be parts of a private key.
+//
+// A private key whose marker a record of a JSON Lines text cuts off is
+// followed over the records in its own field (keyRecords.follow).
 type structuredText struct {
 	text     string
 	path     []int
@@ -841,6 +844,9 @@ type structuredText struct {
 	inObject bool
 	scalar   bool
 	kind     valueKind
+	// line is the line, from 1, of a JSON Lines text that holds the string,
+	// and 0 in any other document (keyRecords.follow).
+	line int
 }
 
 // valueKind is what a structuredText of an XML document is: text, an
@@ -979,7 +985,9 @@ func nextValue(texts []structuredText, i int, ends map[int]int) int {
 //   - every string between the markers of a private key laid out over sibling
 //     strings, whatever it holds, as a log prefix or a timestamp;
 //   - the siblings of a marker whose other marker was cut off, while they are
-//     base64, the header of an encrypted key or blank;
+//     base64, the header of an encrypted key or blank, and in a JSON Lines
+//     text the strings of the same field of the records around it that
+//     continue the key (keyRecords.follow);
 //   - the string that follows one that ends with the start of a credential,
 //     such as "curl -u user:", "Bearer " or a JDBC URL up to its password,
 //     in the same record or as the same field of the next record (nextValue,
@@ -1040,13 +1048,16 @@ func markKeys(texts []structuredText) []bool {
 	var (
 		ends    map[int]int // the last string of each container
 		nextEnd []int       // the next string with an end marker
+		records keyRecords  // the strings of each field of each JSON Lines record
 	)
 	for i := 0; i < len(texts); i++ {
 		s, t := texts[i], texts[i].text
 		if end := pemEndMarker.FindStringIndex(t); !whole[i] && end != nil &&
 			!pemBeginMarker.MatchString(t[:end[0]]) {
 			// The end of a key whose begin is not in this string.
-			markKeyRun(texts, whole, i, -1, strings.TrimSpace(t[:end[0]]) == "")
+			lenient := strings.TrimSpace(t[:end[0]]) == ""
+			markKeyRun(texts, whole, i, -1, lenient)
+			records = records.follow(texts, whole, i, -1, lenient)
 		}
 		if !opensKey(t) {
 			continue
@@ -1066,6 +1077,7 @@ func markKeys(texts []structuredText) []bool {
 			// The end marker was cut off.
 			begins := pemBeginMarker.FindAllStringIndex(t, -1)
 			markKeyRun(texts, whole, i, 1, strings.TrimSpace(t[begins[len(begins)-1][1]:]) == "")
+			records = records.follow(texts, whole, i, 1, false)
 			continue
 		}
 		for j := i + 1; j <= end; j++ {
@@ -1075,6 +1087,67 @@ func markKeys(texts []structuredText) []bool {
 		i = end - 1
 	}
 	return whole
+}
+
+// keyRecords maps the line of a JSON Lines text and a field to the index of
+// the first string of that field on that line.
+type keyRecords map[keyRecord]int
+
+type keyRecord struct {
+	line  int
+	field string
+}
+
+// follow marks the strings that continue the private key whose marker is
+// texts[i] in the records of a JSON Lines text after it (step 1) or before it
+// (step -1), as a log that writes a key one line to a record holds them: the
+// string of the same field in each next record, while it is base64 at least
+// minKeyChunk long or the header of an encrypted key, and a shorter one of
+// base64 as the last line of the key, next to its end marker (lenient, for
+// the record beside the end marker; going forward, the record before a
+// string with an end marker). A blank string is passed over. Nothing else
+// of those records is marked, and the records of other fields are not
+// searched: records keeps the string of each field of each line, built on
+// the first call, so each call takes time in proportion to the records it
+// marks. It returns records.
+func (records keyRecords) follow(texts []structuredText, whole []bool, i, step int, lenient bool) keyRecords {
+	s := texts[i]
+	if s.line == 0 {
+		return records
+	}
+	if records == nil {
+		records = keyRecords{}
+		for k, t := range slices.Backward(texts) {
+			records[keyRecord{t.line, t.field}] = k
+		}
+	}
+	next := func(line int) (int, bool) {
+		j, ok := records[keyRecord{line, s.field}]
+		return j, ok && !whole[j]
+	}
+	for line := s.line + step; ; line += step {
+		j, ok := next(line)
+		if !ok {
+			return records
+		}
+		t := texts[j]
+		switch {
+		case t.scalar || pemBeginMarker.MatchString(t.text) || pemEndMarker.MatchString(t.text):
+			return records
+		case t.blank():
+			continue
+		case t.keyPart(lenient) || t.header():
+		case step > 0 && t.keyPart(true):
+			// The last line of the key, if its end marker comes next.
+			if after, ok := next(line + 1); !ok || !pemEndMarker.MatchString(texts[after].text) {
+				return records
+			}
+		default:
+			return records
+		}
+		whole[j] = true
+		lenient = false
+	}
 }
 
 // endMarkers returns for each index of texts, and for len(texts), the index
@@ -1228,9 +1301,10 @@ func scanJSON(data []byte, lines bool) (found []jsonString, texts []structuredTe
 		ids    int
 		member bool   // the next value is a credential member's
 		field  string // the name of the member whose value comes next
+		line   int    // the line of a JSON Lines text, from 1
 	)
 	if lines {
-		ids, path, arrays = 1, []int{1}, []bool{true}
+		ids, path, arrays, line = 1, []int{1}, []bool{true}, 1
 	}
 	record := func() int {
 		if len(path) > 0 {
@@ -1260,7 +1334,7 @@ func scanJSON(data []byte, lines bool) (found []jsonString, texts []structuredTe
 				field = s.text
 			} else {
 				texts = append(texts, structuredText{text: s.text, path: slices.Clone(path), scope: inArray(),
-					record: record(), field: field, inObject: inObject()})
+					record: record(), field: field, inObject: inObject(), line: line})
 				field = ""
 			}
 			found = append(found, s)
@@ -1268,7 +1342,7 @@ func scanJSON(data []byte, lines bool) (found []jsonString, texts []structuredTe
 		case c == '-' || c >= '0' && c <= '9' || c == 't' || c == 'f' || c == 'n':
 			s := scanJSONScalar(data, i, member)
 			texts = append(texts, structuredText{text: s.text, path: slices.Clone(path), scope: inArray(),
-				record: record(), field: field, inObject: inObject(), scalar: true})
+				record: record(), field: field, inObject: inObject(), scalar: true, line: line})
 			found = append(found, s)
 			member, field = false, ""
 			i = s.end
@@ -1283,6 +1357,7 @@ func scanJSON(data []byte, lines bool) (found []jsonString, texts []structuredTe
 				if lines && len(path) == 1 {
 					ids++
 					path[0] = ids
+					line++
 				}
 			}
 			if strings.IndexByte(" \t\r\n:", c) < 0 {
