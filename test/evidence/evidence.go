@@ -867,9 +867,9 @@ func (s structuredText) header() bool { return keyHeader.MatchString(strings.Tri
 
 // prefixEnds reports whether text ends with the start of a credential: whole
 // when a credential pattern that reaches the end of text would take the
-// string after it as its value, url when text ends with the user and colon of
+// string after it as its value, userURL when text ends with the user and colon of
 // a URL, whose password runs in the string after it up to its @.
-func (r *Redactor) prefixEnds(text string) (whole, url bool) {
+func (r *Redactor) prefixEnds(text string) (whole, userURL bool) {
 	clean := string(r.Redact([]byte(text)))
 	if string(r.Redact([]byte(text+redactionProbe))) == clean+redacted {
 		return true, false
@@ -949,8 +949,8 @@ func (r *Redactor) redactSiblings(texts []structuredText) []string {
 		if opensKey(s.text) {
 			continue
 		}
-		all, url := r.prefixEnds(s.text)
-		if !all && !url {
+		all, userURL := r.prefixEnds(s.text)
+		if !all && !userURL {
 			continue
 		}
 		if s.inObject && ends == nil {

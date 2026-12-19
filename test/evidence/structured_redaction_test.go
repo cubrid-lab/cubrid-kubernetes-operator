@@ -59,6 +59,7 @@ const (
 	testKeyBegin = "-----BEGIN PRIVATE KEY-----"
 	testKeyEnd   = "-----END PRIVATE KEY-----"
 	testJSONFile = "x.json"
+	testXMLFile  = "x.xml"
 )
 
 func forEachStructuredCredential(t *testing.T, run func(t *testing.T, c structuredCredentialCase, r *Redactor)) {
@@ -425,10 +426,10 @@ func TestWriteFileRedactsACredentialSplitOverSiblingStrings(t *testing.T) {
 			}
 			b.WriteString("  <fact>" + fact + "</fact>\n</run>\n")
 			dir := t.TempDir()
-			if err := NewRedactor().WriteFile(dir, "x.xml", []byte(b.String())); err != nil {
+			if err := NewRedactor().WriteFile(dir, testXMLFile, []byte(b.String())); err != nil {
 				t.Fatal(err)
 			}
-			data, err := os.ReadFile(filepath.Join(dir, "x.xml"))
+			data, err := os.ReadFile(filepath.Join(dir, testXMLFile))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -509,10 +510,10 @@ func TestWriteFileRedactsCredentialAttributesAndDirectivesOfXML(t *testing.T) {
 		`  <fact>` + slaveRowCount + `</fact>` + "\n" +
 		`</run>` + "\n"
 	dir := t.TempDir()
-	if err := NewRedactor().WriteFile(dir, "x.xml", []byte(in)); err != nil {
+	if err := NewRedactor().WriteFile(dir, testXMLFile, []byte(in)); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "x.xml"))
+	data, err := os.ReadFile(filepath.Join(dir, testXMLFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -661,10 +662,10 @@ func TestWriteFileKeepsTheNamespacesOfXML(t *testing.T) {
 	in := `<p:report xmlns:p="urn:evidence" xmlns="urn:default">` +
 		`<case p:id="c1"/><p:fact>` + slaveRowCount + `</p:fact></p:report>`
 	dir := t.TempDir()
-	if err := NewRedactor().WriteFile(dir, "x.xml", []byte(in)); err != nil {
+	if err := NewRedactor().WriteFile(dir, testXMLFile, []byte(in)); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "x.xml"))
+	data, err := os.ReadFile(filepath.Join(dir, testXMLFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -860,7 +861,7 @@ func TestWriteFileRedactsEveryLineOfAKeyBetweenItsMarkers(t *testing.T) {
 				b.WriteString("</line>")
 			}
 			b.WriteString("</run>\n")
-			data := writeRedacted(t, NewRedactor(), "x.xml", b.String())
+			data := writeRedacted(t, NewRedactor(), testXMLFile, b.String())
 			var got struct {
 				Lines []string `xml:"line"`
 			}
@@ -883,7 +884,7 @@ func TestWriteFileRedactsAURLPasswordInTheNextString(t *testing.T) {
 	const secret = "synthetic-url-password"
 	for rel, in := range map[string]string{
 		testJSONFile: `["https://user:","` + secret + `@db-host:8443","row count 3"]`,
-		"x.xml":      `<run><line>https://user:</line><line>` + secret + `@db-host:8443</line></run>`,
+		testXMLFile:  `<run><line>https://user:</line><line>` + secret + `@db-host:8443</line></run>`,
 	} {
 		data := writeRedacted(t, NewRedactor(), rel, in)
 		if strings.Contains(data, secret) {
@@ -920,7 +921,7 @@ func TestWriteFileRedactsACredentialAcrossACDATABoundary(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			in := `<run><reason>` + reason + `</reason><fact>` + slaveRowCount + `</fact></run>`
-			data := writeRedacted(t, NewRedactor(), "x.xml", in)
+			data := writeRedacted(t, NewRedactor(), testXMLFile, in)
 			if strings.Contains(data, "cdata-token") {
 				t.Errorf("x.xml keeps the credential:\n%s", data)
 			}
@@ -945,7 +946,7 @@ func TestWriteFileKeepsTheDoctypeOfXMLWhenAnEntityHoldsACredential(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			in := xml.Header + `<!DOCTYPE run [<!ENTITY e "` + value + `">]>` + "\n" +
 				`<run result="fail"><fact>` + slaveRowCount + `</fact></run>` + "\n"
-			data := writeRedacted(t, NewRedactor(), "x.xml", in)
+			data := writeRedacted(t, NewRedactor(), testXMLFile, in)
 			if strings.Contains(data, "synthetic-entity-password") {
 				t.Errorf("x.xml keeps the credential:\n%s", data)
 			}
@@ -969,8 +970,8 @@ func TestWriteFileKeepsTheDoctypeOfXMLWhenAnEntityHoldsACredential(t *testing.T)
 // formed, WriteFile reports it and stores nothing.
 func TestWriteFileNeverRestoresARemovedValueWhenARegisteredValueRemains(t *testing.T) {
 	dir := t.TempDir()
-	err := NewRedactor("test", "ABCD").WriteFile(dir, "x.xml", []byte(`<testsuite><x>&#65;BCD</x></testsuite>`))
-	data, readErr := os.ReadFile(filepath.Join(dir, "x.xml"))
+	err := NewRedactor("test", "ABCD").WriteFile(dir, testXMLFile, []byte(`<testsuite><x>&#65;BCD</x></testsuite>`))
+	data, readErr := os.ReadFile(filepath.Join(dir, testXMLFile))
 	switch {
 	case err != nil && !errors.Is(readErr, fs.ErrNotExist):
 		t.Errorf("WriteFile failed with %v, but stored x.xml:\n%s", err, data)
@@ -1038,7 +1039,7 @@ func TestWriteFileRedactsSeveralValuesOfOneFileOrLineAsRawText(t *testing.T) {
 func TestWriteFileKeepsANamespaceDeclarationNamedLikeACredential(t *testing.T) {
 	in := `<token:report xmlns:token="urn:evidence" xmlns:password="urn:other">` +
 		`<token:fact password:kind="row">` + slaveRowCount + `</token:fact></token:report>`
-	data := writeRedacted(t, NewRedactor(), "x.xml", in)
+	data := writeRedacted(t, NewRedactor(), testXMLFile, in)
 	if got, want := xmlExpandedNames(t, []byte(data)), xmlExpandedNames(t, []byte(in)); !slices.Equal(got, want) {
 		t.Errorf("x.xml decodes to %q, want %q:\n%s", got, want, data)
 	}
@@ -1069,7 +1070,7 @@ func testValidJSONFile(rel string, data []byte) bool {
 func TestWriteFileKeepsTheHostOfAURLSplitOverStrings(t *testing.T) {
 	for rel, in := range map[string]string{
 		testJSONFile: `["https://user:","synthetic-url-password@db-host:8443","row count 3"]`,
-		"x.xml":      `<run><line>https://user:</line><line>synthetic-url-password@db-host:8443</line></run>`,
+		testXMLFile:  `<run><line>https://user:</line><line>synthetic-url-password@db-host:8443</line></run>`,
 	} {
 		data := writeRedacted(t, NewRedactor(), rel, in)
 		if strings.Contains(data, "synthetic-url-password") || !strings.Contains(data, redacted+"@db-host:8443") {
@@ -1098,7 +1099,7 @@ func TestWriteFileKeepsANamespaceDeclarationAfterACredentialPrefix(t *testing.T)
 		`<p:report note="Authorization: Bearer " xmlns:p="urn:evidence"><p:fact>` + slaveRowCount + `</p:fact></p:report>`,
 		`<report note="Authorization: Bearer " xmlns="urn:evidence"><fact>` + slaveRowCount + `</fact></report>`,
 	} {
-		data := writeRedacted(t, NewRedactor(), "x.xml", in)
+		data := writeRedacted(t, NewRedactor(), testXMLFile, in)
 		if got, want := xmlExpandedNames(t, []byte(data)), xmlExpandedNames(t, []byte(in)); !slices.Equal(got, want) {
 			t.Errorf("x.xml decodes to %q, want %q:\n%s", got, want, data)
 		}
@@ -1112,8 +1113,8 @@ func TestWriteFileKeepsANamespaceDeclarationAfterACredentialPrefix(t *testing.T)
 func TestWriteFileNeverStoresAnXMLDocumentWithoutItsRoot(t *testing.T) {
 	const doc = "<r></r>"
 	dir := t.TempDir()
-	err := NewRedactor(doc).WriteFile(dir, "x.xml", []byte(doc))
-	data, readErr := os.ReadFile(filepath.Join(dir, "x.xml"))
+	err := NewRedactor(doc).WriteFile(dir, testXMLFile, []byte(doc))
+	data, readErr := os.ReadFile(filepath.Join(dir, testXMLFile))
 	switch {
 	case err == nil:
 		t.Errorf("WriteFile stored x.xml without its root element: %q", data)
@@ -1121,12 +1122,12 @@ func TestWriteFileNeverStoresAnXMLDocumentWithoutItsRoot(t *testing.T) {
 		t.Errorf("WriteFile failed with %v, but stored x.xml: %q", err, data)
 	}
 	for _, in := range []string{"", "text only", "<a/><b/>"} {
-		if validStructured("x.xml", []byte(in)) {
+		if validStructured(testXMLFile, []byte(in)) {
 			t.Errorf("validStructured(%q) = true, want false for a text without one root element", in)
 		}
 	}
 	for _, in := range []string{"<a/>", xml.Header + "<!-- c -->\n<a>x</a>\n<?pi y?>\n"} {
-		if !validStructured("x.xml", []byte(in)) {
+		if !validStructured(testXMLFile, []byte(in)) {
 			t.Errorf("validStructured(%q) = false, want true", in)
 		}
 	}
@@ -1211,7 +1212,7 @@ func TestWriteFileRedactsAMultilineQuotedPasswordInAString(t *testing.T) {
 			}
 			for rel, in := range map[string]string{
 				testJSONFile: string(doc),
-				"x.xml":      "<run><reason>" + reason + "</reason><fact>" + slaveRowCount + "</fact></run>",
+				testXMLFile:  "<run><reason>" + reason + "</reason><fact>" + slaveRowCount + "</fact></run>",
 			} {
 				data := writeRedacted(t, NewRedactor(), rel, in)
 				if strings.Contains(data, "synthetic-") || !strings.Contains(data, slaveRowCount) {
@@ -1230,7 +1231,7 @@ func TestWriteFileRedactsACredentialSplitByACommentOrAnInstruction(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			in := `<run><reason>curl -u admin:synthetic` + markup + `-credential-tail -sf</reason>` +
 				`<fact>` + slaveRowCount + `</fact></run>`
-			data := writeRedacted(t, NewRedactor(), "x.xml", in)
+			data := writeRedacted(t, NewRedactor(), testXMLFile, in)
 			if strings.Contains(data, "credential-tail") || !strings.Contains(data, markup) {
 				t.Errorf("x.xml keeps a part of the password or lost the markup:\n%s", data)
 			}
@@ -1249,7 +1250,7 @@ func TestWriteFileRedactsACredentialSplitByACommentOrAnInstruction(t *testing.T)
 func TestWriteFileRedactsTheNextTextPastTheAttributesOfItsElement(t *testing.T) {
 	const secret = "synthetic-attributed-password"
 	in := `<run><line seq="1">curl -u admin:</line><line seq="2">` + secret + `</line></run>`
-	data := writeRedacted(t, NewRedactor(), "x.xml", in)
+	data := writeRedacted(t, NewRedactor(), testXMLFile, in)
 	if strings.Contains(data, secret) || !strings.Contains(data, `seq="2"`) {
 		t.Errorf("x.xml keeps the password or lost the attribute:\n%s", data)
 	}
@@ -1268,7 +1269,7 @@ func TestWriteFileRedactsAKeyBodyInACommentOrAnInstruction(t *testing.T) {
 			`<?pi ` + testKeyEnd + `?><fact>` + slaveRowCount + `</fact></run>`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			data := writeRedacted(t, NewRedactor(), "x.xml", in)
+			data := writeRedacted(t, NewRedactor(), testXMLFile, in)
 			if strings.Contains(data, "SYNTHETIC") {
 				t.Errorf("x.xml keeps the key body:\n%s", data)
 			}
@@ -1287,7 +1288,7 @@ func TestWriteFileRedactsAKeyBodyInACommentOrAnInstruction(t *testing.T) {
 // error names the report that failed.
 func TestSummaryWritesItsJSONWhenTheJUnitReportFails(t *testing.T) {
 	dir := t.TempDir()
-	s := Summary{Scenarios: []Scenario{{ID: "S01", Result: Fail, Reason: slaveRowCount}}}
+	s := Summary{Scenarios: []Scenario{{ID: s01ID, Result: Fail, Reason: slaveRowCount}}}
 	err := s.Write(dir, NewRedactor("testsuite"))
 	if err == nil {
 		t.Fatal("Write stored a JUnit report whose element names were redacted")
