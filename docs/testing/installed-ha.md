@@ -1118,8 +1118,10 @@ select the same runs.
    This step holds only on a poll that read both the cluster's write
    quarantine and the roles of the two members that run. A failed read of
    the quarantine is counted (`quarantineReadFailures`, with the last error
-   in `quarantineReadError`); when the step's five minutes run out while the
-   last read failed, S15 is blocked rather than failed, but only when every
+   in `quarantineReadError`), except a read that the step's own time limit
+   cut short, which shows nothing about the cluster; when the step's five
+   minutes run out while the last read failed, S15 is blocked rather than
+   failed, but only when every
    observation of this step that no read of the quarantine accounts for was
    made: the Pod's deletion, the drain, the Pending replacement, the degraded
    cluster, the promotion for `drain-master-node` and the budget's answer to

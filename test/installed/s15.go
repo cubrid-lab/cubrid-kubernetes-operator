@@ -1180,7 +1180,7 @@ func (h *haRun) whileDrained(ctx context.Context, rec *s15Record) (bool, error) 
 			"ready; ADR-0012 allows one")
 	}
 	now := time.Now().UTC()
-	quarantineRead := h.observeQuarantine(ctx, rec, now)
+	quarantineRead := h.observeQuarantineInStep(ctx, rec, now)
 	if err := h.observePending(ctx, rec, now); err != nil || rec.PendingAt == nil {
 		return false, err
 	}
@@ -1292,6 +1292,21 @@ func (h *haRun) observeQuarantine(ctx context.Context, rec *s15Record, now time.
 	rec.releaseSeen(cluster.Status.LastWriteQuarantineRelease)
 	h.observeReturnAfterRelease(ctx, rec)
 	return true
+}
+
+// observeQuarantineInStep is observeQuarantine for a poll of the drained
+// phase, whose context ends at the phase's time limit. A read that failed
+// because that context ended shows nothing about the cluster, so it is not
+// counted: the record stays as the reads before it left it, and a phase that
+// timed out is judged by what those reads showed, not blocked as if the
+// quarantine could not be read. Every other read counts such a failure.
+func (h *haRun) observeQuarantineInStep(ctx context.Context, rec *s15Record, now time.Time) bool {
+	failures, last, unread := rec.QuarantineReadFailures, rec.QuarantineReadError, rec.quarantineUnread
+	read := h.observeQuarantine(ctx, rec, now)
+	if !read && ctx.Err() != nil {
+		rec.QuarantineReadFailures, rec.QuarantineReadError, rec.quarantineUnread = failures, last, unread
+	}
+	return read
 }
 
 // releaseSeen records the release the cluster's status shows with each

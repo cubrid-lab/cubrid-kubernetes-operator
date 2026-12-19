@@ -1058,3 +1058,46 @@ func TestRunS15ReadsTheQuarantineWhileTheClientsStopAfterAnEarlyEnd(t *testing.T
 			s15.NeverEvents, want)
 	}
 }
+
+// A read of the write quarantine that the drained phase's own time limit
+// cancels shows nothing about the cluster, so it is not counted as a read
+// that failed. Here the quarantine never closes the read-write path, and the
+// last read before the limit waits until the limit cancels it: S15 fails on
+// the quarantine that never closed the path, rather than being blocked as if
+// the quarantine could not be read.
+func TestRunS15DoesNotCountAQuarantineReadTheTimeLimitCancelled(t *testing.T) {
+	bound := s15OutcomeBound
+	s15OutcomeBound = 300 * time.Millisecond
+	t.Cleanup(func() { s15OutcomeBound = bound })
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, q := newS15QuarantineFixture(t, cfg)
+	q.closeDelay = time.Hour
+	read := f.haClusterRead
+	f.haClusterRead = func(ctx context.Context, c client.WithWatch, key client.ObjectKey) error {
+		node := &corev1.Node{}
+		if err := c.Get(ctx, client.ObjectKey{Name: testSlaveDrainNode}, node); err != nil {
+			return err
+		}
+		f.mu.Lock()
+		late := q.quarantined && time.Since(q.startedAt) > 150*time.Millisecond && node.Spec.Unschedulable
+		f.mu.Unlock()
+		if _, bounded := ctx.Deadline(); late && bounded {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
+		return read(ctx, c, key)
+	}
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 failed")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if s15.Result != evidence.Fail || !strings.Contains(s15.Reason, "not yet closing the read-write path") ||
+		rec.QuarantineReadFailures != 0 {
+		t.Fatalf("S15 = %s %q, quarantine read failures %d; want a fail on the quarantine that never closed the "+
+			"path and no failed read counted", s15.Result, s15.Reason, rec.QuarantineReadFailures)
+	}
+}
