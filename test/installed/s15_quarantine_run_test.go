@@ -57,6 +57,13 @@ const testS15ClockSkew = 300 * time.Millisecond
 // uncordon.
 const testS15ReleaseHold = 40 * time.Millisecond
 
+// s15PodKind and s15UnknownRole are the object kind of an EndpointSlice
+// target and the role a member reports before its role is known.
+const (
+	s15PodKind     = "Pod"
+	s15UnknownRole = "unknown"
+)
+
 // s15QuarantineRun is what the fixture's quarantine did, on the run's clock.
 type s15QuarantineRun struct {
 	s *s15Cluster
@@ -107,7 +114,7 @@ func rwSlice(namespace string) *discoveryv1.EndpointSlice {
 		AddressType: discoveryv1.AddressTypeIPv4,
 		Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.7"},
 			Conditions: discoveryv1.EndpointConditions{Ready: &ready},
-			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Name: "ha-broker-rw-0"}}}}
+			TargetRef:  &corev1.ObjectReference{Kind: s15PodKind, Name: "ha-broker-rw-0"}}}}
 }
 
 // newS15QuarantineFixture is newS15Fixture for drain-slave-node with the
@@ -211,7 +218,7 @@ func (q *s15QuarantineRun) clusterRead(ctx context.Context, c client.WithWatch, 
 func rwBroker(namespace string) *corev1.Pod {
 	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: haClusterName + "-broker-rw-7f9c", UID: "broker-rw",
 		Namespace: namespace, Labels: map[string]string{instanceLabel: haClusterName, componentLabel: brokerComponent,
-			"database.cubrid.io/broker-access-mode": "rw"}}, Spec: corev1.PodSpec{NodeName: "node-2"}}
+			brokerAccessModeLabel: "rw"}}, Spec: corev1.PodSpec{NodeName: testMasterNode}}
 }
 
 // podRead holds the replacement for testS15ReleaseHold after its node is
@@ -299,7 +306,7 @@ func (q *s15QuarantineRun) client(script string) (string, error, bool) {
 			{T: at, Client: id, Seq: 1, Op: workload.OpInsert, OpID: id + "-000001", Endpoint: "rw",
 				Event: workload.Attempted, Amount: 38, Note: id + "-1"},
 			{T: at, Client: id, Seq: 1, Op: workload.OpInsert, OpID: id + "-000001", Endpoint: "rw",
-				Event: workload.Failed, Error: "connection refused"}} {
+				Event: workload.Failed, Error: testIMRefused}} {
 			data, _ := json.Marshal(e)
 			lines = append(lines, string(data))
 		}
@@ -328,7 +335,7 @@ func s15History(id string, answers []s15Answer) (string, []workload.Row) {
 		answer := workload.Event{T: a.at, Client: id, Seq: seq, Op: workload.OpInsert, OpID: opID, Endpoint: "rw",
 			Event: a.event}
 		if a.event == workload.Failed {
-			answer.Error = "connection refused"
+			answer.Error = testIMRefused
 		}
 		for _, e := range []workload.Event{{T: a.at, Client: id, Seq: seq, Op: workload.OpInsert, OpID: opID,
 			Endpoint: "rw", Event: workload.Attempted, Amount: amount, Note: note}, answer} {
@@ -522,7 +529,7 @@ func TestRunS15WaitsForTheSurvivorsRolesBeforeTheClosedPathHolds(t *testing.T) {
 		}
 		switch {
 		case time.Since(q.startedAt) < 30*time.Millisecond:
-			return "unknown"
+			return s15UnknownRole
 		case pod == testMemberLast:
 			return roleMaster
 		}
