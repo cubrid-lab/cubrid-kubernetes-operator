@@ -720,9 +720,19 @@ path with the policy enabled. See
 
 A manual release is a risk acceptance, not a fence the Operator verifies
 (ADR-0005, section 8). Before it, the administrator obtains independent
-evidence that the recorded members (`status.writeQuarantine.members`) were
-actually fenced, reviews possible divergent data, and accepts that writes
-acknowledged by a member that was not fenced may be lost.
+evidence that the recorded members (`status.writeQuarantine.members`) other
+than the master CUBRID reports were actually fenced, reviews possible
+divergent data, and accepts that writes acknowledged by a member that was not
+fenced may be lost.
+
+The recorded members can include the member that CUBRID now reports as the
+only active master: a quarantine for several active masters records every one
+of them, and a quarantine whose master changed records the new master. That
+member is not fenced. The controller accepts a release only while exactly one
+member is an active master, so a release with that member powered off is
+refused, and a release with every write path to it isolated restores no
+writes. The administrator does not choose that member: CUBRID's heartbeat
+does, and the administrator only verifies and reviews it.
 
 Before setting the annotation, check and record each item in your change
 record. Stop at the first item you cannot confirm; the quarantine stays in
@@ -731,9 +741,16 @@ force while you investigate.
 - [ ] The quarantine you are releasing: its reason, `startTime`,
       `generationID` and recorded members, read from
       `status.writeQuarantine` just before the release.
-- [ ] Each recorded member is fenced, shown by evidence from outside the
-      Operator, not only by the cluster's status: the member's node is
-      confirmed powered off, or an enforced isolation blocks every write
+- [ ] CUBRID reports exactly one active master: `cubrid heartbeat status`,
+      run on every member that can be reached, names the same member as
+      master, and the cluster's status agrees. Record which member it is.
+      If it is not the master recorded before the quarantine, follow the
+      change-of-master check below. Its data is reviewed in the data check
+      below like every other member's.
+- [ ] Each recorded member other than that active master is fenced, shown by
+      evidence from outside the Operator, not only by the cluster's status:
+      the member's node is confirmed powered off, or an enforced isolation
+      blocks every write
       path to that member's server, including clients, Brokers and open
       sessions on its side of a partition. Failed connection attempts from
       your side are not such evidence: they cannot rule out clients or

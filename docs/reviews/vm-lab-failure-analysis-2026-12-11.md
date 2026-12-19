@@ -96,8 +96,8 @@ to `!exempt[u]`. Before it, a slave ranked below the master that was not the las
   - `newConnectionProbes[]` (times and errors);
   - the target and the master before the drain (H1-b).
 - **The CubridCluster status at any point during the drain**, if any snapshot was kept:
-  - `status.writeQuarantine.startTime`;
-  - `members[].podUID` (the evicted Pod's UID means the missed-probe path, the replacement's UID means the cover-ends path);
+  - `status.writeQuarantine.startTime`, compared with the eviction time and with `status.memberTerminations[].confirmedAt`: a start within seconds of the eviction points to the missed-probe path, and a start about 90 s after the confirmed end points to the cover-ends path. `startTime` is set when the quarantine starts and kept when its members are revised (`newQuarantine`, `internal/controller/quarantine.go`);
+  - `members[].podUID`, only together with the time the snapshot was taken. The controller rewrites a member's recorded Pod UID when that member's Pod changes (`reviseQuarantine`, `internal/controller/quarantine.go`), so a snapshot taken after the replacement Pod appeared shows the replacement's UID on either path and does not tell them apart. A snapshot that still records the evicted Pod's UID shows that the quarantine started before the replacement, which fits the missed-probe path. Without time-stamped observations like these, the path stays unresolved;
   - `status.memberTerminations[]` (`confirmedAt`, `nextPodUID`, `answered`).
 - **Operator log lines**, if the lab kept them:
   - `Quarantined the read-write path` (`event=write_quarantine_started`, `members=…`);

@@ -191,7 +191,7 @@ empty evidence directory and its own plan-check output
 | 9 | **Node clock offset at most 1 s.** The harness reads each node's clock and blocks S04 on an offset over one second (`maxClockOffset`, `test/installed/s06.go`). Check time sync on the nodes before the run so this does not become an indexed blocked attempt. | installed-ha.md step 3; candidate-campaign.md row 8 |
 | 10 | **All three workers Ready, schedulable, untainted.** `-member-spread Required` refuses the run as blocked with fewer than three schedulable nodes. No node may carry `node.kubernetes.io/out-of-service:NoExecute` and no cluster may carry `database.cubrid.io/return-to-service` before the run. | installed-ha.md "Inputs" and step 4 |
 | 11 | **Taint toleration bound.** `-failover-limit` + `-vm-down-for` + 2 min boot must be shorter than the member Pod's toleration (300 s by default). Defaults: 30 s + 1 min + 2 min = 210 s. Do not raise them. | installed-ha.md step 1 |
-| 12 | **Resident clusters on the faulted worker.** `cubrid-test/ha` and `cubrid-test/logsize` have one member on each worker (`demo` is on worker-2). The run's out-of-service taint also fences their member there. Earlier S04 runs used a companion procedure, announced and authorized with the run: once the taint appears, set `database.cubrid.io/return-to-service` to that member on each affected resident cluster; the Operator's barrier must be enforced (`status.writeQuarantine.enforcedTime` on a `WriteQuarantinedMemberReturning` quarantine for that member) **before** the taint is removed; remove the annotation after the Operator released the return. The harness does this for its own cluster only and does **not** wait for the resident clusters' barriers before it removes its taint. The procedure is documented in `docs/observability.md`, "Return to service"; it is not scripted in this repository. Resident masters after the 2026-12-10 queue: `ha-1`, `logsize-1`. | #122 comments 7072089638, 7072589505, 7118143367, 7580508724; #80 comment 7315779549 row 4 |
+| 12 | **Resident clusters on the faulted worker.** `cubrid-test/ha` and `cubrid-test/logsize` have one member on each worker (`demo` is on worker-2). The run's out-of-service taint also fences their member there. Earlier S04 runs used a companion procedure, announced and authorized with the run: once the taint appears, set `database.cubrid.io/return-to-service` to that member on each affected resident cluster; the Operator's barrier must be enforced (`status.writeQuarantine.enforcedTime` on a `WriteQuarantinedMemberReturning` quarantine for that member) **before** the taint is removed; remove the annotation after the Operator released the return. The harness does this for its own cluster only and does **not** wait for the resident clusters' barriers before it removes its taint. The procedure is documented in `docs/observability.md`, "Return to service"; it is not scripted in this repository. Resident masters after the 2026-12-10 queue: `ha-1`, `logsize-1`. **Precondition for any later run of this procedure:** do not power off a worker that hosts a member of a resident database cluster unless a coordinator keeps the out-of-service taint on that node until every affected cluster's barrier is enforced. The companion procedure alone cannot ensure that order, because the harness removes the taint as soon as its own cluster's barrier is enforced. Without such a coordinator, run only on a worker with no resident database members, or do not start the run. If the taint is removed while a resident cluster's barrier is still not enforced, record that its member returned without the barrier and check that cluster's data before any further run. | #122 comments 7072089638, 7072589505, 7118143367, 7580508724; #80 comment 7315779549 row 4 |
 | 13 | **Campaign Lease free; no other campaign.** | lab-runs.md; lab-handoff.md |
 | 14 | **Harness built from a clean clone** (section 0.2). | installed-smoke.md "Harness build" |
 
@@ -506,6 +506,26 @@ export SAMPLER_DIR=<off-lab evidence root>/candidate-ae43ed43/$RUN_ID/sampler
 mkdir -p "$EVIDENCE_DIR" "$SAMPLER_DIR"
 ```
 
+The sampler, the soak and the size readings run in separate terminals, and a
+new terminal does not inherit these exports. In this first `bash` terminal,
+after the section 0.3 exports and the three above, save them to one file that
+only you can read, outside the evidence root (it holds lab inventory values;
+never attach it to an issue or PR):
+
+```bash
+( umask 077; export -p | grep -E '^declare -x (LAB_KUBECONFIG|LAB_CLUSTER_UID|OPERATOR_NAMESPACE|OPERATOR_DEPLOYMENT|LAB_STORAGE_CLASS|SEED_ENDPOINT|SEED_BUCKET|SEED_SECRET_NAMESPACE|SEED_SECRET|CANDIDATE|MANAGER_REF|IM_REF|CLIENT_REF|RUN_ID|EVIDENCE_DIR|SAMPLER_DIR)=' > ../soak-env.sh )
+echo "$RUN_ID"
+```
+
+In every other terminal, from the same harness clone, load that file instead
+of running the `export` lines again; running `export RUN_ID=…$(date …)` a
+second time would make a different run ID:
+
+```bash
+. ../soak-env.sh
+echo "$RUN_ID"    # must print the same run ID as the first terminal
+```
+
 **1. Start the sampler first**, in its own terminal, outside `make test-lab`
 (it is read-only and takes no Lease):
 
@@ -528,7 +548,8 @@ bin/soak-sampler -kubeconfig "$LAB_KUBECONFIG" -context <context> \
 
 It samples once a minute, `kubectl get` only.
 
-**2. Run the soak** in a second terminal:
+**2. Run the soak** in a second terminal, after loading `../soak-env.sh`
+as shown above:
 
 ```bash
 KUBECONFIG="$LAB_KUBECONFIG" make test-lab LAB_CONTEXT=<context> LAB_TARGET=<lab name> LAB_COMMAND='bin/installed-ha \
@@ -558,9 +579,29 @@ without a successful renewal loses the Lease and ends the soak as blocked
 keeps a stale Lease longer if the host dies **[maintainer choice, no
 documented value for the soak]**.
 
-**3. Record each member's data size at the start** (criterion 10), once the
-soak has started (`SOAK/record.json` has `startedAt`), as the reviewer, with a
-read-only command:
+**3. Record each member's data size at the start** (criterion 10), in a
+third terminal with `../soak-env.sh` loaded, as the reviewer, with read-only
+commands. Do not wait for `SOAK/record.json`: the harness writes it for the
+first time only after the first scheduled check, `-soak-check-every` (30 min)
+after the soak starts (`test/installed/soak.go`).
+
+Use the soak's own clients as the start signal. The harness starts the
+clients `soak1` and then `soak2` in the `workload-client` Pod, waits until
+`soak2` has 10 acknowledged operations in `/tmp/soak2.jsonl`, and records
+`startedAt` right after that wait (`startBackgroundClientWith`,
+`test/installed/s06.go`; `test/installed/soak.go`). Wait for that file to
+reach 10 acknowledged operations, reading it every 30 seconds:
+
+```bash
+while :; do
+  n=$(KUBECONFIG="$LAB_KUBECONFIG" kubectl --context <context> -n "cubrid-lab-$RUN_ID" exec workload-client -c client -- sh -c 'grep -c "\"acknowledged\"" /tmp/soak2.jsonl 2>/dev/null' || true)
+  [ "${n:-0}" -ge 10 ] 2>/dev/null && break
+  sleep 30
+done
+date -u +%Y-%m-%dT%H:%M:%SZ | tee ../soak-started-seen-$RUN_ID.txt
+```
+
+Then read the sizes at once:
 
 ```sh
 for m in ha-0 ha-1 ha-2; do
@@ -571,6 +612,16 @@ done | tee ../du-start-$RUN_ID.txt
 
 The harness names its cluster `ha` (`haClusterName`, `test/installed/ha.go`),
 so the members are `ha-0` to `ha-2`.
+
+After the first check, when `SOAK/record.json` exists, write its `startedAt`
+next to these reading times in the review. The harness notices the same file
+on its own poll (`-poll`, 3 s by default), so `startedAt` can be a few
+seconds after the signal; the readings should otherwise come within a few
+minutes of `startedAt`. **[Not confirmed]**: this start signal is read from
+the harness code and has not been used on a lab run. If the file never
+reaches 10 acknowledged operations, or the readings and `startedAt` are far
+apart, record that the start readings are missing; the soak is then blocked
+(criterion 10).
 
 **4. Leave it running.** Do not stop the run to shorten it. Watch only with
 read-only reads. If you must stop it (a resident cluster or node unhealthy,
@@ -833,7 +884,10 @@ limit counts (scenario contract, S15).
    and in `docs/observability.md` ("Return to service"), but not scripted
    here, and the harness does not wait for the resident clusters' barriers
    before removing its own taint. Who runs it, and its announcement for each
-   run, need the maintainer's confirmation.
+   run, need the maintainer's confirmation. No coordinator exists that keeps
+   the taint until every resident cluster's barrier is enforced, so row 12 of
+   b.1 limits any later run to workers with no resident database members
+   until one does.
 5. **Soak authorization.** The 2026-12-10 approval for `ae43ed43` does not
    name the soak; a separate explicit approval is needed. Whether the
    backup and restore rows must run before it is also open.
