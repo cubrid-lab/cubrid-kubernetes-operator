@@ -1085,14 +1085,23 @@ select the same runs.
      first read), so a write acknowledged between those two reads may have
      come after the release: it is recorded
      (`acknowledgedAfterClosureUnconfirmed`,
-     `clientsAcknowledgedAfterClosureUnconfirmed`) and not judged. Once `-rw` was seen without an endpoint the run takes this
-     closed path even if a write through a new connection was acknowledged
-     before the closure. A quarantine recorded while `-rw` was never seen
-     without an endpoint fails S15, even when writes through new connections
-     went on, because the record cannot show which path the run took.
-     Once a quarantine is seen, the run keeps polling until it sees that
-     quarantine close `-rw`, even after a write through a new connection was
-     acknowledged, before it makes the node schedulable again.
+     `clientsAcknowledgedAfterClosureUnconfirmed`) and not judged. A write
+     through a new connection that started within the 2 seconds after `-rw`
+     was seen closed and was answered after them is recorded there too: it
+     may have been acknowledged within those 2 seconds, which are not judged,
+     as S07 judges a new connection by when it started. Once `-rw` was seen closed (no endpoint and no
+     read-write Broker Pod) the run takes this closed path even if a write
+     through a new connection was acknowledged before the closure. A
+     quarantine recorded while `-rw` was never seen closed fails S15, even
+     when writes through new connections went on, because the record cannot
+     show which path the run took. Once a quarantine is seen, the run keeps
+     polling until it sees that quarantine close `-rw` or sees it released,
+     even after a write through a new connection was acknowledged, before it
+     makes the node schedulable again. A quarantine released before it was
+     seen closing `-rw` does not hold the node cordoned, but it fails S15 when
+     the run is judged: when a later generation closed `-rw`, as a release
+     before the uncordon, and otherwise as a quarantine recorded while `-rw`
+     was never seen closed.
 
    This step holds only on a poll that read both the cluster's write
    quarantine and the roles of the two members that run. A failed read of

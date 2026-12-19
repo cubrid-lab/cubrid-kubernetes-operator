@@ -112,8 +112,8 @@ type s15Quarantine struct {
 	Members []string  `json:"members,omitempty"`
 	From    time.Time `json:"from"`
 	// LastSeen is the last read that still showed it. ReadWriteClosedAt is
-	// when the read-write Service was first seen without an endpoint while
-	// it was shown.
+	// when the read-write path was first seen closed while it was shown: the
+	// Service without an endpoint and no read-write Broker Pod.
 	LastSeen          time.Time  `json:"lastSeen"`
 	ReadWriteClosedAt *time.Time `json:"readWriteClosedAt,omitempty"`
 	Until             *time.Time `json:"until,omitempty"`
@@ -280,8 +280,9 @@ type s15Record struct {
 	Probes         []s15Probe `json:"newConnectionProbes"`
 	// WriteQuarantinedAt is when the cluster's status was first seen with a
 	// write quarantine after the eviction, with its reason. ReadWriteClosedAt
-	// is when the read-write Service was then first seen without an endpoint:
-	// the managed write path closed. WriteQuarantineReleasedAt is when, after
+	// is when the read-write path was then first seen closed, the Service
+	// without an endpoint and no read-write Broker Pod: the managed write
+	// path closed. WriteQuarantineReleasedAt is when, after
 	// that, the status was first seen without a quarantine.
 	WriteQuarantinedAt        *time.Time `json:"writeQuarantinedAt,omitempty"`
 	WriteQuarantineReason     string     `json:"writeQuarantineReason,omitempty"`
@@ -307,7 +308,11 @@ type s15Record struct {
 	// still showed the quarantine, and no later than the first read that no
 	// longer showed it (or with no such read). The run cannot tell when the
 	// release happened between those reads, so these are recorded, not
-	// judged.
+	// judged. A write through a new connection that started within
+	// s15ClosureSlack after the path was seen closed and was answered after
+	// the slack is recorded there too: it may have been acknowledged within
+	// the slack, which is not judged, as S07 judges a new connection by when
+	// it started.
 	AcknowledgedAfterClosure            []string `json:"acknowledgedAfterClosure,omitempty"`
 	AcknowledgedAfterClosureUnconfirmed []string `json:"acknowledgedAfterClosureUnconfirmed,omitempty"`
 	// ClientsAcknowledgedAfterClosure and
@@ -1368,7 +1373,7 @@ func (rec *s15Record) judgeReopenings() {
 }
 
 // s15Closure is one span in which a write quarantine kept the read-write
-// path closed: from when -rw was first seen without an endpoint during it
+// path closed: from when -rw was first seen closed during it
 // until the last read that still showed it (Closed). It was released after
 // Closed and no later than Reopened, the first read that no longer showed
 // it, or replaced by a new generation then; Reopened is nil when no read
@@ -1381,7 +1386,7 @@ type s15Closure struct {
 
 // closures are the spans in which the recorded quarantines kept the
 // read-write path closed, in order. A quarantine during which -rw was never
-// seen without an endpoint has none.
+// seen closed has none.
 func (rec *s15Record) closures() []s15Closure {
 	var out []s15Closure
 	open := false
@@ -1413,9 +1418,10 @@ func (rec *s15Record) judgedClosures() []s15Closure {
 
 // acknowledgedIn says whether an acknowledgement known to lie between
 // earliest and latest came while one of closures kept the path closed
-// (confirmed), or else may have, because it may lie after the last read
-// that still showed that quarantine and no later than its release was seen
-// (unconfirmed).
+// (confirmed), or else may have (unconfirmed): it may lie after the last
+// read that still showed that quarantine and no later than its release was
+// seen, or, for an interval that starts before the closure, within the
+// closure's slack.
 func acknowledgedIn(closures []s15Closure, earliest, latest time.Time) (confirmed, unconfirmed bool) {
 	for _, c := range closures {
 		switch {
@@ -2031,8 +2037,8 @@ func s15WritesBroken(rec *s15Record) string {
 		// the writes-continued path either, even when a write through a new
 		// connection was acknowledged: the evidence cannot show which path
 		// the run took.
-		return fmt.Sprintf("the write quarantine was recorded, but %s-rw was never seen without an endpoint "+
-			"while %s was missing", haClusterName, rec.TargetPod.Pod)
+		return fmt.Sprintf("the write quarantine was recorded, but %s-rw was never seen closed, without an "+
+			"endpoint and with no read-write Broker Pod, while %s was missing", haClusterName, rec.TargetPod.Pod)
 	case rec.SQLContinuedAt != nil:
 		return ""
 	}
