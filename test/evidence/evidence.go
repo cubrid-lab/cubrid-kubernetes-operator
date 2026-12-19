@@ -623,7 +623,8 @@ const credentialFieldKey = `(?i)((?:password|passwd|token|secret[_-]?access[_-]?
 // multilinePatterns are the quoted forms of fieldPatterns, and the quoted
 // password of CREATE USER and ALTER USER, over line breaks up to the closing
 // quote, and curl -u user:password in a command that a backslash continues
-// on the next line, as a shell script writes it. A string of a JSON or XML
+// on the next line, as a shell script writes it: a password, or a user and
+// password, that quotes open runs to the closing quote, over line breaks. A string of a JSON or XML
 // document is redacted on its own, and its line breaks are no longer the
 // escape \n of the serialized file; so a complete quoted credential that runs
 // over a line break inside one string is removed whole (redactValue). The
@@ -633,8 +634,15 @@ var multilinePatterns = []*regexp.Regexp{
 	regexp.MustCompile(credentialFieldKey + `')(?:''|[^'])+(')`),
 	regexp.MustCompile(`(?i)(\bpassword\s+')(?:''|[^'])+(')`),
 	regexp.MustCompile(`(?i)(\bpassword\s+")(?:""|[^"])+(")`),
-	regexp.MustCompile(`(\bcurl\b(?:\\\r?\n|[^\n])*?\s(?:-u|--user)(?:=|\s+)[^\s:]+:)()\S+`),
+	regexp.MustCompile(curlUserStart + `(?:'[^\s:']+:|[^\s:']+:'))[^']+(')`),
+	regexp.MustCompile(curlUserStart + `(?:"[^\s:"]+:|[^\s:"]+:"))[^"]+(")`),
+	regexp.MustCompile(curlUserStart + `[^\s:]+:)()\S+`),
 }
+
+// curlUserStart is a curl command up to its -u or --user option, over the
+// backslashes and line breaks that continue it, and opens the group of the
+// prefix that multilinePatterns keep.
+const curlUserStart = `(\bcurl\b(?:\\\r?\n|[^\n])*?\s(?:-u|--user)(?:=|\s+)`
 
 // Redactor removes credentials from text: the values it was given, and text
 // that has the form of a credential. It is safe for concurrent use.
@@ -896,15 +904,18 @@ func (s structuredText) header() bool {
 
 // prefixEnds reports whether text ends with the start of a credential: whole
 // when a credential pattern that reaches the end of text would take the
-// string after it as its value, userURL when text ends with the user and colon of
-// a URL, whose password runs in the string after it up to its @.
+// string after it as its value, userURL when text ends with the user and colon
+// of a URL, whose password runs in the string after it up to its @. The probes
+// are redacted as the string is (redactValue), so that a prefix that only a
+// pattern over line breaks finds, as curl -u user: in a command continued by
+// a backslash, is found.
 func (r *Redactor) prefixEnds(text string) (whole, userURL bool) {
-	clean := string(r.Redact([]byte(text)))
-	if string(r.Redact([]byte(text+redactionProbe))) == clean+redacted {
+	clean := r.redactValue(text)
+	if r.redactValue(text+redactionProbe) == clean+redacted {
 		return true, false
 	}
 	return false, strings.HasSuffix(text, ":") &&
-		string(r.Redact([]byte(text+redactionProbe+"@"))) == clean+redacted+"@"
+		r.redactValue(text+redactionProbe+"@") == clean+redacted+"@"
 }
 
 // redactValue is Redact for a string of a JSON or XML document, which also

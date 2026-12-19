@@ -916,6 +916,23 @@ func TestWriteFileRedactsAURLPasswordInTheNextString(t *testing.T) {
 	}
 }
 
+// A curl command that a backslash continues on the next line, and whose -u
+// user: ends its string, takes the next string as its password, as the
+// redaction of the string itself would take a password after the colon.
+func TestWriteFileRedactsThePasswordAfterAContinuedCurlCommand(t *testing.T) {
+	const secret = "synthetic-continued-next"
+	for rel, in := range map[string]string{
+		testJSONFile: `["curl -sf \\\n  -u admin:","` + secret + `","` + slaveRowCount + `"]`,
+		testXMLFile: "<run><line>curl -sf \\\n  -u admin:</line><line>" + secret + "</line><line>" +
+			slaveRowCount + "</line></run>",
+	} {
+		data := writeRedacted(t, NewRedactor(), rel, in)
+		if strings.Contains(data, secret) || !strings.Contains(data, slaveRowCount) {
+			t.Errorf("%s keeps the password or lost the line after it:\n%s", rel, data)
+		}
+	}
+}
+
 // A number after a string that ends with the start of a credential, as an
 // unquoted password of a curl command may be, is that credential: it becomes
 // the string "[REDACTED]", and the diagnostic after it stays.
@@ -1238,6 +1255,9 @@ func TestWriteFileRedactsAMultilineQuotedPasswordInAString(t *testing.T) {
 		"a quoted field with an escaped quote": "password: \"synthetic-first\\\"synthetic-middle\nsynthetic-tail\" " +
 			"was refused",
 		"a curl command continued on the next line": "curl -sf \\\n    -u admin:synthetic-continued-pass http://x",
+		"a quoted curl password over a line break":  "curl -u admin:'synthetic-head\nsynthetic-tail' -sf http://x",
+		"a quoted curl user and password over a line break": "curl --user=\"admin:synthetic-head\nsynthetic-tail\" " +
+			"-sf http://x",
 	} {
 		t.Run(name, func(t *testing.T) {
 			doc, err := json.Marshal(map[string]string{"reason": reason, "fact": slaveRowCount})
