@@ -1095,11 +1095,13 @@ func endMarkers(texts []structuredText) []int {
 // markKeyRun marks the siblings of the marker texts[i], in the direction of
 // step, as parts of its key while they are base64 (keyPart) or the header of
 // an encrypted key. A blank string, a number and a literal, such as the count
-// of an Event beside the marker, stay as they are.
+// of an Event beside the marker, stay as they are, and the run goes on past
+// them and past a string that is "[REDACTED]" already, as a comment of the
+// key that joinRun redacted is.
 func markKeyRun(texts []structuredText, whole []bool, i, step int, lenient bool) {
 	scope := texts[i].scope
 	for j := i + step; j >= 0 && j < len(texts) && !whole[j] && texts[j].in(scope); j += step {
-		if texts[j].blank() || texts[j].scalar {
+		if texts[j].blank() || texts[j].scalar || texts[j].text == redacted {
 			continue
 		}
 		if !texts[j].keyPart(lenient) && !texts[j].header() {
@@ -1360,6 +1362,9 @@ func (r *Redactor) xmlTokens(data []byte) (tokens []xml.Token, ok bool) {
 			r.addText(&tokens, &run, t)
 			continue
 		case xml.Comment, xml.ProcInst:
+			if len(run.at) > 0 {
+				run.markup = append(run.markup, [2]int{len(tokens), run.size})
+			}
 		case xml.Directive:
 			// A DOCTYPE may declare an entity whose text is a credential.
 			token = xml.Directive(r.redactDirective(t))
@@ -1376,11 +1381,15 @@ func (r *Redactor) xmlTokens(data []byte) (tokens []xml.Token, ok bool) {
 // textRun is the text of an element that only comments and processing
 // instructions split: the index of each part among the tokens, the
 // redaction of each part on its own, and whether the last token read is
-// its last part.
+// its last part. size is the length of its text so far, and markup holds
+// each comment and instruction between its parts: its index among the
+// tokens, and where it stands in the text of the run.
 type textRun struct {
 	at       []int
 	clean    []string
 	adjacent bool
+	size     int
+	markup   [][2]int
 }
 
 // addText adds the text t to run: to its last part when a CDATA section
@@ -1388,6 +1397,7 @@ type textRun struct {
 // a part of its own; and merges the parts when a credential runs over them
 // (joinRun).
 func (r *Redactor) addText(tokens *[]xml.Token, run *textRun, t xml.CharData) {
+	run.size += len(t)
 	if n := len(run.at); run.adjacent && n > 0 {
 		k := run.at[n-1]
 		(*tokens)[k] = append((*tokens)[k].(xml.CharData), t...)
@@ -1404,7 +1414,9 @@ func (r *Redactor) addText(tokens *[]xml.Token, run *textRun, t xml.CharData) {
 // joinRun merges the parts of run into its first part when a credential runs
 // over the comments or the instructions between them: the redaction of the
 // parts together is not that of each. The tokens of the other parts are set
-// to nil.
+// to nil. The comments and the instructions then stand after the merged text,
+// no longer between the markers of a private key that they were inside of;
+// so they are redacted whole here (redactKeyMarkup).
 func (r *Redactor) joinRun(tokens []xml.Token, run *textRun) {
 	if len(run.at) < 2 {
 		return
@@ -1417,11 +1429,59 @@ func (r *Redactor) joinRun(tokens []xml.Token, run *textRun) {
 	if clean == strings.Join(run.clean, "") {
 		return
 	}
+	redactKeyMarkup(tokens, run.markup, joined.String())
 	for _, k := range run.at[1:] {
 		tokens[k] = nil
 	}
 	tokens[run.at[0]] = xml.CharData(joined.String())
 	run.at, run.clean = run.at[:1], []string{clean}
+}
+
+// redactKeyMarkup replaces with "[REDACTED]" each comment and instruction of
+// markup (textRun) that stands inside a private key of text, the text of its
+// run. Both come in the order of the text, so one pass over them does.
+func redactKeyMarkup(tokens []xml.Token, markup [][2]int, text string) {
+	spans := keySpans(text)
+	k := 0
+	for _, m := range markup {
+		for k < len(spans) && spans[k][1] <= m[1] {
+			k++
+		}
+		if k == len(spans) {
+			return
+		}
+		if spans[k][0] >= m[1] {
+			continue
+		}
+		switch t := tokens[m[0]].(type) {
+		case xml.Comment:
+			tokens[m[0]] = xml.Comment(redacted)
+		case xml.ProcInst:
+			t.Inst = []byte(redacted)
+			tokens[m[0]] = t
+		}
+	}
+}
+
+// keySpans returns where text holds a private key, as Redact removes it, in
+// order and apart: from each begin marker to its end marker, or to the end of
+// the text when that was cut off (pemPattern), and from the start of the text
+// to the last end marker outside those (pemEndPattern), which takes the keys
+// before it.
+func keySpans(text string) [][]int {
+	spans := pemPattern.FindAllStringIndex(text, -1)
+	ends := pemEndMarker.FindAllStringIndex(text, -1)
+	k := len(spans) - 1
+	for _, end := range slices.Backward(ends) {
+		for k >= 0 && spans[k][0] > end[0] {
+			k--
+		}
+		if k < 0 || spans[k][1] < end[1] {
+			// No key before it holds this end marker.
+			return append([][]int{{0, end[1]}}, spans[k+1:]...)
+		}
+	}
+	return spans
 }
 
 // xmlTexts lists the values of XML tokens that redactSiblings redacts: each

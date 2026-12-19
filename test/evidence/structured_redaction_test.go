@@ -1331,6 +1331,20 @@ func TestWriteFileRedactsAKeyBodyInACommentOrAnInstruction(t *testing.T) {
 			`<line>` + testKeyEnd + `</line><fact>` + slaveRowCount + `</fact></run>`,
 		"markers in instructions": `<run><?pi -----BEGIN PRIVATE KEY-----?><line>SYNTHETICKEYBODY</line>` +
 			`<?pi ` + testKeyEnd + `?><fact>` + slaveRowCount + `</fact></run>`,
+		// The text around the markup is merged into one text, and the markup
+		// stays after it: what was between the markers is still removed.
+		"a body in a comment of one text": `<run><line>` + testKeyBegin + `<!--SYNTHETICKEYBODY-->` + testKeyEnd +
+			`</line><fact>` + slaveRowCount + `</fact></run>`,
+		"a body in an instruction of one text": `<run><line>` + testKeyBegin + `<?pi SYNTHETICKEYBODY?>` + testKeyEnd +
+			`</line><fact>` + slaveRowCount + `</fact></run>`,
+		"a body in markup and text of one text": `<run><line>` + testKeyBegin + `<!--SYNTHETICKEYBODYAAAA-->` +
+			`SYNTHETICKEYBODYBBBB<?pi SYNTHETICKEYBODYCCCC?>` + testKeyEnd + `</line><fact>` + slaveRowCount +
+			`</fact></run>`,
+		"a body in a comment of one text without its begin marker": `<run><line>SYNTHETICKEYBODYAAAA` +
+			`<!--SYNTHETICKEYBODYBBBB-->` + testKeyEnd + `</line><fact>` + slaveRowCount + `</fact></run>`,
+		"a body in markup of one text without its end marker": `<run><line>key ` + testKeyBegin +
+			`<!--SYNTHETICKEYBODYAAAA-->SYNTHETICKEYBODYBBBB<!--SYNTHETICKEYBODYCCCC--></line><fact>` +
+			slaveRowCount + `</fact></run>`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			data := writeRedacted(t, NewRedactor(), testXMLFile, in)
@@ -1494,5 +1508,29 @@ func requireStoredWithin(t *testing.T, dir string, b *StateBundle, limit int64) 
 	}
 	if stored != b.stored {
 		t.Errorf("the index accounts %d bytes, the files hold %d", b.stored, stored)
+	}
+}
+
+// keySpans finds a private key where Redact removes one: a key between its
+// markers, a key whose end marker was cut off, and the text from the start up
+// to an end marker that no key before it holds, which takes those keys.
+func TestKeySpansFindsTheKeysThatRedactRemoves(t *testing.T) {
+	for in, want := range map[string]string{
+		"a " + testKeyBegin + " b " + testKeyEnd + " c":                      "a [REDACTED] c",
+		"a " + testKeyBegin + " b":                                           "a [REDACTED]",
+		"a " + testKeyEnd + " b " + testKeyBegin + " c " + testKeyEnd + " d": "[REDACTED] b [REDACTED] d",
+		testKeyBegin + " a " + testKeyEnd + " b " + testKeyEnd + " c":        "[REDACTED] c",
+		"no key": "no key",
+	} {
+		var got strings.Builder
+		last := 0
+		for _, s := range keySpans(in) {
+			got.WriteString(in[last:s[0]] + redacted)
+			last = s[1]
+		}
+		got.WriteString(in[last:])
+		if got.String() != want || string(NewRedactor().Redact([]byte(in))) != want {
+			t.Errorf("keySpans(%q) removes to %q, want %q as Redact does", in, got.String(), want)
+		}
 	}
 }
