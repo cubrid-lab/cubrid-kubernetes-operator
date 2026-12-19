@@ -866,3 +866,76 @@ func TestRunS15FailsATimedOutDrainWithMoreMissingThanTheQuarantineRead(t *testin
 		t.Fatalf("S15 = %s %q, want a fail naming the unanswered second eviction", s15.Result, s15.Reason)
 	}
 }
+
+// stopsClient reports whether script is the run's stop of client id.
+func stopsClient(script, id string) bool {
+	return strings.Contains(script, "/tmp/"+id+".pid") && strings.Contains(script, "kill")
+}
+
+// The write quarantine is recorded until every client has stopped: the
+// clients are stopped one after another, and a quarantine with another
+// reason that starts and ends while the first is stopping, when the others
+// still write, fails the run.
+func TestRunS15RecordsTheQuarantineWhileTheClientsStop(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, q := newS15QuarantineFixture(t, cfg)
+	answer := f.clientHook
+	f.clientHook = func(script string) (string, error, bool) {
+		if stopsClient(script, s15Clients[0]) {
+			ctx := t.Context()
+			other := &databasev1alpha1.WriteQuarantine{GenerationID: "g2", Revision: 1, StartTime: metav1.Now(),
+				Reason: databasev1alpha1.WriteQuarantinedMultipleMasters}
+			if err := q.setQuarantine(ctx, f.runner.Client, other, nil); err != nil {
+				return "", err, true
+			}
+			time.Sleep(50 * time.Millisecond)
+			if err := q.setQuarantine(ctx, f.runner.Client, nil, nil); err != nil {
+				return "", err, true
+			}
+		}
+		return answer(script)
+	}
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 failed")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if s15.Result != evidence.Fail ||
+		!strings.Contains(s15.Reason, string(databasev1alpha1.WriteQuarantinedMultipleMasters)) {
+		t.Fatalf("S15 = %s %q, want a fail naming the quarantine with reason %s seen while the clients stopped",
+			s15.Result, s15.Reason, databasev1alpha1.WriteQuarantinedMultipleMasters)
+	}
+}
+
+// When the last read of the write quarantine, after the clients stopped,
+// fails, the record does not show the quarantine until the clients stopped:
+// a run that would otherwise pass is blocked.
+func TestRunS15BlocksAPassWhenTheLastQuarantineReadFails(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, _ := newS15QuarantineFixture(t, cfg)
+	answer, read := f.clientHook, f.haClusterRead
+	var stopping bool
+	f.clientHook = func(script string) (string, error, bool) {
+		if stopsClient(script, s15Clients[0]) {
+			f.mu.Lock()
+			stopping = true
+			f.mu.Unlock()
+		}
+		return answer(script)
+	}
+	f.haClusterRead = func(ctx context.Context, c client.WithWatch, key client.ObjectKey) error {
+		f.mu.Lock()
+		fail := stopping
+		f.mu.Unlock()
+		if fail {
+			return errors.New("the API server is not reachable")
+		}
+		return read(ctx, c, key)
+	}
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 blocked")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if s15.Result != evidence.Blocked || !strings.Contains(s15.Reason, "write quarantine") {
+		t.Fatalf("S15 = %s %q, want blocked on the unread quarantine", s15.Result, s15.Reason)
+	}
+}

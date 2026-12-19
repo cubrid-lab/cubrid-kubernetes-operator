@@ -1026,8 +1026,9 @@ select the same runs.
      quarantine meets this expectation instead. The Pending replacement
      cannot answer, so the Operator names the member unverified and closes
      `-rw` (ADR-0005 section 8, #1220). From the accepted eviction of the
-     member until the clients stop, also while the drain is confirmed, after
-     the uncordon and during the stable period, the run records the first
+     member until every client has stopped, also while the drain is
+     confirmed, after the uncordon, during the stable period and while the
+     clients are stopped one after another, the run records the first
      quarantine the cluster's status shows (`writeQuarantinedAt`,
      `writeQuarantineReason`), every quarantine generation and change of its
      reason with when it started, the last read that still showed it
@@ -1102,6 +1103,10 @@ select the same runs.
    made: the Pod's deletion, the drain, the Pending replacement, the degraded
    cluster, the promotion for `drain-master-node` and the budget's answer to
    the second eviction. Otherwise the time limit fails S15 as before.
+
+   The quarantine is read once more after every client has stopped. When
+   that last read fails, the record does not show the quarantine until the
+   clients stopped, so a run that would otherwise pass is blocked.
 
    A budget that refused the member's eviction while every member was ready
    fails S15: ADR-0012 allows one.
