@@ -623,9 +623,9 @@ const credentialFieldKey = `(?i)((?:password|passwd|token|secret[_-]?access[_-]?
 // multilinePatterns are the quoted forms of fieldPatterns, and the quoted
 // password of CREATE USER and ALTER USER, over line breaks up to the closing
 // quote, and curl -u user:password in a command that a backslash continues
-// on the next line, as a shell script writes it: a password, or a user and
-// password, that quotes open runs to the closing quote, over line breaks. A string of a JSON or XML
-// document is redacted on its own, and its line breaks are no longer the
+// on the next line, as a shell script writes it; a quoted curl password, or a
+// quoted user and password, runs to its closing quote. A string of a JSON or
+// XML document is redacted on its own, and its line breaks are no longer the
 // escape \n of the serialized file; so a complete quoted credential that runs
 // over a line break inside one string is removed whole (redactValue). The
 // raw text of a log is not redacted with these.
@@ -1098,18 +1098,16 @@ type keyRecord struct {
 	field string
 }
 
-// follow marks the strings that continue the private key whose marker is
-// texts[i] in the records of a JSON Lines text after it (step 1) or before it
-// (step -1), as a log that writes a key one line to a record holds them: the
-// string of the same field in each next record, while it is base64 at least
-// minKeyChunk long or the header of an encrypted key, and a shorter one of
-// base64 as the last line of the key, next to its end marker (lenient, for
-// the record beside the end marker; going forward, the record before a
-// string with an end marker). A blank string is passed over. Nothing else
-// of those records is marked, and the records of other fields are not
-// searched: records keeps the string of each field of each line, built on
-// the first call, so each call takes time in proportion to the records it
-// marks. It returns records.
+// follow marks the strings that continue the key whose marker texts[i] holds
+// in the next records of a JSON Lines text (step 1) or the records before it
+// (step -1), as a log that writes a key one line to a record holds them. It
+// looks only at the string of the same field in each record, and marks it
+// while it is the header of an encrypted key or base64 at least minKeyChunk
+// long; a shorter line of base64 is taken only as the last line of the key,
+// beside its end marker (lenient going back from it). A blank string is
+// passed over; the other fields of the records stay. records, built on the
+// first call and returned, finds the string of a field on a line at once, so
+// a call takes time in proportion to the records it marks.
 func (records keyRecords) follow(texts []structuredText, whole []bool, i, step int, lenient bool) keyRecords {
 	s := texts[i]
 	if s.line == 0 {
