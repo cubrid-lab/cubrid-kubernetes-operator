@@ -523,6 +523,15 @@ func s15DrainRecord() *s15Record {
 		SecondMember: testMemberHA0, Evictions: []s15Eviction{}}
 }
 
+// withoutClosureSlack judges acknowledgements from the moment the path was
+// seen closed, for the tests of how they are classified.
+func withoutClosureSlack(t *testing.T) {
+	t.Helper()
+	slack := s15ClosureSlack
+	s15ClosureSlack = 0
+	t.Cleanup(func() { s15ClosureSlack = slack })
+}
+
 // A quarantine, each change of its reason and each release are recorded;
 // a quarantine seen again after a release clears the release.
 func TestS15QuarantineSeenRecordsEveryQuarantineAndItsRelease(t *testing.T) {
@@ -596,6 +605,7 @@ func TestS15QuarantineSeenRecordsANewGenerationWithoutASeenRelease(t *testing.T)
 // not judged; earlier and later acknowledgements and unanswered operations
 // are neither.
 func TestS15ClientsAcknowledgedWhileClosedAreJudgedByTheAcknowledgement(t *testing.T) {
+	withoutClosureSlack(t)
 	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
 	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
 	ev := func(n int, op, event string) workload.Event { return workload.Event{T: sec(n), OpID: op, Event: event} }
@@ -639,6 +649,7 @@ func TestS15ClientsAcknowledgedWhileClosedAreJudgedByTheAcknowledgement(t *testi
 // reason within one generation keeps the path closed, and the time between
 // a new quarantine and the read that sees -rw closed again is not judged.
 func TestS15ClientsAcknowledgedWhileClosedJudgesEachQuarantine(t *testing.T) {
+	withoutClosureSlack(t)
 	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
 	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
 	ack := func(n int, op string) []workload.Event {
@@ -679,6 +690,7 @@ func TestS15ClientsAcknowledgedWhileClosedJudgesEachQuarantine(t *testing.T) {
 // came while the path was closed; released, it may have come after the
 // release and is recorded as near it. Neither counts as writes going on.
 func TestS15ProbesAcknowledgedWhileClosedWaitForTheNextRead(t *testing.T) {
+	withoutClosureSlack(t)
 	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
 	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
 	probe := func(id string, from int, outcome string) s15Probe {

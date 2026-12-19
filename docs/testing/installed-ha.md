@@ -1031,26 +1031,31 @@ select the same runs.
      quarantine the cluster's status shows (`writeQuarantinedAt`,
      `writeQuarantineReason`), every quarantine generation and change of its
      reason with when it started, the last read that still showed it
-     (`lastSeen`), when `-rw` was first seen without an endpoint during it
+     (`lastSeen`), when `-rw` was first seen closed during it
      (`readWriteClosedAt`) and when and how it ended (`writeQuarantines`:
-     released, reason changed, or replaced by a new generation between two
-     reads), and when `<cluster>-rw`
-     first has no endpoint (`readWriteClosedAt`), and goes on probing. A
+     released, reason or members changed, or replaced by a new generation
+     between two reads), and when `<cluster>-rw` was first seen closed
+     (`readWriteClosedAt`), and goes on probing. `-rw` is seen closed when
+     its Service has no endpoint and no read-write Broker Pod exists, as
+     S07 requires: an empty EndpointSlice next to a Broker still shutting
+     down does not show that the sessions it holds ended. A
      quarantine seen again after a release clears `writeQuarantineReleasedAt`.
      Each entry keeps the members the quarantine named (`members`); a
      change of members within one generation is recorded like a change of
      reason. Any recorded quarantine whose reason is not
-     `WriteQuarantinedMemberUnverified` fails S15, and so does such a
+     `WriteQuarantinedMemberUnverified` fails S15. So does such a
      quarantine that does not name the drained member, since it does not
-     show that the drained member caused it, and a release
+     show that the drained member caused it, and so does a release
      before the node is uncordoned, while the member still cannot answer; a
      generation first seen replaced before the uncordon counts as such a
      release. A generation replaced between two reads after the uncordon
      blocks S15 on the closed path, because the release between those reads
      was not seen. Each quarantine generation is judged on its own closed
-     span, from when `-rw` was seen without an endpoint during it until the
-     last read that still showed it; a change of reason within one
-     generation does not end the span, and a write between two
+     span, from 2 seconds after `-rw` was seen closed during it until the
+     last read that still showed it; an acknowledgement within those 2
+     seconds, which kube-proxy or the error of the clients' measured clock
+     offset may account for, is not judged, as in S07. A change of reason
+     or members within one generation does not end the span, and a write between two
      generations' spans is not judged by either. A write acknowledged within
      such a span, whenever it started, is a never-event: a probe whose
      acknowledgement lies within it (`acknowledgedAfterClosure`), or an

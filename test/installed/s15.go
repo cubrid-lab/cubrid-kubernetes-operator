@@ -852,8 +852,18 @@ func (h *haRun) secondEviction(ctx context.Context, rec *s15Record) error {
 	return nil
 }
 
+// s15ClosureSlack is how long after the run saw the read-write path closed
+// an operation may still have been acknowledged through what kube-proxy had
+// not yet changed, or on the clients' clock within the error of its
+// measured offset: acknowledgements in it are not judged, as S07 does
+// (s07ProbeSlack). Tests shorten it.
+var s15ClosureSlack = s07ProbeSlack
+
 // observeEndpoints records the endpoints of the read-write and read-only
-// Services whenever they change.
+// Services whenever they change. The read-write path is seen closed only
+// when its Service has no endpoint and no read-write Broker Pod exists, as
+// S07 requires: an empty EndpointSlice next to a Broker still shutting down
+// does not show that the sessions it holds ended.
 func (h *haRun) observeEndpoints(ctx context.Context, rec *s15Record) {
 	for _, service := range []string{haClusterName + "-rw", haClusterName + "-ro"} {
 		list := &discoveryv1.EndpointSliceList{}
@@ -883,10 +893,19 @@ func (h *haRun) observeEndpoints(ctx context.Context, rec *s15Record) {
 			rec.Endpoints = append(rec.Endpoints, s15Endpoints{T: time.Now().UTC(), Service: service,
 				Endpoints: endpoints})
 		}
-		if service == haClusterName+"-rw" && len(endpoints) == 0 {
+		if service == haClusterName+"-rw" && len(endpoints) == 0 && h.readWriteBrokersGone(ctx) {
 			rec.readWriteSeenClosed(time.Now().UTC())
 		}
 	}
+}
+
+// readWriteBrokersGone reports whether a read of the cluster's read-write
+// Broker Pods found none.
+func (h *haRun) readWriteBrokersGone(ctx context.Context) bool {
+	pods := &corev1.PodList{}
+	return h.Client.List(ctx, pods, client.InNamespace(h.cfg.Namespace),
+		client.MatchingLabels{instanceLabel: haClusterName, componentLabel: brokerComponent,
+			"database.cubrid.io/broker-access-mode": s07ReadWrite}) == nil && len(pods.Items) == 0
 }
 
 // readWriteSeenClosed records that the read-write Service was seen without
@@ -1271,6 +1290,17 @@ func (rec *s15Record) closures() []s15Closure {
 	return out
 }
 
+// judgedClosures are the closures acknowledgements are judged by: each
+// starts s15ClosureSlack after the path was seen closed. An
+// acknowledgement within the slack is not judged.
+func (rec *s15Record) judgedClosures() []s15Closure {
+	closures := rec.closures()
+	for i := range closures {
+		closures[i].From = closures[i].From.Add(s15ClosureSlack)
+	}
+	return closures
+}
+
 // acknowledgedIn says whether an acknowledgement known to lie between
 // earliest and latest came while one of closures kept the path closed
 // (confirmed), or else may have, because it may lie after the last read
@@ -1295,7 +1325,7 @@ func acknowledgedIn(closures []s15Closure, earliest, latest time.Time) (confirme
 // so a probe that started before a closure was seen was also answered
 // before it.
 func (rec *s15Record) judgeProbes() {
-	closures := rec.closures()
+	closures := rec.judgedClosures()
 	rec.AcknowledgedAfterClosure, rec.AcknowledgedAfterClosureUnconfirmed = nil, nil
 	for _, p := range rec.Probes {
 		if p.Outcome != workload.Acknowledged {
@@ -1373,7 +1403,7 @@ func (rec *s15Record) replacedUnseen() *time.Time {
 // does. offset turns the run's clock into the clients' clock.
 func (rec *s15Record) clientsAcknowledgedWhileClosed(events map[string][]workload.Event, ids []string,
 	offset time.Duration) (confirmed, unconfirmed []string) {
-	closures := rec.closures()
+	closures := rec.judgedClosures()
 	for i := range closures {
 		closures[i].From, closures[i].Closed = closures[i].From.Add(offset), closures[i].Closed.Add(offset)
 		if r := closures[i].Reopened; r != nil {

@@ -43,6 +43,8 @@ import (
 // the node is schedulable again and the replacement runs, the quarantine is
 // released and the endpoint comes back. The clients' histories are written
 // on their own clock, which runs testS15ClockSkew ahead of the run's.
+// Acknowledgements are judged from the moment the run saw the path closed,
+// without s15ClosureSlack, unless a test sets it.
 
 // testS15ClockSkew is how far the nodes' clocks run ahead of the run's in
 // the quarantine runs, within maxClockOffset.
@@ -76,6 +78,11 @@ type s15QuarantineRun struct {
 	// connection after the uncordon, while the quarantine still keeps the
 	// read-write path closed.
 	openAckWhileClosed bool
+	// brokerFor, when set, keeps a read-write Broker Pod for that long after
+	// the read-write Service lost its endpoint, as a Broker still shutting
+	// down; ackAfterClose makes s15r1 acknowledge a write that long after
+	// the endpoint went.
+	brokerFor, ackAfterClose time.Duration
 	// members, when set, are the members the quarantine names in place of
 	// the evicted one.
 	members []string
@@ -99,7 +106,10 @@ func rwSlice(namespace string) *discoveryv1.EndpointSlice {
 // Operator's write quarantine played as described above.
 func newS15QuarantineFixture(t *testing.T, cfg HAConfig) (*haFixture, *s15QuarantineRun) {
 	t.Helper()
-	f, s := newS15Fixture(t, cfg, rwSlice(cfg.Namespace))
+	slack := s15ClosureSlack
+	s15ClosureSlack = 0
+	t.Cleanup(func() { s15ClosureSlack = slack })
+	f, s := newS15Fixture(t, cfg, rwSlice(cfg.Namespace), rwBroker(cfg.Namespace))
 	f.clockSkew = testS15ClockSkew
 	q := &s15QuarantineRun{s: s, histories: map[string]string{}}
 	f.evicted = q.evict
@@ -153,10 +163,16 @@ func (q *s15QuarantineRun) evict(ctx context.Context, c client.Client, obj clien
 	return q.close(ctx, c)
 }
 
-// close takes the read-write Service's endpoint away.
+// close takes the read-write Service's endpoint away and, unless brokerFor
+// keeps it, the read-write Broker Pod.
 func (q *s15QuarantineRun) close(ctx context.Context, c client.Client) error {
 	if err := c.Delete(ctx, rwSlice(q.s.f.cfg.Namespace)); err != nil {
 		return err
+	}
+	if q.brokerFor == 0 {
+		if err := c.Delete(ctx, rwBroker(q.s.f.cfg.Namespace)); client.IgnoreNotFound(err) != nil {
+			return err
+		}
 	}
 	q.s.f.mu.Lock()
 	q.closedAt, q.closed = time.Now().UTC(), true
@@ -169,11 +185,25 @@ func (q *s15QuarantineRun) close(ctx context.Context, c client.Client) error {
 func (q *s15QuarantineRun) clusterRead(ctx context.Context, c client.WithWatch, _ client.ObjectKey) error {
 	q.s.f.mu.Lock()
 	due := q.quarantined && !q.closed && q.closedAt.IsZero() && time.Since(q.startedAt) >= q.closeDelay
+	brokerGone := q.brokerFor > 0 && q.closed && time.Since(q.closedAt) >= q.brokerFor
 	q.s.f.mu.Unlock()
+	if brokerGone {
+		if err := c.Delete(ctx, rwBroker(q.s.f.cfg.Namespace)); client.IgnoreNotFound(err) != nil {
+			return err
+		}
+	}
 	if !due {
 		return nil
 	}
 	return q.close(ctx, c)
+}
+
+// rwBroker is a read-write Broker Pod of the run's cluster, on a node the
+// drain leaves alone.
+func rwBroker(namespace string) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: haClusterName + "-broker-rw-7f9c", UID: "broker-rw",
+		Namespace: namespace, Labels: map[string]string{instanceLabel: haClusterName, componentLabel: brokerComponent,
+			"database.cubrid.io/broker-access-mode": "rw"}}, Spec: corev1.PodSpec{NodeName: "node-2"}}
 }
 
 // podRead holds the replacement for testS15ReleaseHold after its node is
@@ -223,6 +253,9 @@ func (q *s15QuarantineRun) release(ctx context.Context, c client.WithWatch) erro
 		return err
 	}
 	if err := c.Create(ctx, rwSlice(q.s.f.cfg.Namespace)); err != nil {
+		return err
+	}
+	if err := c.Create(ctx, rwBroker(q.s.f.cfg.Namespace)); err != nil {
 		return err
 	}
 	q.s.f.mu.Lock()
@@ -310,6 +343,13 @@ func (q *s15QuarantineRun) history(id string) string {
 			workload.Acknowledged})
 	}
 	switch {
+	case id == s15Clients[0] && q.ackAfterClose > 0:
+		answers = append(answers, s15Answer{clock(q.closedAt, q.ackAfterClose), workload.Acknowledged},
+			s15Answer{clock(q.closedAt, q.ackAfterClose+time.Millisecond), workload.Failed})
+		for i := range 20 {
+			answers = append(answers, s15Answer{clock(q.releasedAt, time.Duration(5+20*i)*time.Millisecond),
+				workload.Acknowledged})
+		}
 	case id != s15OpenClient:
 		answers = append(answers, s15Answer{clock(q.closedAt, time.Millisecond), workload.Failed},
 			s15Answer{clock(q.closedAt, 2*time.Millisecond), workload.Failed})
@@ -628,5 +668,53 @@ func TestRunS15RequiresTheQuarantineToNameTheDrainedMember(t *testing.T) {
 		!slices.Equal(rec.WriteQuarantines[0].Members, []string{testMemberLast}) {
 		t.Fatalf("S15 = %s %q, quarantines %+v; want a fail naming the quarantine of %s alone", s15.Result,
 			s15.Reason, rec.WriteQuarantines, testMemberLast)
+	}
+}
+
+// The read-write path counts as closed only once the run saw both no
+// endpoint and no read-write Broker Pod: an empty EndpointSlice next to a
+// Broker still shutting down does not show that the sessions it holds
+// ended. A write acknowledged then is not judged, so it is no never-event.
+func TestRunS15JudgesTheClosedPathFromWhenTheReadWriteBrokersAreGone(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, q := newS15QuarantineFixture(t, cfg)
+	q.brokerFor, q.ackAfterClose = 20*time.Millisecond, 5*time.Millisecond
+	if err := f.runner.RunHA(t.Context(), cfg); err != nil {
+		t.Fatalf("RunHA() = %v", err)
+	}
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if rec.ReadWriteClosedAt == nil || rec.ReadWriteClosedAt.Before(q.closedAt.Add(q.brokerFor)) ||
+		len(rec.ClientsAcknowledgedAfterClosure) != 0 {
+		t.Fatalf("readWriteClosedAt %v (endpoint gone at %v, Broker %s later), acknowledged while closed %v; "+
+			"want the path closed once the Broker was gone and no never-event", rec.ReadWriteClosedAt, q.closedAt,
+			q.brokerFor, rec.ClientsAcknowledgedAfterClosure)
+	}
+}
+
+// An acknowledgement within s15ClosureSlack after the run saw the
+// read-write path closed is not judged: kube-proxy may still have routed
+// it, and the clients' clock offset is measured, not exact.
+func TestRunS15DoesNotJudgeAcknowledgementsWithinTheClosureSlack(t *testing.T) {
+	for name, tc := range map[string]struct {
+		slack time.Duration
+		pass  bool
+	}{
+		"within the slack":        {slack: time.Second, pass: true},
+		"without a slack, judged": {pass: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testS15Config(t, FaultDrainSlaveNode)
+			f, q := newS15QuarantineFixture(t, cfg)
+			s15ClosureSlack = tc.slack
+			q.ackAfterClose = 30 * time.Millisecond
+			if err := f.runner.RunHA(t.Context(), cfg); (err == nil) != tc.pass {
+				t.Fatalf("RunHA() = %v, want S15 passed %t", err, tc.pass)
+			}
+			rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+			if judged := len(rec.ClientsAcknowledgedAfterClosure) > 0; judged == tc.pass {
+				t.Fatalf("acknowledged while closed %v; want it judged %t", rec.ClientsAcknowledgedAfterClosure,
+					!tc.pass)
+			}
+		})
 	}
 }
