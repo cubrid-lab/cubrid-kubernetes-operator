@@ -685,3 +685,60 @@ func TestWriteFileKeepsTheNamespacesOfXML(t *testing.T) {
 		t.Errorf("x.xml decodes to %q, want %q:\n%s", got, want, data)
 	}
 }
+
+// A registered value that is the body of a JSON escape, such as u003c of the
+// escape json.Marshal writes for <, cannot be removed from an Event whose
+// message holds < without breaking the escape. The snapshot then either
+// stores valid JSON and counts the bytes of its file, or reports the source
+// unavailable and leaves the Event for the next checkpoint to store; it never
+// writes a file that does not decode while it counts the Event stored.
+func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T) {
+	dir := t.TempDir()
+	f := newFakeState()
+	f.lists[StateEvents] = testStateList(
+		`{"metadata":{"name":"lt","uid":"lt"},"reason":"SQLRowMismatch","message":"row count 3 < 4",` +
+			`"lastTimestamp":"2026-11-06T09:01:00Z","involvedObject":{"kind":"Pod","name":"ha-1"}}`)
+	b := NewStateBundle(dir, testLogScenario, NewRedactor("u003c"), f, testStatePlan(), DefaultStateLimits(),
+		NewLogBudget(1<<30, time.Hour), testStateSince)
+	b.Checkpoint(t.Context(), LogsAfterVerdict)
+
+	// The index is read from memory: as any file WriteFile stores, it falls
+	// back to the raw redaction when a structured one keeps the value.
+	var source StateSource
+	for _, s := range b.checkpoint().Sources {
+		if s.Source == StateEvents {
+			source = s
+		}
+	}
+	_, marked := b.events["lt"]
+	switch {
+	case source.Status == LogCollected:
+		data, err := os.ReadFile(filepath.Join(dir, source.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !json.Valid(data) {
+			t.Errorf("the Events source is collected, but its file is not valid JSON:\n%s", data)
+		}
+	case source.Status == LogUnavailable:
+		if marked || source.File != "" || source.Stored != 0 {
+			t.Errorf("the unavailable Events source claims the Event stored: %+v, marked %v", source, marked)
+		}
+	default:
+		t.Errorf("the Events source = %+v, want collected or unavailable", source)
+	}
+	var stored int64
+	for _, s := range b.checkpoint().Sources {
+		if s.File == "" {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(dir, s.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored += info.Size()
+	}
+	if stored != b.stored {
+		t.Errorf("the index accounts %d bytes, the files hold %d", b.stored, stored)
+	}
+}

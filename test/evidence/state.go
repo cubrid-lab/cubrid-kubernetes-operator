@@ -527,7 +527,8 @@ func (b *StateBundle) store(list StateList, items []stateItem, room int64, sourc
 			return
 		}
 		rel := b.rel(b.checkpoint().Name + "/" + fileName(list.Source) + ".json")
-		if err := b.redactor.writeObjects(b.dir, rel, append(clean, '\n')); err != nil {
+		written, err := b.redactor.writeObjects(b.dir, rel, append(clean, '\n'))
+		if err != nil {
 			b.setProblem(err)
 			source.Status, source.Reason = LogUnavailable, "the file could not be written: "+
 				indexReason(b.redactor, err.Error())
@@ -535,8 +536,8 @@ func (b *StateBundle) store(list StateList, items []stateItem, room int64, sourc
 		}
 		source.File = rel
 		source.Stored = kept
-		b.stored += int64(len(clean)) + 1
-		b.budget.spendBytes(int64(len(clean)) + 1)
+		b.stored += written
+		b.budget.spendBytes(written)
 		// Only now is an Event stored, so a later checkpoint may count it as
 		// unchanged, and the index may name the objects the file holds.
 		for _, item := range items[len(items)-kept:] {

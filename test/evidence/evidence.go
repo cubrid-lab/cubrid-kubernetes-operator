@@ -1225,13 +1225,20 @@ func (r *Redactor) WriteFile(dir, rel string, data []byte) error {
 // object, ends with. A second redaction across the objects would take a
 // value of an object that its own redaction kept, and change the bytes
 // that were counted (#254). Data that is not JSON is redacted as raw text.
-func (r *Redactor) writeObjects(dir, rel string, data []byte) error {
-	return r.writeFile(dir, rel, data, func(_ string, data []byte) []byte {
-		if clean, ok := r.redactJSONStrings(data, r.redactEach); ok && !r.holdsSecret(clean) {
-			return clean
-		}
-		return r.Redact(data)
-	})
+// It returns the size of the file it wrote. The bytes it writes must be JSON:
+// when only the raw redaction removes a value, and that breaks the document,
+// as a value that is the body of an escape such as u003c does, nothing is
+// written and an error says why, so that the caller counts nothing stored.
+func (r *Redactor) writeObjects(dir, rel string, data []byte) (int64, error) {
+	clean, ok := r.redactJSONStrings(data, r.redactEach)
+	if !ok || r.holdsSecret(clean) {
+		clean = r.Redact(data)
+	}
+	if !json.Valid(clean) {
+		return 0, errors.New("the redacted snapshot is not valid JSON")
+	}
+	err := r.writeFile(dir, rel, clean, func(_ string, data []byte) []byte { return data })
+	return int64(len(clean)), err
 }
 
 // writeFile stores data at rel below dir, as WriteFile says, once redact has
