@@ -738,9 +738,10 @@ Before setting the annotation, check and record each item in your change
 record. Stop at the first item you cannot confirm; the quarantine stays in
 force while you investigate.
 
-- [ ] The quarantine you are releasing: its reason, `startTime`,
-      `generationID` and recorded members, read from
-      `status.writeQuarantine` just before the release.
+- [ ] The quarantine you are reviewing: its reason, `startTime`,
+      `generationID`, `revision` and recorded members, read together from
+      `status.writeQuarantine` before you start the checks below. The
+      review covers this generation and revision only.
 - [ ] CUBRID reports exactly one active master: `cubrid heartbeat status`,
       run on every member that can be reached, names the same member as
       master, and the cluster's status agrees. Record which member it is.
@@ -763,7 +764,13 @@ force while you investigate.
       writes acknowledged by a member that was not fenced, or missing from
       the master that remains, may be lost (ADR-0005, section 8).
 - [ ] The release token is read after the members were reviewed, immediately
-      before the annotation is set.
+      before the annotation is set, in the same read as the quarantine's
+      `generationID` and `revision`, and both still equal the values
+      recorded in the first item. A new member, a member removed or found
+      in another Pod, or a change of reason raises the revision and
+      replaces the token, so a token of a later revision can cover a member
+      you did not review. If either value changed, repeat the review
+      for the new revision.
 
 **Before releasing after a change of master** (`WriteQuarantinedMasterChanged`,
 or `WriteQuarantinedMultipleMasters` where the master that remains is not the
@@ -799,13 +806,21 @@ The Operator kept the write path closed with `WriteQuarantinedMasterChanged`
   Releasing in this state is a decision to accept that loss.
 
 Then set the quarantine's current `status.writeQuarantine.releaseToken` as an
-annotation:
+annotation, only while its generation and revision are the ones you reviewed:
 
 ```sh
 NS="<namespace>"
-TOKEN=$(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.writeQuarantine.releaseToken}')
-kubectl -n "$NS" annotate cubridcluster <name> database.cubrid.io/release-write-quarantine="$TOKEN" --overwrite
+REVIEWED="<generationID> <revision>"   # the values recorded in the first checklist item
+set -- $(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.writeQuarantine.generationID} {.status.writeQuarantine.revision} {.status.writeQuarantine.releaseToken}')
+if [ "$#" -eq 3 ] && [ "$1 $2" = "$REVIEWED" ]; then
+  kubectl -n "$NS" annotate cubridcluster <name> database.cubrid.io/release-write-quarantine="$3" --overwrite
+else
+  echo "The quarantine is not the reviewed generation and revision ($REVIEWED); review its members again" >&2
+fi
 ```
+
+If the members change between that read and the annotation, the controller
+ignores the annotation, because its token is no longer the current one.
 
 A member whose former Pod's end the kubelet confirmed (a record in
 `status.memberTerminations`) is spared a quarantine for 90 seconds, and a

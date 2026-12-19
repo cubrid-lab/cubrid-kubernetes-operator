@@ -512,9 +512,15 @@ only you can read, outside the evidence root (it holds lab inventory values;
 never attach it to an issue or PR):
 
 ```bash
-( umask 077; export -p | grep -E '^declare -x (LAB_KUBECONFIG|LAB_CLUSTER_UID|OPERATOR_NAMESPACE|OPERATOR_DEPLOYMENT|LAB_STORAGE_CLASS|SEED_ENDPOINT|SEED_BUCKET|SEED_SECRET_NAMESPACE|SEED_SECRET|CANDIDATE|MANAGER_REF|IM_REF|CLIENT_REF|RUN_ID|EVIDENCE_DIR|SAMPLER_DIR)=' > ../soak-env.sh )
+( umask 077; set -o noclobber; export -p | grep -E '^declare -x (LAB_KUBECONFIG|LAB_CLUSTER_UID|OPERATOR_NAMESPACE|OPERATOR_DEPLOYMENT|LAB_STORAGE_CLASS|SEED_ENDPOINT|SEED_BUCKET|SEED_SECRET_NAMESPACE|SEED_SECRET|CANDIDATE|MANAGER_REF|IM_REF|CLIENT_REF|RUN_ID|EVIDENCE_DIR|SAMPLER_DIR)=' > ../soak-env.sh ) && ls -l ../soak-env.sh
 echo "$RUN_ID"
 ```
+
+The `umask` sets owner-only access only on a file it creates, so
+`noclobber` refuses to write over an existing `../soak-env.sh`, which could
+have wider access. If the command reports that the file exists, it is left
+from an earlier run: delete it (`rm ../soak-env.sh`) and run the command
+again. `ls -l` must show `-rw-------`.
 
 In every other terminal, from the same harness clone, load that file instead
 of running the `export` lines again; running `export RUN_ID=…$(date …)` a
@@ -589,18 +595,43 @@ clients `soak1` and then `soak2` in the `workload-client` Pod, waits until
 `soak2` has 10 acknowledged operations in `/tmp/soak2.jsonl`, and records
 `startedAt` right after that wait (`startBackgroundClientWith`,
 `test/installed/s06.go`; `test/installed/soak.go`). Wait for that file to
-reach 10 acknowledged operations, reading it every 30 seconds:
+reach 10 acknowledged operations, reading it every 30 seconds. The loop
+stops without a start signal if the run namespace disappears after it was
+seen (the harness ended and cleaned up, for example because a client did not
+start and the soak ended as blocked), or after one hour. Each `kubectl` call
+is limited to 60 seconds, so a request that hangs cannot hold the loop:
 
 ```bash
+NS="cubrid-lab-$RUN_ID"
+deadline=$(( $(date +%s) + 3600 ))
+seen_ns=0
+start_seen=0
 while :; do
-  n=$(KUBECONFIG="$LAB_KUBECONFIG" kubectl --context <context> -n "cubrid-lab-$RUN_ID" exec workload-client -c client -- sh -c 'grep -c "\"acknowledged\"" /tmp/soak2.jsonl 2>/dev/null' || true)
-  [ "${n:-0}" -ge 10 ] 2>/dev/null && break
+  n=$(KUBECONFIG="$LAB_KUBECONFIG" timeout 60 kubectl --context <context> -n "$NS" exec workload-client -c client -- sh -c 'grep -c "\"acknowledged\"" /tmp/soak2.jsonl 2>/dev/null' || true)
+  if [ "${n:-0}" -ge 10 ] 2>/dev/null; then start_seen=1; break; fi
+  # Empty output with exit 0 means the namespace does not exist; a failed read is not counted.
+  if ns=$(KUBECONFIG="$LAB_KUBECONFIG" timeout 60 kubectl --context <context> get namespace "$NS" -o name --ignore-not-found); then
+    if [ -n "$ns" ]; then seen_ns=1
+    elif [ "$seen_ns" = 1 ]; then echo "the run namespace was removed before soak2 had 10 acknowledged operations"; break; fi
+  fi
+  if [ "$(date +%s)" -ge "$deadline" ]; then echo "no start signal within one hour"; break; fi
   sleep 30
 done
-date -u +%Y-%m-%dT%H:%M:%SZ | tee ../soak-started-seen-$RUN_ID.txt
+if [ "$start_seen" = 1 ]; then
+  date -u +%Y-%m-%dT%H:%M:%SZ | tee ../soak-started-seen-$RUN_ID.txt
+else
+  date -u +"%Y-%m-%dT%H:%M:%SZ start readings missing: no start signal" | tee ../soak-start-missing-$RUN_ID.txt
+fi
 ```
 
-Then read the sizes at once:
+The one-hour limit is a reviewer's choice, not a harness bound
+**[recommendation, not a documented rule]**: the clients start after LAB01
+(about 10 minutes on earlier runs), and the harness allows each client
+2 minutes to start (`s06ClientStart`, `test/installed/s06.go`). Start the
+loop right after starting the soak.
+
+Only if `../soak-started-seen-$RUN_ID.txt` was written, read the sizes at
+once:
 
 ```sh
 for m in ha-0 ha-1 ha-2; do
@@ -617,9 +648,10 @@ next to these reading times in the review. The harness notices the same file
 on its own poll (`-poll`, 3 s by default), so `startedAt` can be a few
 seconds after the signal; the readings should otherwise come within a few
 minutes of `startedAt`. **[Not confirmed]**: this start signal is read from
-the harness code and has not been used on a lab run. If the file never
-reaches 10 acknowledged operations, or the readings and `startedAt` are far
-apart, record that the start readings are missing; the soak is then blocked
+the harness code and has not been used on a lab run. If the loop ends
+without a start signal (it then writes `soak-start-missing-$RUN_ID.txt`), or
+the readings and `startedAt` are far apart, record that the start readings
+are missing; the soak is then blocked
 (criterion 10).
 
 **4. Leave it running.** Do not stop the run to shorten it. Watch only with
