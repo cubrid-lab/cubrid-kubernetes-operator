@@ -783,6 +783,11 @@ func (s structuredText) in(scope int) bool { return scope < 0 || slices.Contains
 // with: it is in the record of s, or it is the same field of a record of the
 // same scope.
 func (s structuredText) follows(next structuredText) bool {
+	if s.record < 0 {
+		// A value outside any object or array, such as a line of a JSONL
+		// file, is a record of its own: nothing that comes after it is in it.
+		return false
+	}
 	return next.record == s.record || next.in(s.record) ||
 		s.field != "" && next.field == s.field && next.scope == s.scope
 }
@@ -818,6 +823,9 @@ func (r *Redactor) redactSiblings(texts []structuredText) []string {
 				whole[i], open = true, false
 			case s.keyPart(lenient):
 				whole[i] = true
+			case strings.TrimSpace(t) == "":
+				// A blank string between the parts of a key does not end it;
+				// it stays as it is.
 			default:
 				open = false
 			}
@@ -897,6 +905,12 @@ func (r *Redactor) redactJSONStrings(data []byte, redact func([]structuredText) 
 		if err := dec.Decode(&value); errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
+			return nil, false
+		}
+		// Values run together, such as 1"x", decode one after the other but
+		// are no JSON or JSONL text, and scanJSON would misread them.
+		if end := dec.InputOffset(); end < int64(len(data)) &&
+			strings.IndexByte(" \t\r\n", data[end]) < 0 {
 			return nil, false
 		}
 	}
@@ -1009,11 +1023,14 @@ func scanJSON(data []byte) (found []jsonString, texts []structuredText, ok bool)
 // is a member name.
 func scanJSONString(data []byte, i int) (s jsonString, ok bool) {
 	end := i + 1
-	for data[end] != '"' {
+	for end < len(data) && data[end] != '"' {
 		if data[end] == '\\' {
 			end++
 		}
 		end++
+	}
+	if end >= len(data) {
+		return s, false
 	}
 	end++
 	var text string

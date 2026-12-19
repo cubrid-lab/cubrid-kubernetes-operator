@@ -576,3 +576,66 @@ func TestSummaryKeepsTheNextScenarioWhenAReasonEndsWithACredentialPrefix(t *test
 		})
 	}
 }
+
+// Values run together without a separator, such as 1"x y", decode as two
+// values but are not a JSON or JSONL file; writing them must fall back to the
+// raw redaction instead of reading past the end of the text.
+func TestWriteFileRedactsValuesRunTogetherAsRawText(t *testing.T) {
+	r := NewRedactor("s3cr3t-value")
+	for _, rel := range []string{"run.json", "run.jsonl"} {
+		dir := t.TempDir()
+		if err := r.WriteFile(dir, rel, []byte(`1"x y"`)); err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != `1"x y"` {
+			t.Errorf("%s: the raw redaction changed text without a credential: %q", rel, data)
+		}
+	}
+}
+
+// Each line of a JSONL file is a record of its own: a line that ends with a
+// credential prefix must not take the next line with it.
+func TestWriteFileKeepsTheNextJSONLRecordAfterACredentialPrefix(t *testing.T) {
+	dir := t.TempDir()
+	r := NewRedactor("s3cr3t-value")
+	if err := r.WriteFile(dir, "lines.jsonl", []byte("\"Authorization: Bearer \"\n\"healthy\"\n")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "lines.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"healthy"`) {
+		t.Errorf("the second record was redacted: %s", data)
+	}
+}
+
+// A blank string between the begin marker of a private key and its body does
+// not end the key: the body is still removed.
+func TestWriteFileRedactsAKeyBodyAfterABlankSibling(t *testing.T) {
+	const body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+	dir := t.TempDir()
+	r := NewRedactor("s3cr3t-value")
+	doc := `["-----BEGIN PRIVATE KEY-----","","` + body + `","a verdict"]`
+	if err := r.WriteFile(dir, "key.json", []byte(doc)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "key.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), body) {
+		t.Errorf("the key body was kept: %s", data)
+	}
+	var got []string
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("key.json does not decode: %v\n%s", err, data)
+	}
+	if len(got) != 4 || got[1] != "" || got[3] != "a verdict" {
+		t.Errorf("the blank string or the verdict changed: %q", got)
+	}
+}
