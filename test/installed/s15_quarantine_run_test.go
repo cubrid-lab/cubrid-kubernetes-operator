@@ -783,3 +783,36 @@ func TestRunS15FailsWhenTheQuarantineIsReleasedBeforeTheMemberReturns(t *testing
 			"Operator's release recorded", s15.Result, s15.Reason, rec.WriteQuarantines)
 	}
 }
+
+// A never-event the run recorded is in the result however the run ends:
+// here the read-write path reopens while the quarantine is still in force,
+// seen while the member rejoins, and the run then ends during the stable
+// period, before it reads the clients' histories. No client acknowledged a
+// write while the path was closed, yet the run fails on the reopening
+// rather than being left blocked.
+func TestRunS15KeepsARecordedReopeningWhenTheRunEndsEarly(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	cfg.StablePeriod = 10 * time.Second
+	f, q := newS15QuarantineFixture(t, cfg)
+	q.reopenEarly = true
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	q.onRelease = func(ctx context.Context, c client.WithWatch) error {
+		time.AfterFunc(300*time.Millisecond, cancel)
+		return q.release(ctx, c)
+	}
+	if err := f.runner.RunHA(ctx, cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 failed")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if rec.ClientsRead || len(rec.ReadWriteReopened) == 0 || len(rec.ClientsAcknowledgedAfterClosure) != 0 {
+		t.Fatalf("clientsRead %t, reopened %v, clients acknowledged while closed %v; want the run to end before it "+
+			"read the clients, with a reopening and no acknowledgement recorded", rec.ClientsRead,
+			rec.ReadWriteReopened, rec.ClientsAcknowledgedAfterClosure)
+	}
+	if s15.Result != evidence.Fail || !strings.Contains(strings.Join(s15.NeverEvents, "; "), "endpoint again") {
+		t.Fatalf("S15 = %s %q, never-events %v; want a fail whose never-events name the reopening", s15.Result,
+			s15.Reason, s15.NeverEvents)
+	}
+}

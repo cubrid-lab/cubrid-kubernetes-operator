@@ -2166,6 +2166,7 @@ func (h *haRun) runS15(ctx context.Context) (result evidence.Scenario) {
 		if clientsStarted {
 			h.endS15Clients(ctx, rec, &result)
 		}
+		s15KeepNeverEvents(rec, &result)
 		if result.Measurements == nil {
 			result.Measurements = s15Measurements(rec, clients)
 		}
@@ -2458,17 +2459,17 @@ func (h *haRun) endS15Clients(ctx context.Context, rec *s15Record, result *evide
 	}
 	if !rec.ClientsRead {
 		rec.ClientHistories = h.keepClientHistories(ctx, ids, s15File(rec.Variant, "clients/"))
-		h.judgeKeptHistories(rec, result)
+		h.judgeKeptHistories(rec)
 	}
 }
 
 // judgeKeptHistories judges the histories S15 kept without reading them, as
 // finishS15 judges those it read, so that a run that ended early does not
 // leave an acknowledgement while the read-write path was closed out of its
-// result: a never-event found there fails it, whatever else it came to. A
-// history that could not be kept or read, and one of s15OpenClient that is
-// not its own consistent history, judges nothing.
-func (h *haRun) judgeKeptHistories(rec *s15Record, result *evidence.Scenario) {
+// record; s15KeepNeverEvents then fails the result on it, whatever else it
+// came to. A history that could not be kept or read, and one of
+// s15OpenClient that is not its own consistent history, judges nothing.
+func (h *haRun) judgeKeptHistories(rec *s15Record) {
 	if rec.ReadWriteClosedAt == nil || h.rec.Client == nil {
 		return
 	}
@@ -2489,13 +2490,22 @@ func (h *haRun) judgeKeptHistories(rec *s15Record, result *evidence.Scenario) {
 		events[k.Client] = read
 	}
 	rec.judgeClientHistories(events, time.Duration(rec.ClockOffsets[h.rec.Client.Node]*float64(time.Second)))
-	if len(rec.ClientsAcknowledgedAfterClosure) == 0 {
+}
+
+// s15KeepNeverEvents puts every never-event the record shows into the
+// result and fails it, however the run ended: a reopening of the
+// read-write path seen while the member rejoined, for example, stays in the
+// result when the run then ends during the stable period. A result without
+// a never-event is left as it is.
+func s15KeepNeverEvents(rec *s15Record, result *evidence.Scenario) {
+	never := s15NeverEvents(rec)
+	if len(never) == 0 {
 		return
 	}
-	result.NeverEvents = s15NeverEvents(rec)
+	result.NeverEvents = never
 	if result.Result != evidence.Fail {
 		result.Result = evidence.Fail
-		result.Reason = strings.Join(result.NeverEvents, "; ") + "; " + result.Reason
+		result.Reason = strings.Join(never, "; ") + "; " + result.Reason
 	}
 }
 
