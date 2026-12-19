@@ -745,6 +745,12 @@ var (
 	// keyMaterial is a text that may be a line, or a part, of a private key's
 	// base64 body: nothing but base64 and line breaks.
 	keyMaterial = regexp.MustCompile(`\A[A-Za-z0-9+/=\r\n]+\z`)
+	// keyHeader is a header line of an encrypted private key in PEM form,
+	// which comes between its begin marker and its body.
+	keyHeader = regexp.MustCompile(`\A(?:Proc-Type|DEK-Info):[^\r\n]*\z`)
+	// urlPasswordStart is the start of a text that continues a URL whose user
+	// and colon end the text before it: the password up to its @.
+	urlPasswordStart = regexp.MustCompile(`\A[^@\s/]+@`)
 )
 
 // minKeyChunk is the shortest text taken for a part of a key that continues
@@ -768,13 +774,20 @@ const redactionProbe = "Zq7redactionprobe7qZ"
 // records of one scope: the JSON member name, or the XML element name and the
 // attribute name. A credential prefix that ends a string reaches only the
 // next string of its own record, or the same field of the next record, as
-// the next line of a list of objects (#254).
+// the next line of a list of objects (#254). inObject is set on the value of
+// a member of a JSON object: the other members of that object are fields of
+// their own, such as the timestamp of an Event after its message, so a
+// prefix that ends it reaches only the same field of the next record.
+//
+// A JSON number or literal is a structuredText too, so that a prefix that
+// ends the string before it takes it and not the string after it.
 type structuredText struct {
-	text   string
-	path   []int
-	scope  int
-	record int
-	field  string
+	text     string
+	path     []int
+	scope    int
+	record   int
+	field    string
+	inObject bool
 }
 
 func (s structuredText) in(scope int) bool { return scope < 0 || slices.Contains(s.path, scope) }
@@ -788,8 +801,27 @@ func (s structuredText) follows(next structuredText) bool {
 		// file, is a record of its own: nothing that comes after it is in it.
 		return false
 	}
-	return next.record == s.record || next.in(s.record) ||
-		s.field != "" && next.field == s.field && next.scope == s.scope
+	if s.field != "" && next.field == s.field && next.scope == s.scope {
+		return true
+	}
+	return !s.inObject && (next.record == s.record || next.in(s.record))
+}
+
+func (s structuredText) blank() bool { return strings.TrimSpace(s.text) == "" }
+
+func (s structuredText) header() bool { return keyHeader.MatchString(strings.TrimSpace(s.text)) }
+
+// continues reports whether next, the string after s, is the credential whose
+// start s ends with: a credential pattern that reaches the end of s would
+// take next as its value. A URL whose user and colon end s takes next up to
+// its @, as the password of that URL.
+func (r *Redactor) continues(s, next structuredText) bool {
+	clean := string(r.Redact([]byte(s.text)))
+	if string(r.Redact([]byte(s.text+redactionProbe))) == clean+redacted {
+		return true
+	}
+	return urlPasswordStart.MatchString(next.text) &&
+		string(r.Redact([]byte(s.text+redactionProbe+"@"))) == clean+redacted+"@"
 }
 
 func (s structuredText) keyPart(lenient bool) bool {
@@ -800,56 +832,35 @@ func (s structuredText) keyPart(lenient bool) bool {
 // redactSiblings redacts each string as Redact does, and also what the
 // redaction of the serialized text reached past the end of a string (#254):
 //   - every string between the markers of a private key laid out over sibling
-//     strings, and the siblings of a marker cut off, while they are base64;
+//     strings, whatever it holds, as a log prefix or a timestamp;
+//   - the siblings of a marker whose other marker was cut off, while they are
+//     base64, the header of an encrypted key or blank;
 //   - the string that follows one that ends with the start of a credential,
 //     such as "curl -u user:", "Bearer " or a JDBC URL up to its password,
 //     in the same record or as the same field of the next record (follows).
 //
 // A part of a key that continues a key cut inside a string is taken only when
 // it is at least minKeyChunk long, so that a short value beside a diagnostic,
-// such as a verdict, stays.
+// such as a verdict, stays. A blank string stays as it is.
 func (r *Redactor) redactSiblings(texts []structuredText) []string {
-	out := make([]string, len(texts))
-	whole := make([]bool, len(texts))
-	open, lenient := false, false
-	scope := -1
+	whole := markKeys(texts)
 	for i, s := range texts {
-		t := s.text
-		if open {
-			switch {
-			case !s.in(scope):
-				open = false
-			case pemEndMarker.MatchString(t):
-				whole[i], open = true, false
-			case s.keyPart(lenient):
-				whole[i] = true
-			case strings.TrimSpace(t) == "":
-				// A blank string between the parts of a key does not end it;
-				// it stays as it is.
-			default:
-				open = false
+		if opensKey(s.text) {
+			continue
+		}
+		next := i + 1
+		if s.inObject {
+			// The rest of the object of s holds other fields: what may
+			// continue s is the same field of the next record.
+			for next < len(texts) && (texts[next].record == s.record || texts[next].in(s.record)) {
+				next++
 			}
 		}
-		if end := pemEndMarker.FindStringIndex(t); !whole[i] && end != nil &&
-			!pemBeginMarker.MatchString(t[:end[0]]) {
-			// The end of a key whose begin is not in this string.
-			back := strings.TrimSpace(t[:end[0]]) == ""
-			for j := i - 1; j >= 0 && !whole[j] && texts[j].in(s.scope) && texts[j].keyPart(back); j-- {
-				whole[j] = true
-			}
-		}
-		begins, ends := pemBeginMarker.FindAllStringIndex(t, -1), pemEndMarker.FindAllStringIndex(t, -1)
-		if len(begins) > 0 && (len(ends) == 0 || ends[len(ends)-1][0] < begins[len(begins)-1][0]) {
-			// A key that this string does not end.
-			open, scope = true, s.scope
-			lenient = strings.TrimSpace(t[begins[len(begins)-1][1]:]) == ""
-		} else if i+1 < len(texts) && s.follows(texts[i+1]) {
-			clean := string(r.Redact([]byte(t)))
-			if string(r.Redact([]byte(t+redactionProbe))) == clean+redacted {
-				whole[i+1] = true
-			}
+		if next < len(texts) && s.follows(texts[next]) && r.continues(s, texts[next]) {
+			whole[next] = true
 		}
 	}
+	out := make([]string, len(texts))
 	for i, s := range texts {
 		if whole[i] && s.text != "" {
 			out[i] = redacted
@@ -860,31 +871,114 @@ func (r *Redactor) redactSiblings(texts []structuredText) []string {
 	return out
 }
 
+// opensKey reports whether t begins a private key that it does not end.
+func opensKey(t string) bool {
+	begins, ends := pemBeginMarker.FindAllStringIndex(t, -1), pemEndMarker.FindAllStringIndex(t, -1)
+	return len(begins) > 0 && (len(ends) == 0 || ends[len(ends)-1][0] < begins[len(begins)-1][0])
+}
+
+// markKeys reports which strings are parts of a private key laid out over
+// sibling strings (redactSiblings).
+func markKeys(texts []structuredText) []bool {
+	whole := make([]bool, len(texts))
+	for i := 0; i < len(texts); i++ {
+		s, t := texts[i], texts[i].text
+		if end := pemEndMarker.FindStringIndex(t); !whole[i] && end != nil &&
+			!pemBeginMarker.MatchString(t[:end[0]]) {
+			// The end of a key whose begin is not in this string.
+			markKeyRun(texts, whole, i, -1, strings.TrimSpace(t[:end[0]]) == "")
+		}
+		if !opensKey(t) {
+			continue
+		}
+		// Every string up to the end marker of the key, in the same scope, is
+		// a part of it.
+		end := i + 1
+		for end < len(texts) && texts[end].in(s.scope) && !pemEndMarker.MatchString(texts[end].text) {
+			end++
+		}
+		if end == len(texts) || !texts[end].in(s.scope) {
+			// The end marker was cut off.
+			begins := pemBeginMarker.FindAllStringIndex(t, -1)
+			markKeyRun(texts, whole, i, 1, strings.TrimSpace(t[begins[len(begins)-1][1]:]) == "")
+			continue
+		}
+		for j := i + 1; j <= end; j++ {
+			whole[j] = !texts[j].blank()
+		}
+		// The string with the end marker may begin another key.
+		i = end - 1
+	}
+	return whole
+}
+
+// markKeyRun marks the siblings of the marker texts[i], in the direction of
+// step, as parts of its key while they are base64 (keyPart), the header of an
+// encrypted key, or blank, which stays as it is.
+func markKeyRun(texts []structuredText, whole []bool, i, step int, lenient bool) {
+	scope := texts[i].scope
+	for j := i + step; j >= 0 && j < len(texts) && !whole[j] && texts[j].in(scope); j += step {
+		if texts[j].blank() {
+			continue
+		}
+		if !texts[j].keyPart(lenient) && !texts[j].header() {
+			return
+		}
+		whole[j] = true
+	}
+}
+
 // jsonString is a string of a JSON text: where it is, and how it is redacted.
 type jsonString struct {
 	start, end int
 	name       bool
 	// member is set on the value of a member named like a credential, which
-	// is replaced whole; number on such a value that is a number.
-	member, number bool
+	// is replaced whole, also when it is a number.
+	member bool
 	// literal is set on a number, true, false or null that is not such a
-	// member's value. It is replaced whole when it holds a registered
-	// credential, as a PIN written as a number may.
+	// member's value. It is replaced whole, by the string "[REDACTED]", when
+	// it holds a registered credential, as a PIN written as a number may, or
+	// when it continues the credential whose start the string before it ends
+	// with.
 	literal bool
 	text    string
 }
 
-// redactJSON redacts a JSON text, one value or several as in JSON Lines, a
-// string at a time: each string is decoded, redacted (redactSiblings), and
-// encoded again. So a pattern that runs to a space, to a colon, or to the end
-// or from the start of the text stops at the end of its string, and cannot
-// take the quote that closes it (#254). The value of a member named like a
-// credential is replaced whole, as a string, also when it is a number; an
-// object or an array under such a name is redacted inside. Everything outside
-// the strings is kept byte for byte. ok is false when data is not JSON; the
-// caller then redacts it as raw text.
+// redactJSON redacts a JSON text that holds one value a string at a time:
+// each string is decoded, redacted (redactSiblings), and encoded again. So a
+// pattern that runs to a space, to a colon, or to the end or from the start
+// of the text stops at the end of its string, and cannot take the quote that
+// closes it (#254). The value of a member named like a credential is replaced
+// whole, as a string, also when it is a number; an object or an array under
+// such a name is redacted inside. Everything outside the strings is kept byte
+// for byte. ok is false when data is not one JSON value, such as two values
+// run together or separated by a space; the caller then redacts it as raw
+// text.
 func (r *Redactor) redactJSON(data []byte) (clean []byte, ok bool) {
+	if !json.Valid(data) {
+		return nil, false
+	}
 	return r.redactJSONStrings(data, r.redactSiblings)
+}
+
+// redactJSONLines is redactJSON for a JSON Lines text: each line holds one
+// value, or nothing but space. ok is false when a line holds anything else.
+func (r *Redactor) redactJSONLines(data []byte) (clean []byte, ok bool) {
+	if !validJSONLines(data) {
+		return nil, false
+	}
+	return r.redactJSONStrings(data, r.redactSiblings)
+}
+
+// validJSONLines reports whether each line of data holds one JSON value or
+// nothing but space.
+func validJSONLines(data []byte) bool {
+	for line := range bytes.Lines(data) {
+		if len(bytes.TrimSpace(line)) > 0 && !json.Valid(line) {
+			return false
+		}
+	}
+	return true
 }
 
 // redactEach redacts each string on its own, as Redact does.
@@ -896,24 +990,10 @@ func (r *Redactor) redactEach(texts []structuredText) []string {
 	return out
 }
 
-// redactJSONStrings is redactJSON, with redact for the strings that are not
-// member names.
+// redactJSONStrings is redactJSON, with redact for the strings, numbers and
+// literals that are not member names. The caller checked that data is one
+// JSON value, or JSON Lines.
 func (r *Redactor) redactJSONStrings(data []byte, redact func([]structuredText) []string) (clean []byte, ok bool) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	for {
-		var value json.RawMessage
-		if err := dec.Decode(&value); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			return nil, false
-		}
-		// Values run together, such as 1"x", decode one after the other but
-		// are no JSON or JSONL text, and scanJSON would misread them.
-		if end := dec.InputOffset(); end < int64(len(data)) &&
-			strings.IndexByte(" \t\r\n", data[end]) < 0 {
-			return nil, false
-		}
-	}
 	found, texts, ok := scanJSON(data)
 	if !ok {
 		return nil, false
@@ -924,12 +1004,10 @@ func (r *Redactor) redactJSONStrings(data []byte, redact func([]structuredText) 
 	for _, s := range found {
 		out = append(out, data[last:s.start]...)
 		last = s.end
-		clean := s.text
-		switch {
-		case s.name:
+		var clean string
+		if s.name {
 			clean = string(r.Redact([]byte(s.text)))
-		case s.number, s.literal:
-		default:
+		} else {
 			clean = values[v]
 			v++
 		}
@@ -937,7 +1015,7 @@ func (r *Redactor) redactJSONStrings(data []byte, redact func([]structuredText) 
 		case s.member:
 			out = append(out, `"`+redacted+`"`...)
 		case s.literal:
-			if string(r.Redact([]byte(s.text))) != s.text {
+			if clean != s.text {
 				out = append(out, `"`+redacted+`"`...)
 			} else {
 				out = append(out, data[s.start:s.end]...)
@@ -971,6 +1049,7 @@ func scanJSON(data []byte) (found []jsonString, texts []structuredText, ok bool)
 		}
 		return -1
 	}
+	inObject := func() bool { return len(arrays) > 0 && !arrays[len(arrays)-1] }
 	inArray := func() int {
 		for k, array := range slices.Backward(arrays) {
 			if array {
@@ -992,13 +1071,15 @@ func scanJSON(data []byte) (found []jsonString, texts []structuredText, ok bool)
 				field = s.text
 			} else {
 				texts = append(texts, structuredText{text: s.text, path: slices.Clone(path), scope: inArray(),
-					record: record(), field: field})
+					record: record(), field: field, inObject: inObject()})
 				field = ""
 			}
 			found = append(found, s)
 			i = s.end
 		case c == '-' || c >= '0' && c <= '9' || c == 't' || c == 'f' || c == 'n':
 			s := scanJSONScalar(data, i, member)
+			texts = append(texts, structuredText{text: s.text, path: slices.Clone(path), scope: inArray(),
+				record: record(), field: field, inObject: inObject()})
 			found = append(found, s)
 			member, field = false, ""
 			i = s.end
@@ -1045,7 +1126,7 @@ func scanJSONString(data []byte, i int) (s jsonString, ok bool) {
 }
 
 // scanJSONScalar reads the number or literal that starts at data[i]. The
-// decoder checked the text, so it runs to the next structural character or
+// caller checked that the text is JSON, so it runs to the next structural character or
 // space. A number that is the value of a member named like a credential
 // (member) is replaced whole; any other number, and true, false and null,
 // only when it holds a registered credential.
@@ -1056,7 +1137,7 @@ func scanJSONScalar(data []byte, i int, member bool) jsonString {
 	}
 	s.end, s.text = i, string(data[s.start:i])
 	if c := data[s.start]; member && c != 't' && c != 'f' && c != 'n' {
-		s.member, s.number = true, true
+		s.member = true
 	} else {
 		s.literal = true
 	}
@@ -1065,25 +1146,15 @@ func scanJSONScalar(data []byte, i int, member bool) jsonString {
 
 // redactXML redacts an XML document a text or an attribute value at a time,
 // for the reason redactJSON does (redactSiblings), and encodes it again. An
-// attribute named like a credential is replaced whole, and the text of a
-// comment, a directive or a processing instruction is redacted as raw text.
-// ok is false when data is not XML; the caller then redacts it as raw text.
+// attribute named like a credential is replaced whole, unless it declares a
+// namespace prefix; the text of a comment or a processing instruction is
+// redacted as raw text, and a directive a quoted value at a time
+// (redactDirective). Text that a CDATA section splits is one text, as the
+// element holds it. ok is false when data is not XML; the caller then redacts
+// it as raw text.
 func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
-	var (
-		tokens []xml.Token
-		texts  []structuredText
-		at     [][2]int // the token, and the attribute or -1 for a text
-		path   []int
-		names  []string // the names of the elements of path
-		ids    int
-	)
-	parent := func(depth int) int {
-		if depth > 0 && depth <= len(path) {
-			return path[depth-1]
-		}
-		return -1
-	}
+	var tokens []xml.Token
 	for {
 		token, err := dec.RawToken()
 		if errors.Is(err, io.EOF) {
@@ -1094,12 +1165,46 @@ func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
 		}
 		token = xml.CopyToken(token)
 		switch t := token.(type) {
+		case xml.CharData:
+			// A CDATA section is a token of its own, beside the text around it.
+			if n := len(tokens); n > 0 {
+				if prev, text := tokens[n-1].(xml.CharData); text {
+					tokens[n-1] = append(prev, t...)
+					continue
+				}
+			}
+		case xml.Comment:
+			token = xml.Comment(r.Redact(t))
+		case xml.Directive:
+			// A DOCTYPE may declare an entity whose text is a credential.
+			token = xml.Directive(r.redactDirective(t))
+		case xml.ProcInst:
+			t.Inst = r.Redact(t.Inst)
+			token = t
+		}
+		tokens = append(tokens, token)
+	}
+	var (
+		texts []structuredText
+		at    [][2]int // the token, and the attribute or -1 for a text
+		path  []int
+		names []string // the names of the elements of path
+		ids   int
+	)
+	parent := func(depth int) int {
+		if depth > 0 && depth <= len(path) {
+			return path[depth-1]
+		}
+		return -1
+	}
+	for k, token := range tokens {
+		switch t := token.(type) {
 		case xml.StartElement:
 			ids++
 			for i, a := range t.Attr {
 				texts = append(texts, structuredText{text: a.Value, path: slices.Clone(path), scope: parent(len(path)),
 					record: ids, field: t.Name.Local + "@" + a.Name.Local})
-				at = append(at, [2]int{len(tokens), i})
+				at = append(at, [2]int{k, i})
 			}
 			path = append(path, ids)
 			names = append(names, t.Name.Local)
@@ -1116,25 +1221,19 @@ func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
 				}
 				texts = append(texts, structuredText{text: string(t), path: slices.Clone(path),
 					scope: parent(len(path) - 1), record: parent(len(path) - 1), field: name})
-				at = append(at, [2]int{len(tokens), -1})
+				at = append(at, [2]int{k, -1})
 			}
-		case xml.Comment:
-			token = xml.Comment(r.Redact(t))
-		case xml.Directive:
-			// A DOCTYPE may declare an entity whose text is a credential.
-			token = xml.Directive(r.Redact(t))
-		case xml.ProcInst:
-			t.Inst = r.Redact(t.Inst)
-			token = t
 		}
-		tokens = append(tokens, token)
 	}
 	for i, clean := range r.redactSiblings(texts) {
 		switch t := tokens[at[i][0]].(type) {
 		case xml.StartElement:
 			// An attribute named like a credential is replaced whole, as the
-			// value of a JSON member of that name is.
-			if a := t.Attr[at[i][1]]; a.Value != "" && credentialMember.MatchString(a.Name.Local) {
+			// value of a JSON member of that name is. A namespace declaration
+			// such as xmlns:token names a prefix, and its value is a namespace
+			// URI that the qualified names of the document depend on.
+			if a := t.Attr[at[i][1]]; a.Value != "" && a.Name.Space != "xmlns" &&
+				credentialMember.MatchString(a.Name.Local) {
 				clean = redacted
 			}
 			t.Attr[at[i][1]].Value = clean
@@ -1166,6 +1265,26 @@ func (r *Redactor) redactXML(data []byte) (clean []byte, ok bool) {
 	return out.Bytes(), true
 }
 
+// quotedValue is a quoted literal of a directive, such as an entity value.
+var quotedValue = regexp.MustCompile(`"[^"]*"|'[^']*'`)
+
+// redactDirective redacts the text of a directive, such as a DOCTYPE, a quoted
+// value at a time and each text between them on its own, so that a pattern
+// that runs to a space, as that of curl -u user:password does, cannot take
+// the quote, the bracket or the > that close an entity declaration.
+func (r *Redactor) redactDirective(d []byte) []byte {
+	out := make([]byte, 0, len(d))
+	last := 0
+	for _, m := range quotedValue.FindAllIndex(d, -1) {
+		out = append(out, r.Redact(d[last:m[0]])...)
+		out = append(out, d[m[0]])
+		out = append(out, r.Redact(d[m[0]+1:m[1]-1])...)
+		out = append(out, d[m[1]-1])
+		last = m[1]
+	}
+	return append(out, r.Redact(d[last:])...)
+}
+
 // rawName is a name as the document wrote it, prefix and all. RawToken
 // leaves a namespace prefix, such as p of p:report or xmlns of xmlns:p, in
 // Space, which the encoder would take for a namespace URI and bind anew; as
@@ -1181,26 +1300,63 @@ func rawName(name xml.Name) xml.Name {
 // redactFile redacts the content of the file rel. A .json, .jsonl or .xml file
 // that holds what its name says is redacted a string at a time, so that it
 // stays decodable; anything else, a log above all, is redacted as raw text,
-// where a part of a private key takes the rest of the text with it.
-func (r *Redactor) redactFile(rel string, data []byte) []byte {
+// where a part of a private key takes the rest of the text with it. A
+// registered value that the structured redaction kept, in a place it does not
+// redact such as an element name, is then removed by the redaction of the raw
+// text of the structured result, never of data: what the structured
+// redaction removed, as a value written as a character reference or an
+// escape, does not come back. When that leaves a file that was valid JSON,
+// JSON Lines or XML invalid, it returns an error and nothing is to be stored.
+func (r *Redactor) redactFile(rel string, data []byte) ([]byte, error) {
 	var clean []byte
 	ok := false
 	switch filepath.Ext(rel) {
-	case ".json", ".jsonl":
+	case ".json":
 		clean, ok = r.redactJSON(data)
+	case ".jsonl":
+		clean, ok = r.redactJSONLines(data)
 	case ".xml":
 		clean, ok = r.redactXML(data)
 	}
-	if !ok || r.holdsSecret(clean) {
-		return r.Redact(data)
+	switch {
+	case !ok:
+		clean = r.Redact(data)
+	case r.holdsSecret(clean):
+		clean = r.Redact(clean)
 	}
-	return clean
+	if validStructured(rel, data) && !validStructured(rel, clean) {
+		return nil, fmt.Errorf("the redaction of %s would leave it undecodable", rel)
+	}
+	return clean, nil
+}
+
+// validStructured reports whether data is what the name rel says: one JSON
+// value for .json, one JSON value or nothing on each line for .jsonl, and a
+// well-formed document for .xml. It is false for any other name.
+func validStructured(rel string, data []byte) bool {
+	switch filepath.Ext(rel) {
+	case ".json":
+		return json.Valid(data)
+	case ".jsonl":
+		return validJSONLines(data)
+	case ".xml":
+		dec := xml.NewDecoder(bytes.NewReader(data))
+		for {
+			_, err := dec.Token()
+			if errors.Is(err, io.EOF) {
+				return true
+			}
+			if err != nil {
+				return false
+			}
+		}
+	}
+	return false
 }
 
 // holdsSecret reports whether data holds a value registered with Add, raw or
-// in one of its encodings. A structured redaction that kept one, in a place
-// it does not redact, gives way to the redaction of the raw text, which
-// removes it at the cost of the document's form.
+// in one of its encodings, as a structured redaction may keep one in a place
+// it does not redact.
 func (r *Redactor) holdsSecret(data []byte) bool {
 	if r == nil {
 		return false
@@ -1214,9 +1370,14 @@ func (r *Redactor) holdsSecret(data []byte) bool {
 // directories on the way. A path that leaves dir is refused. The file is
 // replaced by a rename, so a process killed during the write leaves the
 // previous content or the new one, never a part of it. A JSON or XML file is
-// redacted a string at a time (redactFile).
+// redacted a string at a time (redactFile); when its redaction would store a
+// valid file invalid, nothing is stored and an error says why.
 func (r *Redactor) WriteFile(dir, rel string, data []byte) error {
-	return r.writeFile(dir, rel, data, r.redactFile)
+	clean, err := r.redactFile(rel, data)
+	if err != nil {
+		return err
+	}
+	return writeFile(dir, rel, clean)
 }
 
 // writeObjects is WriteFile for a JSON document whose objects were each
@@ -1230,20 +1391,27 @@ func (r *Redactor) WriteFile(dir, rel string, data []byte) error {
 // as a value that is the body of an escape such as u003c does, nothing is
 // written and an error says why, so that the caller counts nothing stored.
 func (r *Redactor) writeObjects(dir, rel string, data []byte) (int64, error) {
-	clean, ok := r.redactJSONStrings(data, r.redactEach)
-	if !ok || r.holdsSecret(clean) {
+	var clean []byte
+	ok := json.Valid(data)
+	if ok {
+		clean, ok = r.redactJSONStrings(data, r.redactEach)
+	}
+	switch {
+	case !ok:
 		clean = r.Redact(data)
+	case r.holdsSecret(clean):
+		clean = r.Redact(clean)
 	}
 	if !json.Valid(clean) {
 		return 0, errors.New("the redacted snapshot is not valid JSON")
 	}
-	err := r.writeFile(dir, rel, clean, func(_ string, data []byte) []byte { return data })
+	err := writeFile(dir, rel, clean)
 	return int64(len(clean)), err
 }
 
-// writeFile stores data at rel below dir, as WriteFile says, once redact has
-// redacted it.
-func (r *Redactor) writeFile(dir, rel string, data []byte, redact func(rel string, data []byte) []byte) error {
+// writeFile stores data, redacted already, at rel below dir, as WriteFile
+// says.
+func writeFile(dir, rel string, data []byte) error {
 	if !filepath.IsLocal(rel) {
 		return fmt.Errorf("evidence path %q is outside the run directory", rel)
 	}
@@ -1255,7 +1423,7 @@ func (r *Redactor) writeFile(dir, rel string, data []byte, redact func(rel strin
 	if err != nil {
 		return err
 	}
-	_, err = tmp.Write(redact(rel, data))
+	_, err = tmp.Write(data)
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}

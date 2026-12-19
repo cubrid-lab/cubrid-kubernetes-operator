@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -651,28 +652,6 @@ func TestWriteFileRedactsAKeyBodyAfterABlankSibling(t *testing.T) {
 func TestWriteFileKeepsTheNamespacesOfXML(t *testing.T) {
 	in := `<p:report xmlns:p="urn:evidence" xmlns="urn:default">` +
 		`<case p:id="c1"/><p:fact>` + slaveRowCount + `</p:fact></p:report>`
-	names := func(data []byte) []string {
-		t.Helper()
-		var got []string
-		dec := xml.NewDecoder(bytes.NewReader(data))
-		for {
-			token, err := dec.Token()
-			if errors.Is(err, io.EOF) {
-				return got
-			}
-			if err != nil {
-				t.Fatalf("%v\n%s", err, data)
-			}
-			if start, ok := token.(xml.StartElement); ok {
-				got = append(got, start.Name.Space+" "+start.Name.Local)
-				for _, a := range start.Attr {
-					if a.Name.Space != "xmlns" && a.Name.Local != "xmlns" {
-						got = append(got, "@"+a.Name.Space+" "+a.Name.Local+"="+a.Value)
-					}
-				}
-			}
-		}
-	}
 	dir := t.TempDir()
 	if err := NewRedactor().WriteFile(dir, "x.xml", []byte(in)); err != nil {
 		t.Fatal(err)
@@ -681,7 +660,7 @@ func TestWriteFileKeepsTheNamespacesOfXML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := names(data), names([]byte(in)); !slices.Equal(got, want) {
+	if got, want := xmlExpandedNames(t, data), xmlExpandedNames(t, []byte(in)); !slices.Equal(got, want) {
 		t.Errorf("x.xml decodes to %q, want %q:\n%s", got, want, data)
 	}
 }
@@ -702,8 +681,8 @@ func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T
 		NewLogBudget(1<<30, time.Hour), testStateSince)
 	b.Checkpoint(t.Context(), LogsAfterVerdict)
 
-	// The index is read from memory: as any file WriteFile stores, it falls
-	// back to the raw redaction when a structured one keeps the value.
+	// The index is read from memory: as any JSON file WriteFile stores, it is
+	// refused when the raw redaction that removes the value would break it.
 	var source StateSource
 	for _, s := range b.checkpoint().Sources {
 		if s.Source == StateEvents {
@@ -741,4 +720,337 @@ func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T
 	if stored != b.stored {
 		t.Errorf("the index accounts %d bytes, the files hold %d", b.stored, stored)
 	}
+}
+
+// writeRedacted stores in through WriteFile under rel and returns what the
+// file holds.
+func writeRedacted(t *testing.T, r *Redactor, rel, in string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := r.WriteFile(dir, rel, []byte(in)); err != nil {
+		t.Fatalf("%s: %v", rel, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, rel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// xmlExpandedNames lists the expanded names of the elements and attributes
+// of an XML document, and the value of each attribute that is not a
+// namespace declaration.
+func xmlExpandedNames(t *testing.T, data []byte) []string {
+	t.Helper()
+	var got []string
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	for {
+		token, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return got
+		}
+		if err != nil {
+			t.Fatalf("%v\n%s", err, data)
+		}
+		if start, ok := token.(xml.StartElement); ok {
+			got = append(got, start.Name.Space+" "+start.Name.Local)
+			for _, a := range start.Attr {
+				if a.Name.Space != "xmlns" && a.Name.Local != "xmlns" {
+					got = append(got, "@"+a.Name.Space+" "+a.Name.Local+"="+a.Value)
+				}
+			}
+		}
+	}
+}
+
+// The members of a JSON object are fields of their own: a message that ends
+// with the start of a credential, such as a JDBC URL up to the password of
+// dba, does not take the timestamp, the object or the number that follow it
+// in the same object, so that a typed reader still decodes the Event (#254).
+// Strings of one array, and the same member of the next object, still do,
+// also when other members come between them.
+func TestWriteFileKeepsTheOtherMembersOfAnObjectAfterACredentialPrefix(t *testing.T) {
+	const message = "could not connect with jdbc:cubrid:ha-0:33000:demodb:dba:"
+	in := `{"message":"` + message + `","firstTimestamp":"2026-11-06T09:00:00Z",` +
+		`"involvedObject":{"kind":"Pod","name":"ha-0"},"note":"row count 3","count":3}` + "\n"
+	data := writeRedacted(t, NewRedactor(), "event.json", in)
+	var got struct {
+		Message        string    `json:"message"`
+		FirstTimestamp time.Time `json:"firstTimestamp"`
+		InvolvedObject struct {
+			Kind string `json:"kind"`
+			Name string `json:"name"`
+		} `json:"involvedObject"`
+		Note  string `json:"note"`
+		Count int    `json:"count"`
+	}
+	if err := json.Unmarshal([]byte(data), &got); err != nil {
+		t.Fatalf("event.json does not decode as an Event: %v\n%s", err, data)
+	}
+	if got.Message != message || got.FirstTimestamp.IsZero() || got.InvolvedObject.Kind != "Pod" ||
+		got.InvolvedObject.Name != "ha-0" || got.Note != "row count 3" || got.Count != 3 {
+		t.Errorf("event.json changed a member after the message:\n%s", data)
+	}
+
+	const secret = "synthetic-next-record-password"
+	in = `[{"line":"curl -sf -u admin:","level":"info","n":1},{"line":"` + secret + `","level":"info"}]`
+	data = writeRedacted(t, NewRedactor(), "lines.json", in)
+	var lines []map[string]any
+	if err := json.Unmarshal([]byte(data), &lines); err != nil {
+		t.Fatalf("lines.json does not decode: %v\n%s", err, data)
+	}
+	if strings.Contains(data, secret) || len(lines) != 2 || lines[0]["level"] != "info" || lines[0]["n"] != 1.0 ||
+		lines[1]["level"] != "info" {
+		t.Errorf("lines.json kept the password of the next record or changed another member:\n%s", data)
+	}
+}
+
+// A private key laid out over sibling strings or elements loses every string
+// between its begin and end markers, also a line that a log prefix, an
+// indent or a timestamp starts, and a blank string between its body and its
+// end marker. A key whose end marker was cut off keeps its span open over the
+// Proc-Type and DEK-Info headers of an encrypted key and over a blank string.
+// The strings outside the key stay, and the document still decodes.
+func TestWriteFileRedactsEveryLineOfAKeyBetweenItsMarkers(t *testing.T) {
+	const verdict = "a verdict of fail"
+	layouts := map[string][]string{
+		"a key whose lines carry a timestamp or an indent": {verdict, "-----BEGIN PRIVATE KEY-----",
+			"2026-12-19T10:00:00Z SYNTHETICPREFIXEDKEYLINE1", "    SYNTHETICPREFIXEDKEYLINE2",
+			"I1219 10:00:00.000 key.go:1] SYNTHETICPREFIXEDKEYLINE3", "-----END PRIVATE KEY-----", verdict},
+		"an encrypted key whose end marker was cut off": {verdict, "-----BEGIN RSA PRIVATE KEY-----",
+			"Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF", "",
+			"SYNTHETICENCRYPTEDKEYBODY1", verdict},
+		"a key body separated from its end marker by a blank string": {verdict,
+			"SYNTHETICBLANKSEPARATEDKEYBODY1", "", "-----END PRIVATE KEY-----", verdict},
+	}
+	for name, lines := range layouts {
+		t.Run(name+" in JSON", func(t *testing.T) {
+			doc, err := json.Marshal(map[string]any{"lines": lines})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := writeRedacted(t, NewRedactor(), "x.json", string(doc)+"\n")
+			var got struct {
+				Lines []string `json:"lines"`
+			}
+			if err := json.Unmarshal([]byte(data), &got); err != nil {
+				t.Fatalf("x.json does not decode: %v\n%s", err, data)
+			}
+			if strings.Contains(data, "SYNTHETIC") {
+				t.Errorf("x.json keeps a part of the key:\n%s", data)
+			}
+			if len(got.Lines) != len(lines) || got.Lines[0] != verdict || got.Lines[len(lines)-1] != verdict {
+				t.Errorf("x.json lost a string outside the key:\n%s", data)
+			}
+		})
+		t.Run(name+" in XML", func(t *testing.T) {
+			var b strings.Builder
+			b.WriteString("<run>")
+			for _, l := range lines {
+				b.WriteString("<line>")
+				_ = xml.EscapeText(&b, []byte(l))
+				b.WriteString("</line>")
+			}
+			b.WriteString("</run>\n")
+			data := writeRedacted(t, NewRedactor(), "x.xml", b.String())
+			var got struct {
+				Lines []string `xml:"line"`
+			}
+			if err := xml.Unmarshal([]byte(data), &got); err != nil {
+				t.Fatalf("x.xml does not decode: %v\n%s", err, data)
+			}
+			if strings.Contains(data, "SYNTHETIC") {
+				t.Errorf("x.xml keeps a part of the key:\n%s", data)
+			}
+			if len(got.Lines) != len(lines) || got.Lines[0] != verdict || got.Lines[len(lines)-1] != verdict {
+				t.Errorf("x.xml lost a string outside the key:\n%s", data)
+			}
+		})
+	}
+}
+
+// A URL whose user and colon end one string, and whose password and @ start
+// the next, loses that password, as the redaction of the raw text removed it.
+func TestWriteFileRedactsAURLPasswordInTheNextString(t *testing.T) {
+	const secret = "synthetic-url-password"
+	for rel, in := range map[string]string{
+		"x.json": `["https://user:","` + secret + `@db-host:8443","row count 3"]`,
+		"x.xml":  `<run><line>https://user:</line><line>` + secret + `@db-host:8443</line></run>`,
+	} {
+		data := writeRedacted(t, NewRedactor(), rel, in)
+		if strings.Contains(data, secret) {
+			t.Errorf("%s keeps the password:\n%s", rel, data)
+		}
+	}
+}
+
+// A number after a string that ends with the start of a credential, as an
+// unquoted password of a curl command may be, is that credential: it becomes
+// the string "[REDACTED]", and the diagnostic after it stays.
+func TestWriteFileRedactsANumberThatContinuesACredential(t *testing.T) {
+	const secret = "918273645"
+	data := writeRedacted(t, NewRedactor(), "x.json", `["curl -u admin:",`+secret+`,"row mismatch"]`)
+	var got []any
+	if err := json.Unmarshal([]byte(data), &got); err != nil {
+		t.Fatalf("x.json does not decode: %v\n%s", err, data)
+	}
+	if strings.Contains(data, secret) {
+		t.Errorf("x.json keeps the numeric password:\n%s", data)
+	}
+	if len(got) != 3 || got[1] != redacted || got[2] != "row mismatch" {
+		t.Errorf("x.json = %s, want the number redacted and the diagnostic kept", data)
+	}
+}
+
+// A credential whose separator or value crosses the boundary of a CDATA
+// section is one text: the parts are redacted together, as the decoded
+// element holds them, and the element beside it stays.
+func TestWriteFileRedactsACredentialAcrossACDATABoundary(t *testing.T) {
+	for name, reason := range map[string]string{
+		"the separator in the CDATA section":   `Authorization: Bearer<![CDATA[ synthetic-cdata-token]]>`,
+		"the value split by the CDATA section": `curl -u admin:synthetic<![CDATA[-cdata-token]]> -sf`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := `<run><reason>` + reason + `</reason><fact>` + slaveRowCount + `</fact></run>`
+			data := writeRedacted(t, NewRedactor(), "x.xml", in)
+			if strings.Contains(data, "cdata-token") {
+				t.Errorf("x.xml keeps the credential:\n%s", data)
+			}
+			var got struct {
+				Fact string `xml:"fact"`
+			}
+			if err := xml.Unmarshal([]byte(data), &got); err != nil || got.Fact != slaveRowCount {
+				t.Errorf("x.xml lost the fact beside it: %v\n%s", err, data)
+			}
+		})
+	}
+}
+
+// A credential in an entity value of a DOCTYPE is redacted inside its quotes:
+// the redaction does not take the quote, the bracket or the > that close the
+// declaration, so the document still decodes.
+func TestWriteFileKeepsTheDoctypeOfXMLWhenAnEntityHoldsACredential(t *testing.T) {
+	for name, value := range map[string]string{
+		"a curl command": "curl -u admin:synthetic-entity-password",
+		"a JDBC URL":     "jdbc:cubrid:db-host:33000:demodb:dba:synthetic-entity-password",
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := xml.Header + `<!DOCTYPE run [<!ENTITY e "` + value + `">]>` + "\n" +
+				`<run result="fail"><fact>` + slaveRowCount + `</fact></run>` + "\n"
+			data := writeRedacted(t, NewRedactor(), "x.xml", in)
+			if strings.Contains(data, "synthetic-entity-password") {
+				t.Errorf("x.xml keeps the credential:\n%s", data)
+			}
+			var got struct {
+				Result string `xml:"result,attr"`
+				Fact   string `xml:"fact"`
+			}
+			if err := xml.Unmarshal([]byte(data), &got); err != nil || got.Result != "fail" ||
+				got.Fact != slaveRowCount {
+				t.Errorf("x.xml no longer decodes to its verdict: %v\n%s", err, data)
+			}
+		})
+	}
+}
+
+// When a registered value survives the structured redaction, in a place it
+// does not redact such as an element name, the further redaction starts from
+// the structured result and not from the input: a value the structured
+// redaction already removed, written there as a character reference, does
+// not come back. If the further redaction breaks a document that was well
+// formed, WriteFile reports it and stores nothing.
+func TestWriteFileNeverRestoresARemovedValueWhenARegisteredValueRemains(t *testing.T) {
+	dir := t.TempDir()
+	err := NewRedactor("test", "ABCD").WriteFile(dir, "x.xml", []byte(`<testsuite><x>&#65;BCD</x></testsuite>`))
+	data, readErr := os.ReadFile(filepath.Join(dir, "x.xml"))
+	switch {
+	case err != nil && !errors.Is(readErr, fs.ErrNotExist):
+		t.Errorf("WriteFile failed with %v, but stored x.xml:\n%s", err, data)
+	case err == nil && strings.Contains(string(data), "&#65;BCD"):
+		t.Errorf("x.xml holds the removed value again:\n%s", data)
+	}
+}
+
+// A .json or .jsonl file that was valid before the redaction is never stored
+// invalid with a nil error: when only the raw redaction removes a registered
+// value, as one that is the body of the escape \u003c, and that breaks the
+// document, WriteFile reports it and stores nothing. A file that was not
+// valid keeps the raw redaction and is stored.
+func TestWriteFileNeverStoresInvalidJSONThatWasValid(t *testing.T) {
+	r := NewRedactor("u003c")
+	for rel, in := range map[string]string{
+		"x.json":  `{"reason":"row count 3 \u003c 4"}` + "\n",
+		"x.jsonl": `{"reason":"healthy"}` + "\n" + `{"reason":"row count 3 \u003c 4"}` + "\n",
+	} {
+		dir := t.TempDir()
+		err := r.WriteFile(dir, rel, []byte(in))
+		data, readErr := os.ReadFile(filepath.Join(dir, rel))
+		switch {
+		case err != nil && !errors.Is(readErr, fs.ErrNotExist):
+			t.Errorf("%s: WriteFile failed with %v, but stored the file:\n%s", rel, err, data)
+		case err == nil && !testValidJSONFile(rel, data):
+			t.Errorf("%s: WriteFile stored invalid JSON without an error:\n%s", rel, data)
+		}
+	}
+	data := writeRedacted(t, r, "broken.json", `{"reason": password=synthetic-broken`)
+	if strings.Contains(data, "synthetic-broken") {
+		t.Errorf("broken.json keeps the credential: %s", data)
+	}
+}
+
+// A .json file holds one JSON value, and each line of a .jsonl file one
+// value or nothing. Two values separated by a space are neither: the file is
+// redacted as raw text, where the begin marker of a private key takes the
+// rest of the text, not a string at a time, where it would take only the
+// strings that look like a key.
+func TestWriteFileRedactsSeveralValuesOfOneFileOrLineAsRawText(t *testing.T) {
+	const values = `"-----BEGIN PRIVATE KEY-----" "SYNTHETIC TWO VALUES"`
+	for rel, in := range map[string]string{
+		"x.json":  values + "\n",
+		"x.jsonl": `"healthy"` + "\n" + values + "\n",
+	} {
+		data := writeRedacted(t, NewRedactor(), rel, in)
+		if strings.Contains(data, "SYNTHETIC") {
+			t.Errorf("%s was redacted a string at a time:\n%s", rel, data)
+		}
+	}
+	for rel, in := range map[string]string{
+		"one.json":  `{"a": 1}` + "\n",
+		"two.jsonl": `{"a": 1}` + "\r\n\n" + `"b"` + "\n",
+	} {
+		if data := writeRedacted(t, NewRedactor(), rel, in); data != in {
+			t.Errorf("%s changed without a credential: %q", rel, data)
+		}
+	}
+}
+
+// A namespace declaration whose prefix is named like a credential, such as
+// xmlns:token, is no credential: its URI stays, and every element keeps its
+// expanded name. A registered value in a declaration is still removed.
+func TestWriteFileKeepsANamespaceDeclarationNamedLikeACredential(t *testing.T) {
+	in := `<token:report xmlns:token="urn:evidence" xmlns:password="urn:other">` +
+		`<token:fact password:kind="row">` + slaveRowCount + `</token:fact></token:report>`
+	data := writeRedacted(t, NewRedactor(), "x.xml", in)
+	if got, want := xmlExpandedNames(t, []byte(data)), xmlExpandedNames(t, []byte(in)); !slices.Equal(got, want) {
+		t.Errorf("x.xml decodes to %q, want %q:\n%s", got, want, data)
+	}
+	const secret = "synthetic-namespace-secret"
+	data = writeRedacted(t, NewRedactor(secret), "y.xml", `<p:report xmlns:p="urn:`+secret+`"/>`)
+	if strings.Contains(data, secret) {
+		t.Errorf("y.xml keeps the registered value:\n%s", data)
+	}
+}
+
+// testValidJSONFile reports whether data is one JSON value for a .json file,
+// or one value or nothing on each line for a .jsonl file.
+func testValidJSONFile(rel string, data []byte) bool {
+	if filepath.Ext(rel) == ".json" {
+		return json.Valid(data)
+	}
+	for line := range bytes.Lines(data) {
+		if len(bytes.TrimSpace(line)) > 0 && !json.Valid(line) {
+			return false
+		}
+	}
+	return true
 }
