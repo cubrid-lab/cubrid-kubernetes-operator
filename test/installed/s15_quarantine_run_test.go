@@ -1052,10 +1052,10 @@ func TestRunS15ReadsTheQuarantineWhileTheClientsStopAfterAnEarlyEnd(t *testing.T
 		t.Fatalf("clientsRead %t, clientsStopped %t; want the clients stopped after the run ended, unread",
 			rec.ClientsRead, rec.ClientsStopped)
 	}
-	want := s15OpenClient + " " + s15OpenClient + "-000006"
+	want := fmt.Sprintf("%s %s-%06d", s15OpenClient, s15OpenClient, 6)
 	if s15.Result != evidence.Fail || !strings.Contains(strings.Join(s15.NeverEvents, "; "), want) {
-		t.Fatalf("S15 = %s %q, never-events %v; want a fail whose never-events name %s", s15.Result, s15.Reason,
-			s15.NeverEvents, want)
+		t.Fatalf("S15 = %s %q with never-events %v; want it failed on the write %s acknowledged while the "+
+			"clients stopped", s15.Result, s15.Reason, s15.NeverEvents, want)
 	}
 }
 

@@ -1207,15 +1207,16 @@ func TestS15ProbesAreJudgedByTheirAcknowledgementWhenKnown(t *testing.T) {
 	rec := &s15Record{}
 	rec.quarantineSeen(unverified, *sec(0))
 	rec.readWriteSeenClosed(*sec(1))
-	for id, acknowledged := range map[string]*time.Time{"s15n1": sec(4), "s15n2": sec(2.5), "s15n3": nil} {
+	for id, acknowledged := range map[string]*time.Time{"s15n7": sec(4), "s15n8": sec(2.5), "s15n9": nil} {
 		rec.Probes = append(rec.Probes, s15Probe{Client: id, StartedAt: *sec(2), AnsweredAt: *sec(5),
 			AcknowledgedAt: acknowledged, Outcome: workload.Acknowledged})
 	}
 	rec.quarantineSeen(unverified, *sec(10))
-	if want := []string{"s15n1"}; !slices.Equal(rec.AcknowledgedAfterClosure, want) {
-		t.Fatalf("confirmed = %v, want %v", rec.AcknowledgedAfterClosure, want)
+	if want := []string{"s15n7"}; !slices.Equal(rec.AcknowledgedAfterClosure, want) {
+		t.Fatalf("judged by the acknowledgement = %v, want %v", rec.AcknowledgedAfterClosure, want)
 	}
-	if want := []string{"s15n3"}; !slices.Equal(rec.AcknowledgedAfterClosureUnconfirmed, want) {
-		t.Fatalf("unconfirmed = %v, want %v", rec.AcknowledgedAfterClosureUnconfirmed, want)
+	if want := []string{"s15n9"}; !slices.Equal(rec.AcknowledgedAfterClosureUnconfirmed, want) {
+		t.Fatalf("recorded without an acknowledgement time = %v, want %v", rec.AcknowledgedAfterClosureUnconfirmed,
+			want)
 	}
 }
