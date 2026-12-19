@@ -862,9 +862,13 @@ REVIEWED_MASTER="<member>"             # the active master recorded in the secon
 OUT=$(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.writeQuarantine.generationID} {.status.writeQuarantine.revision} {.status.writeQuarantine.releaseToken} {.status.lastObservedTime}{"\n"}{range .status.instances[*]}{.name} {.role} {.lastObservedTime}{"\n"}{end}')
 set -- $(printf '%s\n' "$OUT" | head -n 1)
 MASTERS=$(printf '%s\n' "$OUT" | awk -v now="$4" 'NR > 1 && $2 == "master" { print $1, ($3 == now ? "current" : "earlier") }')
+TOKEN=""   # set only once the annotation below was written
 if [ "$#" -eq 4 ] && [ "$1 $2" = "$REVIEWED" ] && [ "$MASTERS" = "$REVIEWED_MASTER current" ]; then
-  TOKEN="$3"
-  kubectl -n "$NS" annotate cubridcluster <name> database.cubrid.io/release-write-quarantine="$TOKEN" --overwrite
+  if kubectl -n "$NS" annotate cubridcluster <name> database.cubrid.io/release-write-quarantine="$3" --overwrite; then
+    TOKEN="$3"
+  else
+    echo "The annotation was not set; nothing was submitted" >&2
+  fi
 else
   echo "The quarantine is not the reviewed generation and revision ($REVIEWED), or $REVIEWED_MASTER is not the only master in the latest observation; review again" >&2
 fi
@@ -878,25 +882,52 @@ is the member you reviewed. The controller acts on the annotation in a later
 observation, so a record read straight away can be an earlier release's.
 Wait until the record's `releaseToken` is the token you set; until then the
 release has not happened, and a different or missing token is not its
-outcome:
+outcome. Wait only when the step above set the annotation (`TOKEN` is not
+empty); an empty token would match a cluster with no release record:
 
 ```sh
-for attempt in $(seq 1 60); do
-  set -- $(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.lastWriteQuarantineRelease.releaseToken} {.status.lastWriteQuarantineRelease.observedMaster} {.status.lastWriteQuarantineRelease.exemptMembers}')
-  if [ "${1:-}" = "$TOKEN" ]; then
-    echo "Released against master $2; exempt members: ${3:-none}"
-    break
+if [ -z "$TOKEN" ]; then
+  echo "No release annotation was set by the step above; there is no release to wait for" >&2
+else
+  for attempt in $(seq 1 60); do
+    set -- $(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.lastWriteQuarantineRelease.releaseToken} {.status.lastWriteQuarantineRelease.observedMaster} {.status.lastWriteQuarantineRelease.exemptMembers}')
+    if [ "${1:-}" = "$TOKEN" ]; then
+      echo "Released against master $2; exempt members: ${3:-none}"
+      break
+    fi
+    sleep 5
+  done
+  if [ "${1:-}" != "$TOKEN" ]; then
+    echo "No release with this token is recorded; read the quarantine and the latest release record:" >&2
+    kubectl -n "$NS" get cubridcluster <name> -o jsonpath='quarantine: {.status.writeQuarantine.generationID} {.status.writeQuarantine.revision} {.status.writeQuarantine.releaseRefusal}{"\n"}latest release: {.status.lastWriteQuarantineRelease.generationID} {.status.lastWriteQuarantineRelease.method} {.status.lastWriteQuarantineRelease.releaseTime}{"\n"}'
   fi
-  sleep 5
-done
-[ "${1:-}" = "$TOKEN" ] || echo "No release with this token is recorded yet; read status.writeQuarantine.releaseRefusal" >&2
+fi
 ```
 
-If no record with your token appears, the release has not happened: a
-refusal is in `status.writeQuarantine.releaseRefusal`, and the annotation
-stays in place and can still be accepted later, as described below. If the
-record names another member as `observedMaster`, the release was accepted
-against a master you did not review, and the member you reviewed as master
+A missing record with your token does not by itself mean that the
+quarantine is still in force. Read the last two lines the step printed:
+
+- The quarantine line shows the generation and revision you reviewed: the
+  release has not happened. A refusal, if any, is in its `releaseRefusal`,
+  and the annotation stays in place and can still be accepted later, as described
+  below.
+- The quarantine line shows your generation with another revision: the
+  members were revised, the token was replaced and the annotation is
+  ignored. Review the new revision before setting a new token.
+- The latest release line shows the generation you reviewed with a method
+  other than `Manual`: the quarantine was released another way while you
+  worked (a `WriteQuarantinedMemberUnverified` quarantine can be released
+  automatically, and such a record has no `releaseToken`). Your annotation
+  was not used; remove it.
+- Anything else, such as no quarantine and a latest release of another
+  generation, or a quarantine of another generation: a later release or
+  quarantine may have replaced the record, so the outcome of your
+  annotation is unknown. Do not record it as released or as not released;
+  read the cluster's Events (`WriteQuarantineReleasedManually` names the
+  first 8 characters of an accepted token) and record what you found.
+
+If the record with your token names another member as `observedMaster`,
+the release was accepted against a master you did not review, and the member you reviewed as master
 is exempt without having been fenced. Record it in the change record, keep
 every member's volume and logs, and report it in the issue tracker; this
 procedure has no step that puts the released quarantine back.
