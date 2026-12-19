@@ -579,31 +579,124 @@ func TestS15QuarantineSeenRecordsANewGenerationWithoutASeenRelease(t *testing.T)
 	}
 }
 
-// Only an operation that started after the closure and was acknowledged
-// before the release breaks the closed path; earlier starts, later
-// acknowledgements and unanswered operations do not.
-func TestAcknowledgedWhileClosedNamesOnlyOperationsStartedAfterTheClosure(t *testing.T) {
+// An operation is judged by when it was acknowledged, wherever it started:
+// one acknowledged after the read-write path was seen closed and no later
+// than the last read that still showed the quarantine breaks the closed
+// path, even when it was attempted before the closure. One acknowledged
+// after that read and no later than the first read without the quarantine
+// may have come after the release, so it is recorded as near the release,
+// not judged; earlier and later acknowledgements and unanswered operations
+// are neither.
+func TestS15ClientsAcknowledgedWhileClosedAreJudgedByTheAcknowledgement(t *testing.T) {
 	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
 	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
 	ev := func(n int, op, event string) workload.Event { return workload.Event{T: sec(n), OpID: op, Event: event} }
+	unverified := &databasev1alpha1.WriteQuarantine{GenerationID: "g1",
+		Reason: databasev1alpha1.WriteQuarantinedMemberUnverified}
+	rec := &s15Record{}
+	rec.quarantineSeen(unverified, sec(8))
+	rec.readWriteSeenClosed(sec(10))
+	rec.quarantineSeen(unverified, sec(98))
+	rec.quarantineSeen(nil, sec(100))
 	events := map[string][]workload.Event{
 		"s15r1": {
+			ev(3, "early", workload.Attempted), ev(9, "early", workload.Acknowledged),
 			ev(5, "before", workload.Attempted), ev(12, "before", workload.Acknowledged),
 			ev(20, "during", workload.Attempted), ev(21, "during", workload.Acknowledged),
 			ev(30, "failed", workload.Attempted), ev(31, "failed", workload.Failed),
-			ev(95, "late", workload.Attempted), ev(101, "late", workload.Acknowledged),
+			ev(97, "edge", workload.Attempted), ev(99, "edge", workload.Acknowledged),
+			ev(100, "late", workload.Attempted), ev(101, "late", workload.Acknowledged),
 		},
 		"s15r2":    {ev(40, "second", workload.Attempted), ev(41, "second", workload.Acknowledged)},
 		"unlisted": {ev(40, "ignored", workload.Attempted), ev(41, "ignored", workload.Acknowledged)},
 	}
-	released := sec(100)
-	got := acknowledgedWhileClosed(events, s15Clients, sec(10), &released)
-	if want := []string{"s15r1 during", "s15r2 second"}; !slices.Equal(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
+	confirmed, near := rec.clientsAcknowledgedWhileClosed(events, s15Clients, 0)
+	if want := []string{"s15r1 before", "s15r1 during", "s15r2 second"}; !slices.Equal(confirmed, want) {
+		t.Fatalf("confirmed = %v, want %v", confirmed, want)
 	}
-	got = acknowledgedWhileClosed(events, s15Clients[:1], sec(10), nil)
-	if want := []string{"s15r1 during", "s15r1 late"}; !slices.Equal(got, want) {
-		t.Fatalf("with no release got %v, want %v", got, want)
+	if want := []string{"s15r1 edge"}; !slices.Equal(near, want) {
+		t.Fatalf("near the release = %v, want %v", near, want)
+	}
+	// The clients' clock runs 3 seconds ahead of the run's: on it the path
+	// was seen closed at 13 and still closed at 101, so the acknowledgement
+	// at 12 came before the closure and those at 99 and 101 within it.
+	confirmed, _ = rec.clientsAcknowledgedWhileClosed(events, s15Clients[:1], 3*time.Second)
+	if want := []string{"s15r1 during", "s15r1 edge", "s15r1 late"}; !slices.Equal(confirmed, want) {
+		t.Fatalf("with an offset confirmed = %v, want %v", confirmed, want)
+	}
+}
+
+// Each quarantine's closed path is judged on its own: a write between the
+// release of one quarantine and the next is not a never-event, a change of
+// reason within one generation keeps the path closed, and the time between
+// a new quarantine and the read that sees -rw closed again is not judged.
+func TestS15ClientsAcknowledgedWhileClosedJudgesEachQuarantine(t *testing.T) {
+	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
+	ack := func(n int, op string) []workload.Event {
+		return []workload.Event{{T: sec(n - 1), OpID: op, Event: workload.Attempted},
+			{T: sec(n), OpID: op, Event: workload.Acknowledged}}
+	}
+	quarantine := func(gen string, reason databasev1alpha1.WriteQuarantineReason) *databasev1alpha1.WriteQuarantine {
+		return &databasev1alpha1.WriteQuarantine{GenerationID: gen, Reason: reason}
+	}
+	rec := &s15Record{}
+	rec.quarantineSeen(quarantine("a", databasev1alpha1.WriteQuarantinedMemberUnverified), sec(5))
+	rec.readWriteSeenClosed(sec(10))
+	rec.quarantineSeen(quarantine("a", databasev1alpha1.WriteQuarantinedMasterChanged), sec(16))
+	rec.quarantineSeen(quarantine("a", databasev1alpha1.WriteQuarantinedMasterChanged), sec(18))
+	rec.quarantineSeen(nil, sec(20))
+	rec.readWriteSeenClosed(sec(22))
+	rec.quarantineSeen(quarantine("b", databasev1alpha1.WriteQuarantinedMemberUnverified), sec(30))
+	rec.readWriteSeenClosed(sec(32))
+	rec.quarantineSeen(quarantine("b", databasev1alpha1.WriteQuarantinedMemberUnverified), sec(48))
+	rec.quarantineSeen(nil, sec(50))
+	var events []workload.Event
+	for _, e := range [][]workload.Event{ack(15, "inA"), ack(17, "afterReasonChange"), ack(19, "nearA"),
+		ack(25, "between"), ack(31, "beforeBClosedSeen"), ack(40, "inB"), ack(49, "nearB"), ack(60, "after")} {
+		events = append(events, e...)
+	}
+	confirmed, near := rec.clientsAcknowledgedWhileClosed(map[string][]workload.Event{"s15r1": events},
+		s15Clients[:1], 0)
+	if want := []string{"s15r1 inA", "s15r1 afterReasonChange", "s15r1 inB"}; !slices.Equal(confirmed, want) {
+		t.Fatalf("confirmed = %v, want %v", confirmed, want)
+	}
+	if want := []string{"s15r1 nearA", "s15r1 nearB"}; !slices.Equal(near, want) {
+		t.Fatalf("near a release = %v, want %v", near, want)
+	}
+}
+
+// A write through a new connection is judged once a later read shows
+// whether the quarantine was still there: still there, its acknowledgement
+// came while the path was closed; released, it may have come after the
+// release and is recorded as near it. Neither counts as writes going on.
+func TestS15ProbesAcknowledgedWhileClosedWaitForTheNextRead(t *testing.T) {
+	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	sec := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
+	probe := func(id string, from int, outcome string) s15Probe {
+		return s15Probe{Client: id, StartedAt: sec(from), AnsweredAt: sec(from + 1), Outcome: outcome}
+	}
+	unverified := &databasev1alpha1.WriteQuarantine{GenerationID: "g1",
+		Reason: databasev1alpha1.WriteQuarantinedMemberUnverified}
+	rec := &s15Record{}
+	rec.quarantineSeen(unverified, sec(1))
+	rec.readWriteSeenClosed(sec(2))
+	rec.probeAnswered(probe("s15n1", 3, workload.Acknowledged))
+	rec.probeAnswered(probe("s15n2", 3, workload.Failed))
+	rec.quarantineSeen(unverified, sec(5))
+	if want := []string{"s15n1"}; !slices.Equal(rec.AcknowledgedAfterClosure, want) {
+		t.Fatalf("after a read still closed: confirmed = %v, want %v", rec.AcknowledgedAfterClosure, want)
+	}
+	rec.probeAnswered(probe("s15n3", 6, workload.Acknowledged))
+	rec.quarantineSeen(nil, sec(8))
+	if want := []string{"s15n1"}; !slices.Equal(rec.AcknowledgedAfterClosure, want) {
+		t.Fatalf("after the release: confirmed = %v, want %v", rec.AcknowledgedAfterClosure, want)
+	}
+	if want := []string{"s15n3"}; !slices.Equal(rec.AcknowledgedAfterClosureUnconfirmed, want) {
+		t.Fatalf("after the release: near it = %v, want %v", rec.AcknowledgedAfterClosureUnconfirmed, want)
+	}
+	if rec.SQLContinuedAt != nil {
+		t.Fatalf("SQLContinuedAt = %v, want none while the path was closed", rec.SQLContinuedAt)
 	}
 }
 

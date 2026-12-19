@@ -1028,10 +1028,12 @@ select the same runs.
      `-rw` (ADR-0005 section 8, #1220). The run records the first quarantine
      the cluster's status shows (`writeQuarantinedAt`,
      `writeQuarantineReason`), every quarantine generation and change of its
-     reason with when it started and ended and how (`writeQuarantines`:
+     reason with when it started, the last read that still showed it
+     (`lastSeen`), when `-rw` was first seen without an endpoint during it
+     (`readWriteClosedAt`) and when and how it ended (`writeQuarantines`:
      released, reason changed, or replaced by a new generation between two
      reads), and when `<cluster>-rw`
-     then has no endpoint (`readWriteClosedAt`), and goes on probing. A
+     first has no endpoint (`readWriteClosedAt`), and goes on probing. A
      quarantine seen again after a release clears `writeQuarantineReleasedAt`.
      Any recorded quarantine whose reason is not
      `WriteQuarantinedMemberUnverified` fails S15, and so does a release
@@ -1039,15 +1041,24 @@ select the same runs.
      generation first seen replaced before the uncordon counts as such a
      release. A generation replaced between two reads after the uncordon
      blocks S15 on the closed path, because the release between those reads
-     was not seen. A
-     probe that started after the closure and was acknowledged before the
-     release is the never-event `acknowledgedAfterClosure`; an operation of
-     the reconnecting clients `s15r1` and `s15r2`, or of the client `s15open`
-     on the connection it holds open, that started after the closure and was
-     acknowledged before the release, on the clients' clock, is the same
-     never-event (`clientsAcknowledgedAfterClosure`): an empty EndpointSlice
-     alone does not show that the Broker sessions already open ended. Either
-     fails S15. Once `-rw` was seen without an endpoint the run takes this
+     was not seen. Each quarantine generation is judged on its own closed
+     span, from when `-rw` was seen without an endpoint during it until the
+     last read that still showed it; a change of reason within one
+     generation does not end the span, and a write between two
+     generations' spans is not judged by either. A write acknowledged within
+     such a span, whenever it started, is a never-event: a probe whose
+     acknowledgement lies within it (`acknowledgedAfterClosure`), or an
+     operation of the reconnecting clients `s15r1` and `s15r2`, or of the
+     client `s15open` on the connection it holds open, acknowledged within
+     it on the clients' clock (`clientsAcknowledgedAfterClosure`): an empty
+     EndpointSlice alone does not show that the Broker sessions already open
+     ended. Either fails S15. The release happened at some moment after the
+     last read that still showed the quarantine and no later than the first
+     read that no longer showed it (`writeQuarantineReleasedAt` is that
+     first read), so a write acknowledged between those two reads may have
+     come after the release: it is recorded
+     (`acknowledgedAfterClosureUnconfirmed`,
+     `clientsAcknowledgedAfterClosureUnconfirmed`) and not judged. Once `-rw` was seen without an endpoint the run takes this
      closed path even if a write through a new connection was acknowledged
      before the closure. A quarantine recorded while `-rw` was never seen
      without an endpoint fails S15, even when writes through new connections

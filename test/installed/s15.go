@@ -99,10 +99,15 @@ var (
 // s15Quarantine is one write quarantine the cluster's status showed, with
 // one reason, from when it was first seen until it was no longer seen.
 type s15Quarantine struct {
-	GenerationID string     `json:"generationID,omitempty"`
-	Reason       string     `json:"reason"`
-	From         time.Time  `json:"from"`
-	Until        *time.Time `json:"until,omitempty"`
+	GenerationID string    `json:"generationID,omitempty"`
+	Reason       string    `json:"reason"`
+	From         time.Time `json:"from"`
+	// LastSeen is the last read that still showed it. ReadWriteClosedAt is
+	// when the read-write Service was first seen without an endpoint while
+	// it was shown.
+	LastSeen          time.Time  `json:"lastSeen"`
+	ReadWriteClosedAt *time.Time `json:"readWriteClosedAt,omitempty"`
+	Until             *time.Time `json:"until,omitempty"`
 	// Ended says how the entry ended: s15QuarantineReleased when a read saw
 	// no quarantine, s15QuarantineReasonChanged when the same quarantine
 	// (same generation) was seen with another reason, s15QuarantineReplaced
@@ -263,14 +268,23 @@ type s15Record struct {
 	// change of its reason, closed when the status no longer showed it.
 	WriteQuarantines []s15Quarantine `json:"writeQuarantines,omitempty"`
 	// AcknowledgedAfterClosure names each write through a new connection
-	// that started after the read-write path closed and was acknowledged
-	// before the quarantine was released: the contract's never-event.
-	AcknowledgedAfterClosure []string `json:"acknowledgedAfterClosure,omitempty"`
-	// ClientsAcknowledgedAfterClosure names each operation of the clients
-	// that keep writing through the read-write Service that started after
-	// the path closed and was acknowledged before the release: the same
-	// never-event, read from the clients' histories.
-	ClientsAcknowledgedAfterClosure []string `json:"clientsAcknowledgedAfterClosure,omitempty"`
+	// acknowledged while a quarantine kept the read-write path closed: after
+	// the path was seen closed and no later than a read that still showed
+	// that quarantine. That is the contract's never-event, whenever the
+	// write started. AcknowledgedAfterClosureUnconfirmed names each one that
+	// may have been acknowledged after the release: after the last read that
+	// still showed the quarantine, and no later than the first read that no
+	// longer showed it (or with no such read). The run cannot tell when the
+	// release happened between those reads, so these are recorded, not
+	// judged.
+	AcknowledgedAfterClosure            []string `json:"acknowledgedAfterClosure,omitempty"`
+	AcknowledgedAfterClosureUnconfirmed []string `json:"acknowledgedAfterClosureUnconfirmed,omitempty"`
+	// ClientsAcknowledgedAfterClosure and
+	// ClientsAcknowledgedAfterClosureUnconfirmed are the same for the
+	// operations of the clients that keep writing through the read-write
+	// Service, read from the clients' histories on their clock.
+	ClientsAcknowledgedAfterClosure            []string `json:"clientsAcknowledgedAfterClosure,omitempty"`
+	ClientsAcknowledgedAfterClosureUnconfirmed []string `json:"clientsAcknowledgedAfterClosureUnconfirmed,omitempty"`
 	// NewMaster and PromotedAt are the member CUBRID promoted after the
 	// master's node was drained; MasterMoved names a master that changed
 	// while a slave's node was drained.
@@ -843,13 +857,25 @@ func (h *haRun) observeEndpoints(ctx context.Context, rec *s15Record) {
 			rec.Endpoints = append(rec.Endpoints, s15Endpoints{T: time.Now().UTC(), Service: service,
 				Endpoints: endpoints})
 		}
-		if service == haClusterName+"-rw" && len(endpoints) == 0 && rec.WriteQuarantinedAt != nil &&
-			rec.ReadWriteClosedAt == nil && rec.WriteQuarantineReleasedAt == nil {
-			now := time.Now().UTC()
-			rec.ReadWriteClosedAt = &now
-			rec.note("read_write_closed", service+" has no endpoint during the write quarantine")
+		if service == haClusterName+"-rw" && len(endpoints) == 0 {
+			rec.readWriteSeenClosed(time.Now().UTC())
 		}
 	}
+}
+
+// readWriteSeenClosed records that the read-write Service was seen without
+// an endpoint at now: the quarantine the status last showed closed the
+// managed write path. ReadWriteClosedAt keeps the first such closure.
+func (rec *s15Record) readWriteSeenClosed(now time.Time) {
+	n := len(rec.WriteQuarantines)
+	if n == 0 || rec.WriteQuarantines[n-1].Until != nil || rec.WriteQuarantines[n-1].ReadWriteClosedAt != nil {
+		return
+	}
+	rec.WriteQuarantines[n-1].ReadWriteClosedAt = &now
+	if rec.ReadWriteClosedAt == nil {
+		rec.ReadWriteClosedAt = &now
+	}
+	rec.note("read_write_closed", haClusterName+"-rw has no endpoint during the write quarantine")
 }
 
 // s15Placement picks the member to drain and the member whose eviction must
@@ -1130,16 +1156,90 @@ func (rec *s15Record) quarantineSeen(q *databasev1alpha1.WriteQuarantine, now ti
 			}
 		}
 		rec.WriteQuarantines = append(rec.WriteQuarantines,
-			s15Quarantine{GenerationID: q.GenerationID, Reason: string(q.Reason), From: now})
+			s15Quarantine{GenerationID: q.GenerationID, Reason: string(q.Reason), From: now, LastSeen: now})
 		if rec.WriteQuarantinedAt == nil {
 			rec.WriteQuarantinedAt, rec.WriteQuarantineReason = &now, string(q.Reason)
 		}
 		rec.WriteQuarantineReleasedAt = nil
 		rec.note("write_quarantined", string(q.Reason))
-	case q == nil && open != nil:
+	case q != nil:
+		open.LastSeen = now
+	case open != nil:
 		open.Until, open.Ended = &now, s15QuarantineReleased
 		rec.WriteQuarantineReleasedAt = &now
 		rec.note("write_quarantine_released", "")
+	}
+	rec.judgeProbes()
+}
+
+// s15Closure is one span in which a write quarantine kept the read-write
+// path closed: from when -rw was first seen without an endpoint during it
+// until the last read that still showed it (Closed). It was released after
+// Closed and no later than Reopened, the first read that no longer showed
+// it, or replaced by a new generation then; Reopened is nil when no read
+// showed that. A change of reason within one generation does not end it.
+type s15Closure struct {
+	From, Closed time.Time
+	Reopened     *time.Time
+}
+
+// closures are the spans in which the recorded quarantines kept the
+// read-write path closed, in order. A quarantine during which -rw was never
+// seen without an endpoint has none.
+func (rec *s15Record) closures() []s15Closure {
+	var out []s15Closure
+	open := false
+	for i, q := range rec.WriteQuarantines {
+		if i == 0 || rec.WriteQuarantines[i-1].Ended != s15QuarantineReasonChanged {
+			open = false
+		}
+		if !open {
+			if q.ReadWriteClosedAt == nil {
+				continue
+			}
+			out, open = append(out, s15Closure{From: *q.ReadWriteClosedAt}), true
+		}
+		out[len(out)-1].Closed, out[len(out)-1].Reopened = q.LastSeen, q.Until
+	}
+	return out
+}
+
+// acknowledgedIn says whether an acknowledgement known to lie between
+// earliest and latest came while one of closures kept the path closed
+// (confirmed), or else may have, because it may lie after the last read
+// that still showed that quarantine and no later than its release was seen
+// (unconfirmed).
+func acknowledgedIn(closures []s15Closure, earliest, latest time.Time) (confirmed, unconfirmed bool) {
+	for _, c := range closures {
+		switch {
+		case earliest.After(c.From) && !latest.After(c.Closed):
+			return true, false
+		case latest.After(c.From) && (c.Reopened == nil || !earliest.After(*c.Reopened)):
+			unconfirmed = true
+		}
+	}
+	return false, unconfirmed
+}
+
+// judgeProbes names the writes through new connections acknowledged while
+// a quarantine kept the read-write path closed, from everything read so far.
+// A probe's acknowledgement lies between when it started and when it was
+// answered, on the run's clock; the quarantine is read only between probes,
+// so a probe that started before a closure was seen was also answered
+// before it.
+func (rec *s15Record) judgeProbes() {
+	closures := rec.closures()
+	rec.AcknowledgedAfterClosure, rec.AcknowledgedAfterClosureUnconfirmed = nil, nil
+	for _, p := range rec.Probes {
+		if p.Outcome != workload.Acknowledged {
+			continue
+		}
+		switch confirmed, unconfirmed := acknowledgedIn(closures, p.StartedAt, p.AnsweredAt); {
+		case confirmed:
+			rec.AcknowledgedAfterClosure = append(rec.AcknowledgedAfterClosure, p.Client)
+		case unconfirmed:
+			rec.AcknowledgedAfterClosureUnconfirmed = append(rec.AcknowledgedAfterClosureUnconfirmed, p.Client)
+		}
 	}
 }
 
@@ -1186,27 +1286,34 @@ func (rec *s15Record) replacedUnseen() *time.Time {
 	return nil
 }
 
-// acknowledgedWhileClosed names the operations of the clients ids that
-// started after closed and were acknowledged before released (no bound when
-// released is nil). Times are on the client's clock.
-func acknowledgedWhileClosed(events map[string][]workload.Event, ids []string, closed time.Time,
-	released *time.Time) []string {
-	var named []string
+// clientsAcknowledgedWhileClosed names the operations of the clients ids
+// acknowledged while a quarantine kept the read-write path closed, judged
+// by when each was acknowledged, whenever it started, as acknowledgedIn
+// does. offset turns the run's clock into the clients' clock.
+func (rec *s15Record) clientsAcknowledgedWhileClosed(events map[string][]workload.Event, ids []string,
+	offset time.Duration) (confirmed, unconfirmed []string) {
+	closures := rec.closures()
+	for i := range closures {
+		closures[i].From, closures[i].Closed = closures[i].From.Add(offset), closures[i].Closed.Add(offset)
+		if r := closures[i].Reopened; r != nil {
+			at := r.Add(offset)
+			closures[i].Reopened = &at
+		}
+	}
 	for _, id := range ids {
-		started := map[string]time.Time{}
 		for _, e := range events[id] {
-			switch e.Event {
-			case workload.Attempted:
-				started[e.OpID] = e.T
-			case workload.Acknowledged:
-				at, ok := started[e.OpID]
-				if ok && at.After(closed) && (released == nil || e.T.Before(*released)) {
-					named = append(named, id+" "+e.OpID)
-				}
+			if e.Event != workload.Acknowledged {
+				continue
+			}
+			switch c, u := acknowledgedIn(closures, e.T, e.T); {
+			case c:
+				confirmed = append(confirmed, id+" "+e.OpID)
+			case u:
+				unconfirmed = append(unconfirmed, id+" "+e.OpID)
 			}
 		}
 	}
-	return named
+	return confirmed, unconfirmed
 }
 
 // observePending records when the member's replacement, another Pod of the
@@ -1392,14 +1499,21 @@ func (h *haRun) newConnectionProbe(ctx context.Context, rec *s15Record) {
 	if err != nil && probe.Error == "" {
 		probe.Error = err.Error()
 	}
+	rec.probeAnswered(probe)
+}
+
+// probeAnswered records the answer of one write through a new connection.
+func (rec *s15Record) probeAnswered(probe s15Probe) {
 	rec.Probes = append(rec.Probes, probe)
-	rec.note("new_connection_write", id+": "+probe.Outcome)
+	rec.note("new_connection_write", probe.Client+": "+probe.Outcome)
 	if probe.Outcome != workload.Acknowledged {
 		return
 	}
 	if closed := rec.ReadWriteClosedAt; closed != nil && rec.WriteQuarantineReleasedAt == nil &&
 		probe.StartedAt.After(*closed) {
-		rec.AcknowledgedAfterClosure = append(rec.AcknowledgedAfterClosure, id)
+		// Judged once a later read shows whether the quarantine was still
+		// there; it does not count as writes going on.
+		rec.judgeProbes()
 		return
 	}
 	rec.SQLContinuedAt = &probe.AnsweredAt
@@ -1952,13 +2066,7 @@ func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.
 		// the planned outage, not from the eviction.
 		answers.recover(s15Clients, rec.UncordonedAt.Add(clientFaultAt.Sub(faultAt)))
 	}
-	if closed := rec.ReadWriteClosedAt; closed != nil {
-		offset := clientFaultAt.Sub(faultAt)
-		var released *time.Time
-		if r := rec.WriteQuarantineReleasedAt; r != nil {
-			at := r.Add(offset)
-			released = &at
-		}
+	if rec.ReadWriteClosedAt != nil {
 		// The client that holds one connection open is checked too: an empty
 		// EndpointSlice does not by itself end the Broker sessions already
 		// open, so an acknowledgement on that connection while the path is
@@ -1968,8 +2076,9 @@ func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.
 			events = map[string][]workload.Event{}
 		}
 		events[s15OpenClient] = openEvents
-		rec.ClientsAcknowledgedAfterClosure = acknowledgedWhileClosed(events,
-			append(slices.Clone(s15Clients), s15OpenClient), closed.Add(offset), released)
+		rec.ClientsAcknowledgedAfterClosure, rec.ClientsAcknowledgedAfterClosureUnconfirmed =
+			rec.clientsAcknowledgedWhileClosed(events, append(slices.Clone(s15Clients), s15OpenClient),
+				clientFaultAt.Sub(faultAt))
 	}
 	rec.ClientsRead = true
 	*clients = &answers
