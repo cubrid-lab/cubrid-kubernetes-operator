@@ -516,7 +516,7 @@ func (b *StateBundle) store(list StateList, items []stateItem, room int64, sourc
 
 	file := stateFile{Source: list.Source, Checkpoint: b.checkpoint().Name, CollectedAt: time.Now().UTC(),
 		Clock: ClockRunner}
-	lines, kept := b.encode(items, room-fileOverhead(file))
+	lines, kept, unencodable := b.encode(items, room-fileOverhead(file))
 	var clean []byte
 	if kept > 0 {
 		var err error
@@ -552,6 +552,10 @@ func (b *StateBundle) store(list StateList, items []stateItem, room int64, sourc
 	switch {
 	case source.Status != "":
 		// parse found the source obsolete; it says why.
+	case kept < len(items) && unencodable:
+		source.Status = LogTruncated
+		source.Reason = fmt.Sprintf("only the newest %d of %d objects were stored: the next older one would be "+
+			"invalid JSON once its credentials are removed", kept, len(items))
 	case kept < len(items):
 		source.Status = LogTruncated
 		source.Reason = fmt.Sprintf("only the newest %d of %d objects fit the size bound of %d bytes", kept, len(items), room)
@@ -581,16 +585,19 @@ func fileOverhead(file stateFile) int64 {
 }
 
 // encode redacts each object and returns the newest that fit in room, with the
-// comma that separates each from the next.
-func (b *StateBundle) encode(items []stateItem, room int64) ([]json.RawMessage, int) {
-	var lines []json.RawMessage
+// comma that separates each from the next. It stops at the first object that
+// does not fit, or that cannot be encoded as JSON once redacted (unencodable),
+// so the objects it returns are the newest, with none left out between them.
+func (b *StateBundle) encode(items []stateItem, room int64) (lines []json.RawMessage, kept int, unencodable bool) {
 	for _, item := range slices.Backward(items) {
 		data, err := json.Marshal(item.value)
 		if err != nil {
+			unencodable = true
 			break
 		}
 		clean, ok := b.redactObject(data)
 		if !ok {
+			unencodable = true
 			break
 		}
 		if room -= int64(len(clean)) + 1; room < 0 {
@@ -599,17 +606,20 @@ func (b *StateBundle) encode(items []stateItem, room int64) ([]json.RawMessage, 
 		lines = append(lines, clean)
 	}
 	slices.Reverse(lines)
-	return lines, len(lines)
+	return lines, len(lines), unencodable
 }
 
 // redactObject redacts one JSON object of a file a string at a time, so that
 // it stays JSON and the file holds the bytes counted for it (#254), and as
 // raw text where a registered value remains, as the redaction of the file
-// does: that may make it longer. ok is false when data is not JSON.
+// does: that may make it longer. ok is false when data is not JSON, and when
+// the raw redaction leaves it invalid, as removing a registered value that is
+// the body of an escape such as u003c does.
 func (b *StateBundle) redactObject(data []byte) (clean []byte, ok bool) {
 	clean, ok = b.redactor.redactJSON(data)
 	if ok && b.redactor.holdsSecret(clean) {
 		clean = b.redactor.Redact(clean)
+		ok = json.Valid(clean)
 	}
 	return clean, ok
 }
@@ -828,7 +838,7 @@ func (b *StateBundle) writeObservations() {
 		// The raw redaction of a registered value that is the body of an
 		// escape, such as u003c, breaks the line: it is dropped, not stored.
 		clean, ok := b.redactObject(data)
-		if !ok || !json.Valid(clean) {
+		if !ok {
 			continue
 		}
 		data = append(clean, '\n')

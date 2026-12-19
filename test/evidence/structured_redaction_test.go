@@ -680,19 +680,19 @@ func TestWriteFileKeepsTheNamespacesOfXML(t *testing.T) {
 
 // A registered value that is the body of a JSON escape, such as u003c of the
 // escape json.Marshal writes for <, cannot be removed from an Event whose
-// message holds < without breaking the escape. The snapshot then either
-// stores valid JSON and counts the bytes of its file, or reports the source
-// unavailable and leaves the Event for the next checkpoint to store; it never
-// writes a file that does not decode while it counts the Event stored. A
-// step whose detail holds <, as the observation of that Event does, is
-// likewise left out of observations.jsonl and counted as dropped, and the file
-// stays JSON Lines.
+// message holds < without breaking the escape. That Event is left out, and
+// the source is reported truncated, with that reason: the newer Event that
+// holds no such value is still stored, in a file that decodes, and the bytes
+// of the files are counted. A step whose detail holds <, as the observation
+// of that Event does, is likewise left out of observations.jsonl and counted
+// as dropped, and the file stays JSON Lines.
 func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T) {
 	dir := t.TempDir()
 	f := newFakeState()
 	f.lists[StateEvents] = testStateList(
-		`{"metadata":{"name":"lt","uid":"lt"},"reason":"SQLRowMismatch","message":"row count 3 < 4",` +
-			`"lastTimestamp":"2026-11-06T09:01:00Z","involvedObject":{"kind":"Pod","name":"ha-1"}}`)
+		`{"metadata":{"name":"lt","uid":"lt"},"reason":"SQLRowMismatch","message":"row count 3 < 4",`+
+			`"lastTimestamp":"2026-11-06T09:01:00Z","involvedObject":{"kind":"Pod","name":"ha-1"}}`,
+		testEvent("newer", "Started", 1, "2026-11-06T09:02:00Z", "2026-11-06T09:02:00Z"))
 	b := NewStateBundle(dir, testLogScenario, NewRedactor("u003c"), f, testStatePlan(), DefaultStateLimits(),
 		NewLogBudget(1<<30, time.Hour), testStateSince)
 	b.Mark("fault_step", "row count 3 < 4")
@@ -708,8 +708,6 @@ func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T
 			b.index.DroppedObservations, observations)
 	}
 
-	// The index is read from memory: as any JSON file WriteFile stores, it is
-	// refused when the raw redaction that removes the value would break it.
 	var source StateSource
 	for _, s := range b.checkpoint().Sources {
 		if s.Source == StateEvents {
@@ -717,21 +715,18 @@ func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T
 		}
 	}
 	_, marked := b.events["lt"]
-	switch source.Status {
-	case LogCollected:
-		data, err := os.ReadFile(filepath.Join(dir, source.File))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !json.Valid(data) {
-			t.Errorf("the Events source is collected, but its file is not valid JSON:\n%s", data)
-		}
-	case LogUnavailable:
-		if marked || source.File != "" || source.Stored != 0 {
-			t.Errorf("the unavailable Events source claims the Event stored: %+v, marked %v", source, marked)
-		}
-	default:
-		t.Errorf("the Events source = %+v, want collected or unavailable", source)
+	_, newerMarked := b.events["newer"]
+	if source.Status != LogTruncated || source.Stored != 1 || marked || !newerMarked ||
+		!strings.Contains(source.Reason, "invalid JSON") {
+		t.Fatalf("the Events source = %+v, marked %v and %v; want truncated to the newer Event, with the reason",
+			source, marked, newerMarked)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, source.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(data) || !strings.Contains(string(data), `"newer"`) || strings.Contains(string(data), "row count") {
+		t.Errorf("the Events file does not decode, or holds the wrong Events:\n%s", data)
 	}
 	var stored int64
 	for _, s := range b.checkpoint().Sources {
