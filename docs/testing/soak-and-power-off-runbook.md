@@ -283,7 +283,7 @@ path: the harness runs the command from this clone's directory, which has no
 
 **4. The run.**
 
-```sh
+```bash
 KUBECONFIG="$LAB_KUBECONFIG" make test-lab LAB_CONTEXT=<context> LAB_TARGET=<lab name> LAB_COMMAND='bin/installed-ha \
   -kubeconfig "$KUBECONFIG" -context "$LAB_CONTEXT" \
   -cluster-uid "$LAB_CLUSTER_UID" -namespace "cubrid-lab-$RUN_ID" \
@@ -297,6 +297,7 @@ KUBECONFIG="$LAB_KUBECONFIG" make test-lab LAB_CONTEXT=<context> LAB_TARGET=<lab
   -vm-stop-command "$VM_STOP_CMD" -vm-start-command "$VM_START_CMD" -vm-status-command "$VM_STATUS_CMD" \
   -failover-limit 30s -vm-down-for 1m -vm-return-limit 10m -stable-period 30s -timeout 30m \
   -level vm-lab -evidence-dir "$EVIDENCE_DIR"' 2>&1 | tee ../console-$RUN_ID.log
+echo "exit ${PIPESTATUS[0]}"
 ```
 
 S04-specific flags (the values written out are the defaults; they are given
@@ -529,7 +530,7 @@ It samples once a minute, `kubectl get` only.
 
 **2. Run the soak** in a second terminal:
 
-```sh
+```bash
 KUBECONFIG="$LAB_KUBECONFIG" make test-lab LAB_CONTEXT=<context> LAB_TARGET=<lab name> LAB_COMMAND='bin/installed-ha \
   -kubeconfig "$KUBECONFIG" -context "$LAB_CONTEXT" \
   -cluster-uid "$LAB_CLUSTER_UID" -namespace "cubrid-lab-$RUN_ID" \
@@ -541,6 +542,7 @@ KUBECONFIG="$LAB_KUBECONFIG" make test-lab LAB_CONTEXT=<context> LAB_TARGET=<lab
   -seed-secret-namespace "$SEED_SECRET_NAMESPACE" -seed-secret "$SEED_SECRET" \
   -soak-duration 24h -soak-check-every 30m -timeout 26h \
   -level vm-lab -evidence-dir "$EVIDENCE_DIR"' 2>&1 | tee ../console-$RUN_ID.log
+echo "exit ${PIPESTATUS[0]}"
 ```
 
 | Flag | Meaning |
@@ -585,9 +587,9 @@ blocked.
 
 **6. Judge the sampler against the soak's window** once the harness ended:
 
-```sh
+```bash
 bin/soak-sampler -evaluate "$SAMPLER_DIR/samples.jsonl" -soak-record "$EVIDENCE_DIR/SOAK/record.json" | tee ../evaluate-$RUN_ID.json
-echo "exit $?"
+echo "exit ${PIPESTATUS[0]}"
 ```
 
 Exit 0: the samples cover the window (`complete`). Exit 1: blocked, or the

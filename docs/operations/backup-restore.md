@@ -188,10 +188,15 @@ A client or HTTP timeout does not prove that the underlying operation ended.
 The controller reuses a stable idempotency key and looks up existing work
 where applicable. The same key and request return the stored operation;
 the same key with a different request conflicts. That holds while the
-Instance Manager keeps the operation record: a finished record that nobody
-read for 30 days, counted from its end, its last read or the manager's last
-start, is removed at the next start request, and a request under its key then
-starts a new operation
+Instance Manager keeps the operation record. A retry under the same key is
+always answered from its record if the record still exists: the key is looked
+up before anything is pruned. A finished record that nobody read for 30 days,
+counted from its end, its last read or the manager's last start, can be
+removed when a start request under a *different* key arrives, unless
+something still references it (for example the ownership marker of a database
+directory or a pending member rebuild); nothing is pruned while the clock is
+behind a record's last change. Only after such a removal does a request under
+the old key start a new operation
 ([ADR-0003](../adr/0003-instance-manager.md), `internal/instancemanager/opstore.go`). A new backup CR has a new
 UID/key. A controller-authorized recovery retry uses a new attempt key.
 Manually choosing a new key would bypass that continuity.
