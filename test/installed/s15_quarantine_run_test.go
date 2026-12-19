@@ -57,6 +57,10 @@ const testS15ClockSkew = 300 * time.Millisecond
 // uncordon.
 const testS15ReleaseHold = 40 * time.Millisecond
 
+// testAPIUnreachable is the error the fixture answers a read of the cluster
+// with while the API server is played as unreachable.
+const testAPIUnreachable = "the API server is not reachable"
+
 // s15PodKind and s15UnknownRole are the object kind of an EndpointSlice
 // target and the role a member reports before its role is known.
 const (
@@ -616,7 +620,7 @@ func TestRunS15BlocksWhenTheQuarantineCannotBeReadWhileDrained(t *testing.T) {
 			!node.Spec.Unschedulable {
 			return err
 		}
-		return errors.New("the API server is not reachable")
+		return errors.New(testAPIUnreachable)
 	}
 	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
 		t.Fatal("RunHA() = nil, want S15 blocked")
@@ -867,7 +871,7 @@ func TestRunS15FailsATimedOutDrainWithMoreMissingThanTheQuarantineRead(t *testin
 			!node.Spec.Unschedulable {
 			return err
 		}
-		return errors.New("the API server is not reachable")
+		return errors.New(testAPIUnreachable)
 	}
 	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
 		t.Fatal("RunHA() = nil, want S15 failed")
@@ -943,7 +947,7 @@ func TestRunS15BlocksAPassWhenTheLastQuarantineReadFails(t *testing.T) {
 		fail := stopping
 		f.mu.Unlock()
 		if fail {
-			return errors.New("the API server is not reachable")
+			return errors.New(testAPIUnreachable)
 		}
 		return read(ctx, c, key)
 	}
