@@ -1028,7 +1028,8 @@ select the same runs.
      `-rw` (ADR-0005 section 8, #1220). From the accepted eviction of the
      member until every client has stopped, also while the drain is
      confirmed, after the uncordon, during the stable period and while the
-     clients are stopped one after another, the run records the first
+     clients are stopped one after another, also when the run ended early
+     (for up to 2 minutes past its end), the run records the first
      quarantine the cluster's status shows (`writeQuarantinedAt`,
      `writeQuarantineReason`), every quarantine generation and change of its
      reason with when it started, the last read that still showed it

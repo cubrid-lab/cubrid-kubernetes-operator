@@ -2442,10 +2442,6 @@ func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.
 		return end(evidence.Fail, "stop the clients: %v", err)
 	}
 	rec.ClientsStopped = true
-	// The last reads, after every client stopped: judgeS15 blocks a pass
-	// when the quarantine could not be read then.
-	h.observeEndpoints(ctx, rec)
-	h.observeQuarantine(ctx, rec, time.Now().UTC())
 	evicted := rec.firstTargetEviction()
 	if evicted == nil {
 		return end(evidence.Blocked, "member %s was gone before the run evicted it", rec.TargetPod.Pod)
@@ -2502,11 +2498,16 @@ func (h *haRun) finishS15(ctx context.Context, rec *s15Record, result *evidence.
 }
 
 // stopS15Clients stops the clients and goes on recording the write
-// quarantine and the endpoints until every one of them has stopped: they are
-// stopped one after another, for up to a minute, and those not yet stopped
-// keep writing through the read-write Service. The record is written by this
-// goroutine alone meanwhile; the stop only runs the clients' commands.
+// quarantine and the endpoints until every one of them has stopped, then
+// reads both a last time: they are stopped one after another, for up to a
+// minute, and those not yet stopped keep writing through the read-write
+// Service. The stop goes on after the run's context ended, so the reads do
+// too, within s15CleanupBound; judgeS15 blocks a pass when the last read of
+// the quarantine failed. The record is written by this goroutine alone
+// meanwhile; the stop only runs the clients' commands.
 func (h *haRun) stopS15Clients(ctx context.Context, rec *s15Record) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s15CleanupBound)
+	defer cancel()
 	stopped := make(chan error, 1)
 	go func() { stopped <- h.stopBackgroundClients(ctx, append(slices.Clone(s15Clients), s15OpenClient)) }()
 	for {
@@ -2514,6 +2515,8 @@ func (h *haRun) stopS15Clients(ctx context.Context, rec *s15Record) error {
 		h.observeQuarantine(ctx, rec, time.Now().UTC())
 		select {
 		case err := <-stopped:
+			h.observeEndpoints(ctx, rec)
+			h.observeQuarantine(ctx, rec, time.Now().UTC())
 			return err
 		case <-time.After(h.cfg.Poll):
 		}
@@ -2625,11 +2628,20 @@ func (h *haRun) readOpenConnection(ctx context.Context, rec *s15Record, faultAt 
 
 // endS15Clients stops the clients that S15 started when it did not, and
 // keeps their histories when it did not read them, before the namespace
-// goes. A failure to stop them fails a passing S15.
+// goes. Once the member's eviction was sent it stops them as finishS15 does
+// (stopS15Clients), recording the write quarantine and the endpoints until
+// every client stopped, so that the histories it then judges are judged
+// against what the quarantine did while they still wrote. A failure to stop
+// them fails a passing S15.
 func (h *haRun) endS15Clients(ctx context.Context, rec *s15Record, result *evidence.Scenario) {
 	ids := append(slices.Clone(s15Clients), s15OpenClient)
 	if !rec.ClientsStopped {
-		err := h.stopBackgroundClients(ctx, ids)
+		var err error
+		if rec.firstTargetEviction() != nil {
+			err = h.stopS15Clients(ctx, rec)
+		} else {
+			err = h.stopBackgroundClients(ctx, ids)
+		}
 		rec.ClientsStopped = err == nil
 		if err != nil && result.Result == evidence.Pass {
 			result.Result, result.Reason = evidence.Fail, "stop the clients: "+err.Error()

@@ -88,8 +88,10 @@ type s15QuarantineRun struct {
 	onRelease func(ctx context.Context, c client.WithWatch) error
 	// openAckWhileClosed makes s15open acknowledge a write on its open
 	// connection after the uncordon, while the quarantine still keeps the
-	// read-write path closed.
-	openAckWhileClosed bool
+	// read-write path closed; openAckWhileStopping makes it acknowledge one
+	// 1 ms after the run asked s15r1 to stop (stoppingAt).
+	openAckWhileClosed, openAckWhileStopping bool
+	stoppingAt                               time.Time
 	// brokerFor, when set, keeps a read-write Broker Pod for that long after
 	// the read-write Service lost its endpoint, as a Broker still shutting
 	// down; ackAfterClose makes s15r1 acknowledge a write that long after
@@ -409,6 +411,8 @@ func (q *s15QuarantineRun) history(id string) string {
 		}
 	case q.openAckWhileClosed:
 		answers = append(answers, s15Answer{clock(q.uncordonSeenAt, 5*time.Millisecond), workload.Acknowledged})
+	case q.openAckWhileStopping:
+		answers = append(answers, s15Answer{clock(q.stoppingAt, time.Millisecond), workload.Acknowledged})
 	default:
 		answers = append(answers, s15Answer{clock(q.closedAt, time.Millisecond), workload.Failed})
 	}
@@ -1007,5 +1011,50 @@ func TestRunS15TriesANewConnectionWhileTheQuarantineKeepsThePathClosed(t *testin
 					"still showed the quarantine (%s) and before the uncordon", rec.Probes, c.From, c.Closed)
 			}
 		})
+	}
+}
+
+// A run that ends early stops the clients one after another, as a finished
+// one does, and goes on reading the write quarantine and the endpoints
+// meanwhile, past the run's end: the clients not yet stopped can still
+// write. Here the run ends while the member rejoins and the quarantine
+// still keeps the path closed, and s15open acknowledges a write on its open
+// connection after the run asked s15r1 to stop. A read while the clients
+// stop still shows the quarantine, so that acknowledgement is the
+// never-event and fails the run, instead of being left after the last read
+// and unjudged.
+func TestRunS15ReadsTheQuarantineWhileTheClientsStopAfterAnEarlyEnd(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, q := newS15QuarantineFixture(t, cfg)
+	q.openAckWhileStopping = true
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	q.onRelease = func(context.Context, client.WithWatch) error {
+		cancel()
+		return nil
+	}
+	answer := f.clientHook
+	f.clientHook = func(script string) (string, error, bool) {
+		if stopsClient(script, s15Clients[0]) {
+			f.mu.Lock()
+			q.stoppingAt = time.Now().UTC()
+			f.mu.Unlock()
+			time.Sleep(30 * time.Millisecond)
+		}
+		return answer(script)
+	}
+	if err := f.runner.RunHA(ctx, cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 failed")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if rec.ClientsRead || !rec.ClientsStopped {
+		t.Fatalf("clientsRead %t, clientsStopped %t; want the clients stopped after the run ended, unread",
+			rec.ClientsRead, rec.ClientsStopped)
+	}
+	want := s15OpenClient + " " + s15OpenClient + "-000006"
+	if s15.Result != evidence.Fail || !strings.Contains(strings.Join(s15.NeverEvents, "; "), want) {
+		t.Fatalf("S15 = %s %q, never-events %v; want a fail whose never-events name %s", s15.Result, s15.Reason,
+			s15.NeverEvents, want)
 	}
 }
