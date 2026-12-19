@@ -763,7 +763,12 @@ force while you investigate.
       review covers this generation and revision only.
 - [ ] CUBRID reports exactly one active master: `cubrid heartbeat status`,
       run on every member that can be reached, names the same member as
-      master, and the cluster's status agrees. Record which member it is.
+      master, and the cluster's status agrees: in `status.instances`, that
+      member is the only one whose `role` is `master`, and its
+      `lastObservedTime` equals `status.lastObservedTime`.
+      `status.currentPrimary` stays empty while any member cannot be reached,
+      for example a member powered off below, so it is not the check here.
+      Record which member it is.
       If it is not the master recorded before the quarantine, follow the
       change-of-master check below. Its data is reviewed in the data check
       below like every other member's.
@@ -841,17 +846,27 @@ the steps below only narrow the window and record the outcome.
 
 Then set the quarantine's current `status.writeQuarantine.releaseToken` as an
 annotation, only while its generation and revision are the ones you reviewed
-and the cluster's status still names the master you reviewed:
+and the cluster's status still shows the master you reviewed as the only
+master. The check reads the per-member roles in `status.instances`, not
+`status.currentPrimary`: while a recorded member is powered off, its role
+cannot be observed, and the controller leaves `status.currentPrimary` empty
+(`resolvePrimary`, `internal/controller/haresolve.go`), although it still
+accepts a release with one active master. A member counts as the master only
+when its `lastObservedTime` equals `status.lastObservedTime`, that is, when
+it answered in the latest observation:
 
 ```sh
 NS="<namespace>"
 REVIEWED="<generationID> <revision>"   # the values recorded in the first checklist item
 REVIEWED_MASTER="<member>"             # the active master recorded in the second checklist item
-set -- $(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.writeQuarantine.generationID} {.status.writeQuarantine.revision} {.status.writeQuarantine.releaseToken} {.status.currentPrimary}')
-if [ "$#" -eq 4 ] && [ "$1 $2" = "$REVIEWED" ] && [ "$4" = "$REVIEWED_MASTER" ]; then
-  kubectl -n "$NS" annotate cubridcluster <name> database.cubrid.io/release-write-quarantine="$3" --overwrite
+OUT=$(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.writeQuarantine.generationID} {.status.writeQuarantine.revision} {.status.writeQuarantine.releaseToken} {.status.lastObservedTime}{"\n"}{range .status.instances[*]}{.name} {.role} {.lastObservedTime}{"\n"}{end}')
+set -- $(printf '%s\n' "$OUT" | head -n 1)
+MASTERS=$(printf '%s\n' "$OUT" | awk -v now="$4" 'NR > 1 && $2 == "master" { print $1, ($3 == now ? "current" : "earlier") }')
+if [ "$#" -eq 4 ] && [ "$1 $2" = "$REVIEWED" ] && [ "$MASTERS" = "$REVIEWED_MASTER current" ]; then
+  TOKEN="$3"
+  kubectl -n "$NS" annotate cubridcluster <name> database.cubrid.io/release-write-quarantine="$TOKEN" --overwrite
 else
-  echo "The quarantine is not the reviewed generation and revision ($REVIEWED), or the master is not $REVIEWED_MASTER; review again" >&2
+  echo "The quarantine is not the reviewed generation and revision ($REVIEWED), or $REVIEWED_MASTER is not the only master in the latest observation; review again" >&2
 fi
 ```
 
@@ -859,17 +874,32 @@ If the members change between that read and the annotation, the controller
 ignores the annotation, because its token is no longer the current one. A
 change of master between recorded members is not caught that way, so after
 the release check that `status.lastWriteQuarantineRelease.observedMaster`
-is the member you reviewed:
+is the member you reviewed. The controller acts on the annotation in a later
+observation, so a record read straight away can be an earlier release's.
+Wait until the record's `releaseToken` is the token you set; until then the
+release has not happened, and a different or missing token is not its
+outcome:
 
 ```sh
-kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.lastWriteQuarantineRelease.releaseToken} {.status.lastWriteQuarantineRelease.observedMaster} {.status.lastWriteQuarantineRelease.exemptMembers}{"\n"}'
+for attempt in $(seq 1 60); do
+  set -- $(kubectl -n "$NS" get cubridcluster <name> -o jsonpath='{.status.lastWriteQuarantineRelease.releaseToken} {.status.lastWriteQuarantineRelease.observedMaster} {.status.lastWriteQuarantineRelease.exemptMembers}')
+  if [ "${1:-}" = "$TOKEN" ]; then
+    echo "Released against master $2; exempt members: ${3:-none}"
+    break
+  fi
+  sleep 5
+done
+[ "${1:-}" = "$TOKEN" ] || echo "No release with this token is recorded yet; read status.writeQuarantine.releaseRefusal" >&2
 ```
 
-If it names another member, the release was accepted against a master you
-did not review, and the member you reviewed as master is exempt without
-having been fenced. Record it in the change record, keep every member's
-volume and logs, and report it in the issue tracker; this procedure has no
-step that puts the released quarantine back.
+If no record with your token appears, the release has not happened: a
+refusal is in `status.writeQuarantine.releaseRefusal`, and the annotation
+stays in place and can still be accepted later, as described below. If the
+record names another member as `observedMaster`, the release was accepted
+against a master you did not review, and the member you reviewed as master
+is exempt without having been fenced. Record it in the change record, keep
+every member's volume and logs, and report it in the issue tracker; this
+procedure has no step that puts the released quarantine back.
 
 A member whose former Pod's end the kubelet confirmed (a record in
 `status.memberTerminations`) is spared a quarantine for 90 seconds, and a
