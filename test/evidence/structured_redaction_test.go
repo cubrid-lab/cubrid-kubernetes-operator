@@ -53,9 +53,10 @@ var structuredCredentialCases = map[string]structuredCredentialCase{
 		secret:     "SYNTHETICKEYWHOLEBODY8"},
 }
 
-// testKeyEnd ends a private key that a test splits, and testJSONFile is the
-// name of a JSON evidence file a test writes.
+// testKeyBegin and testKeyEnd begin and end a private key that a test splits,
+// and testJSONFile is the name of a JSON evidence file a test writes.
 const (
+	testKeyBegin = "-----BEGIN PRIVATE KEY-----"
 	testKeyEnd   = "-----END PRIVATE KEY-----"
 	testJSONFile = "x.json"
 )
@@ -1060,4 +1061,238 @@ func testValidJSONFile(rel string, data []byte) bool {
 		}
 	}
 	return true
+}
+
+// A URL whose user and colon end one string loses only the password of the
+// next string: the host after the @ stays, so the diagnostic still names the
+// destination.
+func TestWriteFileKeepsTheHostOfAURLSplitOverStrings(t *testing.T) {
+	for rel, in := range map[string]string{
+		testJSONFile: `["https://user:","synthetic-url-password@db-host:8443","row count 3"]`,
+		"x.xml":      `<run><line>https://user:</line><line>synthetic-url-password@db-host:8443</line></run>`,
+	} {
+		data := writeRedacted(t, NewRedactor(), rel, in)
+		if strings.Contains(data, "synthetic-url-password") || !strings.Contains(data, redacted+"@db-host:8443") {
+			t.Errorf("%s did not replace only the password:\n%s", rel, data)
+		}
+	}
+}
+
+// Each line of a JSON Lines file is a record of its own: the markers of a
+// private key on two lines do not take the lines between them, which are
+// other records, such as a status or a count.
+func TestWriteFileKeepsTheJSONLRecordsBetweenTwoKeyMarkers(t *testing.T) {
+	in := `"` + testKeyBegin + `"` + "\n" + `{"status":"healthy","count":3}` + "\n" +
+		`"` + testKeyEnd + `"` + "\n"
+	data := writeRedacted(t, NewRedactor(), "x.jsonl", in)
+	if !strings.Contains(data, `{"status":"healthy","count":3}`) {
+		t.Errorf("x.jsonl changed a record between the markers:\n%s", data)
+	}
+}
+
+// A namespace declaration is never taken as the continuation of a credential
+// prefix in another attribute of its element: its URI stays, and every name
+// keeps its namespace.
+func TestWriteFileKeepsANamespaceDeclarationAfterACredentialPrefix(t *testing.T) {
+	for _, in := range []string{
+		`<p:report note="Authorization: Bearer " xmlns:p="urn:evidence"><p:fact>` + slaveRowCount + `</p:fact></p:report>`,
+		`<report note="Authorization: Bearer " xmlns="urn:evidence"><fact>` + slaveRowCount + `</fact></report>`,
+	} {
+		data := writeRedacted(t, NewRedactor(), "x.xml", in)
+		if got, want := xmlExpandedNames(t, []byte(data)), xmlExpandedNames(t, []byte(in)); !slices.Equal(got, want) {
+			t.Errorf("x.xml decodes to %q, want %q:\n%s", got, want, data)
+		}
+	}
+}
+
+// A registered value that is a whole XML document is not stored as a file
+// that a reader cannot decode, such as the bare text "[REDACTED]": a valid
+// document must keep one root element, or WriteFile stores nothing and says
+// why. A file that was not a document keeps the raw redaction.
+func TestWriteFileNeverStoresAnXMLDocumentWithoutItsRoot(t *testing.T) {
+	const doc = "<r></r>"
+	dir := t.TempDir()
+	err := NewRedactor(doc).WriteFile(dir, "x.xml", []byte(doc))
+	data, readErr := os.ReadFile(filepath.Join(dir, "x.xml"))
+	switch {
+	case err == nil:
+		t.Errorf("WriteFile stored x.xml without its root element: %q", data)
+	case !errors.Is(readErr, fs.ErrNotExist):
+		t.Errorf("WriteFile failed with %v, but stored x.xml: %q", err, data)
+	}
+	for _, in := range []string{"", "text only", "<a/><b/>"} {
+		if validStructured("x.xml", []byte(in)) {
+			t.Errorf("validStructured(%q) = true, want false for a text without one root element", in)
+		}
+	}
+	for _, in := range []string{"<a/>", xml.Header + "<!-- c -->\n<a>x</a>\n<?pi y?>\n"} {
+		if !validStructured("x.xml", []byte(in)) {
+			t.Errorf("validStructured(%q) = false, want true", in)
+		}
+	}
+}
+
+// writeObjects reports the size of what it stored: nothing when the file
+// could not be stored, as when its path is a directory.
+func TestWriteObjectsCountsNothingWhenTheWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, testJSONFile), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	n, err := NewRedactor().writeObjects(dir, testJSONFile, []byte(`{"a":"b"}`+"\n"))
+	if err == nil || n != 0 {
+		t.Errorf("writeObjects = %d, %v, want 0 and an error", n, err)
+	}
+}
+
+// A line of a private key that is indented after a line break inside one
+// string is still a part of the key, whichever of its markers was cut off. A
+// diagnostic of several words is not.
+func TestWriteFileRedactsAnIndentedKeyBodyWithAMissingMarker(t *testing.T) {
+	const body = "SYNTHETICINDENTEDKEY1\n    SYNTHETICINDENTEDKEY2\n\tSYNTHETICINDENTEDKEY3"
+	for name, lines := range map[string][]string{
+		"the end marker cut off":   {slaveRowCount, testKeyBegin, body},
+		"the begin marker cut off": {body, testKeyEnd, slaveRowCount},
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc, err := json.Marshal(lines)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := writeRedacted(t, NewRedactor(), testJSONFile, string(doc))
+			if strings.Contains(data, "SYNTHETIC") || !strings.Contains(data, slaveRowCount) {
+				t.Errorf("x.json keeps the key or lost the diagnostic:\n%s", data)
+			}
+		})
+	}
+	if (structuredText{text: "row count\n    of table t1 is 3"}).keyPart(true) {
+		t.Error("a diagnostic of several words is taken as a part of a key")
+	}
+}
+
+// A number, true, false or null beside the marker of a private key is never a
+// part of the key: it keeps its type, so a typed reader still decodes the
+// record, whichever marker stands alone and whether the other was cut off.
+func TestWriteFileKeepsTheNumbersAndLiteralsBesideAKeyMarker(t *testing.T) {
+	for name, in := range map[string]string{
+		"after a begin marker": `[{"line":"` + testKeyBegin + `","count":3,"faultConfirmed":true}]`,
+		"before an end marker": `[{"count":3,"faultConfirmed":false,"line":"` + testKeyEnd + `"}]`,
+		"between both markers": `[{"line":"` + testKeyBegin + `","count":3},` +
+			`{"line":"SYNTHETICBODY","faultConfirmed":true},{"line":"` + testKeyEnd + `","count":4}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := writeRedacted(t, NewRedactor(), testJSONFile, in)
+			var got []struct {
+				Count          int  `json:"count"`
+				FaultConfirmed bool `json:"faultConfirmed"`
+			}
+			if err := json.Unmarshal([]byte(data), &got); err != nil {
+				t.Errorf("x.json no longer decodes to its types: %v\n%s", err, data)
+			}
+			if strings.Contains(data, "SYNTHETIC") {
+				t.Errorf("x.json keeps the key:\n%s", data)
+			}
+		})
+	}
+}
+
+// A quoted password that runs over a line break inside one string, as a SQL
+// statement a diagnostic quotes may, is removed whole up to its closing
+// quote. The raw redaction of a log is not changed.
+func TestWriteFileRedactsAMultilineQuotedPasswordInAString(t *testing.T) {
+	for name, reason := range map[string]string{
+		"a CREATE USER statement": "CREATE USER app PASSWORD 'synthetic-first\nsynthetic-tail'",
+		"a quoted field":          "password: \"synthetic-first\nsynthetic-tail\" was refused",
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc, err := json.Marshal(map[string]string{"reason": reason, "fact": slaveRowCount})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rel, in := range map[string]string{
+				testJSONFile: string(doc),
+				"x.xml":      "<run><reason>" + reason + "</reason><fact>" + slaveRowCount + "</fact></run>",
+			} {
+				data := writeRedacted(t, NewRedactor(), rel, in)
+				if strings.Contains(data, "synthetic-") || !strings.Contains(data, slaveRowCount) {
+					t.Errorf("%s keeps the password or lost the fact:\n%s", rel, data)
+				}
+			}
+		})
+	}
+}
+
+// A credential whose value a comment or a processing instruction splits is
+// one text, as the element holds it: the parts are redacted together, and
+// the comment or the instruction stays in the document.
+func TestWriteFileRedactsACredentialSplitByACommentOrAnInstruction(t *testing.T) {
+	for name, markup := range map[string]string{"a comment": "<!--boundary-->", "an instruction": "<?pi boundary?>"} {
+		t.Run(name, func(t *testing.T) {
+			in := `<run><reason>curl -u admin:synthetic` + markup + `-credential-tail -sf</reason>` +
+				`<fact>` + slaveRowCount + `</fact></run>`
+			data := writeRedacted(t, NewRedactor(), "x.xml", in)
+			if strings.Contains(data, "credential-tail") || !strings.Contains(data, markup) {
+				t.Errorf("x.xml keeps a part of the password or lost the markup:\n%s", data)
+			}
+			var got struct {
+				Fact string `xml:"fact"`
+			}
+			if err := xml.Unmarshal([]byte(data), &got); err != nil || got.Fact != slaveRowCount {
+				t.Errorf("x.xml lost the fact beside it: %v\n%s", err, data)
+			}
+		})
+	}
+}
+
+// A credential prefix at the end of the text of an element reaches the text
+// of the next element, not an attribute of that element on the way.
+func TestWriteFileRedactsTheNextTextPastTheAttributesOfItsElement(t *testing.T) {
+	const secret = "synthetic-attributed-password"
+	in := `<run><line seq="1">curl -u admin:</line><line seq="2">` + secret + `</line></run>`
+	data := writeRedacted(t, NewRedactor(), "x.xml", in)
+	if strings.Contains(data, secret) || !strings.Contains(data, `seq="2"`) {
+		t.Errorf("x.xml keeps the password or lost the attribute:\n%s", data)
+	}
+}
+
+// The body of a private key in a comment or a processing instruction between
+// the markers of the key in the text of sibling elements is a part of it, as
+// is text between markers that a comment or an instruction holds.
+func TestWriteFileRedactsAKeyBodyInACommentOrAnInstruction(t *testing.T) {
+	for name, in := range map[string]string{
+		"a body in a comment": `<run><line>-----BEGIN PRIVATE KEY-----</line><!--SYNTHETICKEYBODY-->` +
+			`<line>` + testKeyEnd + `</line><fact>` + slaveRowCount + `</fact></run>`,
+		"a body in an instruction": `<run><line>-----BEGIN PRIVATE KEY-----</line><?pi SYNTHETICKEYBODY?>` +
+			`<line>` + testKeyEnd + `</line><fact>` + slaveRowCount + `</fact></run>`,
+		"markers in instructions": `<run><?pi -----BEGIN PRIVATE KEY-----?><line>SYNTHETICKEYBODY</line>` +
+			`<?pi ` + testKeyEnd + `?><fact>` + slaveRowCount + `</fact></run>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := writeRedacted(t, NewRedactor(), "x.xml", in)
+			if strings.Contains(data, "SYNTHETIC") {
+				t.Errorf("x.xml keeps the key body:\n%s", data)
+			}
+			var got struct {
+				Fact string `xml:"fact"`
+			}
+			if err := xml.Unmarshal([]byte(data), &got); err != nil || got.Fact != slaveRowCount {
+				t.Errorf("x.xml lost the fact after the key: %v\n%s", err, data)
+			}
+		})
+	}
+}
+
+// When the JUnit report cannot be stored, as when a registered value is also
+// an element name, summary.json with the verdict is still written, and the
+// error names the report that failed.
+func TestSummaryWritesItsJSONWhenTheJUnitReportFails(t *testing.T) {
+	dir := t.TempDir()
+	s := Summary{Scenarios: []Scenario{{ID: "S01", Result: Fail, Reason: slaveRowCount}}}
+	err := s.Write(dir, NewRedactor("testsuite"))
+	if err == nil {
+		t.Fatal("Write stored a JUnit report whose element names were redacted")
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "summary.json")); statErr != nil {
+		t.Errorf("summary.json was not written after the JUnit report failed: %v", statErr)
+	}
 }
