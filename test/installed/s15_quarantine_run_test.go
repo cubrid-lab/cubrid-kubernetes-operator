@@ -28,6 +28,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -83,6 +84,10 @@ type s15QuarantineRun struct {
 	// down; ackAfterClose makes s15r1 acknowledge a write that long after
 	// the endpoint went.
 	brokerFor, ackAfterClose time.Duration
+	// reopenEarly gives the read-write Service its endpoint back when the
+	// node is first seen schedulable, while the quarantine is still in
+	// force.
+	reopenEarly bool
 	// members, when set, are the members the quarantine names in place of
 	// the evicted one.
 	members []string
@@ -220,11 +225,17 @@ func (q *s15QuarantineRun) podRead(ctx context.Context, c client.WithWatch, key 
 			return s.podRead(ctx, c, key)
 		}
 		s.f.mu.Lock()
-		if q.uncordonSeenAt.IsZero() {
+		first := q.uncordonSeenAt.IsZero()
+		if first {
 			q.uncordonSeenAt = time.Now().UTC()
 		}
 		held := time.Since(q.uncordonSeenAt) < testS15ReleaseHold
 		s.f.mu.Unlock()
+		if first && q.reopenEarly {
+			if err := c.Create(ctx, rwSlice(s.f.cfg.Namespace)); err != nil {
+				return err
+			}
+		}
 		if held {
 			return nil
 		}
@@ -252,7 +263,7 @@ func (q *s15QuarantineRun) release(ctx context.Context, c client.WithWatch) erro
 		Method: databasev1alpha1.WriteQuarantineReleasedAutomatically, Revision: 1}); err != nil {
 		return err
 	}
-	if err := c.Create(ctx, rwSlice(q.s.f.cfg.Namespace)); err != nil {
+	if err := c.Create(ctx, rwSlice(q.s.f.cfg.Namespace)); err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
 	}
 	if err := c.Create(ctx, rwBroker(q.s.f.cfg.Namespace)); err != nil {
@@ -716,5 +727,22 @@ func TestRunS15DoesNotJudgeAcknowledgementsWithinTheClosureSlack(t *testing.T) {
 					!tc.pass)
 			}
 		})
+	}
+}
+
+// The read-write Service seen with an endpoint again while a later read
+// still shows the quarantine that closed it is a reopening before the
+// release: a never-event, even when no write was acknowledged meanwhile.
+func TestRunS15FailsWhenTheReadWritePathReopensWhileQuarantined(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, q := newS15QuarantineFixture(t, cfg)
+	q.reopenEarly = true
+	if err := f.runner.RunHA(t.Context(), cfg); err == nil {
+		t.Fatal("RunHA() = nil, want S15 failed")
+	}
+	s15 := s15RunScenario(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	if s15.Result != evidence.Fail || !strings.Contains(strings.Join(s15.NeverEvents, "; "), "endpoint again") {
+		t.Fatalf("S15 = %s %q, never-events %v; want a fail on -rw reopened while quarantined", s15.Result,
+			s15.Reason, s15.NeverEvents)
 	}
 }

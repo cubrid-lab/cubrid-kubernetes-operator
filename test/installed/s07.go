@@ -1829,7 +1829,7 @@ func (h *haRun) readS07Path(ctx context.Context) s07Path {
 	pods := &corev1.PodList{}
 	if err := h.Client.List(ctx, pods, client.InNamespace(h.cfg.Namespace),
 		client.MatchingLabels{instanceLabel: haClusterName, componentLabel: brokerComponent,
-			"database.cubrid.io/broker-access-mode": s07ReadWrite}); err == nil {
+			brokerAccessModeLabel: s07ReadWrite}); err == nil {
 		path.podsReadAt = time.Now().UTC()
 		path.Pods, path.ActivePods, path.ReadyPods = len(pods.Items), 0, 0
 		for i := range pods.Items {

@@ -1063,7 +1063,12 @@ select the same runs.
      client `s15open` on the connection it holds open, acknowledged within
      it on the clients' clock (`clientsAcknowledgedAfterClosure`): an empty
      EndpointSlice alone does not show that the Broker sessions already open
-     ended. Either fails S15, also when something else, such as the data
+     ended. So is `-rw` seen with an endpoint again after a quarantine
+     closed it, when a later read still shows that quarantine
+     (`readWriteReopenedWhileQuarantined`): the path reopened before the
+     release, as S07 judges it; an endpoint seen after the last read that
+     still showed the quarantine may have come after the release and is not
+     judged. Each of these fails S15, also when something else, such as the data
      rules, fails it first, and also when the run ends before it reads the
      clients' histories: it then judges the histories it keeps. The release happened at some moment after the
      last read that still showed the quarantine and no later than the first

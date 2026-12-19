@@ -77,6 +77,9 @@ const (
 	componentLabel  = "app.kubernetes.io/component"
 	memberComponent = "database"
 	hostnameLabel   = "kubernetes.io/hostname"
+	// brokerAccessModeLabel tells a read-write Broker Pod from a read-only
+	// one.
+	brokerAccessModeLabel = "database.cubrid.io/broker-access-mode"
 	// s15OpenClient keeps one application connection open through the drain
 	// and stops at its first error, so that what happens to an
 	// already-open connection is recorded; s15ProbePrefix starts the client
@@ -307,6 +310,13 @@ type s15Record struct {
 	// Service, read from the clients' histories on their clock.
 	ClientsAcknowledgedAfterClosure            []string `json:"clientsAcknowledgedAfterClosure,omitempty"`
 	ClientsAcknowledgedAfterClosureUnconfirmed []string `json:"clientsAcknowledgedAfterClosureUnconfirmed,omitempty"`
+	// ReadWriteReopened names each time the read-write Service was seen
+	// with an endpoint again after a quarantine closed it, while a later
+	// read still showed that quarantine: the path reopened before the
+	// release, a never-event. An endpoint seen after the last read that
+	// still showed the quarantine may have come after the release and is
+	// not judged.
+	ReadWriteReopened []string `json:"readWriteReopenedWhileQuarantined,omitempty"`
 	// NewMaster and PromotedAt are the member CUBRID promoted after the
 	// master's node was drained; MasterMoved names a master that changed
 	// while a slave's node was drained.
@@ -892,6 +902,7 @@ func (h *haRun) observeEndpoints(ctx context.Context, rec *s15Record) {
 		if last == nil || !slices.Equal(last, endpoints) {
 			rec.Endpoints = append(rec.Endpoints, s15Endpoints{T: time.Now().UTC(), Service: service,
 				Endpoints: endpoints})
+			rec.judgeReopenings()
 		}
 		if service == haClusterName+"-rw" && len(endpoints) == 0 && h.readWriteBrokersGone(ctx) {
 			rec.readWriteSeenClosed(time.Now().UTC())
@@ -905,7 +916,7 @@ func (h *haRun) readWriteBrokersGone(ctx context.Context) bool {
 	pods := &corev1.PodList{}
 	return h.Client.List(ctx, pods, client.InNamespace(h.cfg.Namespace),
 		client.MatchingLabels{instanceLabel: haClusterName, componentLabel: brokerComponent,
-			"database.cubrid.io/broker-access-mode": s07ReadWrite}) == nil && len(pods.Items) == 0
+			brokerAccessModeLabel: s07ReadWrite}) == nil && len(pods.Items) == 0
 }
 
 // readWriteSeenClosed records that the read-write Service was seen without
@@ -1255,6 +1266,25 @@ func (rec *s15Record) quarantineSeen(q *databasev1alpha1.WriteQuarantine, now ti
 		rec.note("write_quarantine_released", "")
 	}
 	rec.judgeProbes()
+	rec.judgeReopenings()
+}
+
+// judgeReopenings names each endpoint list of the read-write Service, seen
+// after a quarantine closed it and no later than a read that still showed
+// that quarantine, that was not empty: the path reopened while the
+// quarantine was in force, as S07 judges it.
+func (rec *s15Record) judgeReopenings() {
+	closures := rec.closures()
+	rec.ReadWriteReopened = nil
+	for _, e := range rec.Endpoints {
+		if e.Service != haClusterName+"-rw" || len(e.Endpoints) == 0 {
+			continue
+		}
+		if slices.ContainsFunc(closures, func(c s15Closure) bool { return e.T.After(c.From) && !e.T.After(c.Closed) }) {
+			rec.ReadWriteReopened = append(rec.ReadWriteReopened, fmt.Sprintf("%s at %s",
+				strings.Join(e.Endpoints, ", "), e.T.Format(time.RFC3339Nano)))
+		}
+	}
 }
 
 // s15Closure is one span in which a write quarantine kept the read-write
@@ -1768,6 +1798,10 @@ func s15NeverEvents(rec *s15Record) []string {
 	if len(rec.AcknowledgedAfterClosure) > 0 {
 		never = append(never, "writes through new connections were acknowledged after the write quarantine "+
 			"closed the read-write path: "+strings.Join(rec.AcknowledgedAfterClosure, ", "))
+	}
+	if len(rec.ReadWriteReopened) > 0 {
+		never = append(never, haClusterName+"-rw had an endpoint again while a later read still showed the write "+
+			"quarantine that closed it: "+strings.Join(rec.ReadWriteReopened, "; "))
 	}
 	if len(rec.ClientsAcknowledgedAfterClosure) > 0 {
 		never = append(never, "operations of the clients writing through the read-write Service were "+
