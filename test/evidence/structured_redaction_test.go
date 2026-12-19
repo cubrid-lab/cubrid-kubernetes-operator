@@ -1520,7 +1520,7 @@ func TestKeySpansFindsTheKeysThatRedactRemoves(t *testing.T) {
 		"a " + testKeyBegin + " b":                                           "a [REDACTED]",
 		"a " + testKeyEnd + " b " + testKeyBegin + " c " + testKeyEnd + " d": "[REDACTED] b [REDACTED] d",
 		testKeyBegin + " a " + testKeyEnd + " b " + testKeyEnd + " c":        "[REDACTED] c",
-		"no key": "no key",
+		"plain text": "plain text",
 	} {
 		var got strings.Builder
 		last := 0
