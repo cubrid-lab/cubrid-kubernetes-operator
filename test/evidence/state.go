@@ -825,8 +825,10 @@ func (b *StateBundle) writeObservations() {
 		if err != nil {
 			continue
 		}
+		// The raw redaction of a registered value that is the body of an
+		// escape, such as u003c, breaks the line: it is dropped, not stored.
 		clean, ok := b.redactObject(data)
-		if !ok {
+		if !ok || !json.Valid(clean) {
 			continue
 		}
 		data = append(clean, '\n')

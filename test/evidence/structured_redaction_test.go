@@ -56,10 +56,11 @@ var structuredCredentialCases = map[string]structuredCredentialCase{
 // testKeyBegin and testKeyEnd begin and end a private key that a test splits,
 // and testJSONFile is the name of a JSON evidence file a test writes.
 const (
-	testKeyBegin = "-----BEGIN PRIVATE KEY-----"
-	testKeyEnd   = "-----END PRIVATE KEY-----"
-	testJSONFile = "x.json"
-	testXMLFile  = "x.xml"
+	testKeyBegin  = "-----BEGIN PRIVATE KEY-----"
+	testKeyEnd    = "-----END PRIVATE KEY-----"
+	testJSONFile  = "x.json"
+	testXMLFile   = "x.xml"
+	testJSONLFile = "x.jsonl"
 )
 
 func forEachStructuredCredential(t *testing.T, run func(t *testing.T, c structuredCredentialCase, r *Redactor)) {
@@ -679,7 +680,10 @@ func TestWriteFileKeepsTheNamespacesOfXML(t *testing.T) {
 // message holds < without breaking the escape. The snapshot then either
 // stores valid JSON and counts the bytes of its file, or reports the source
 // unavailable and leaves the Event for the next checkpoint to store; it never
-// writes a file that does not decode while it counts the Event stored.
+// writes a file that does not decode while it counts the Event stored. A
+// step whose detail holds <, as the observation of that Event does, is
+// likewise left out of observations.jsonl and counted as dropped, and the file
+// stays JSON Lines.
 func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T) {
 	dir := t.TempDir()
 	f := newFakeState()
@@ -688,7 +692,18 @@ func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T
 			`"lastTimestamp":"2026-11-06T09:01:00Z","involvedObject":{"kind":"Pod","name":"ha-1"}}`)
 	b := NewStateBundle(dir, testLogScenario, NewRedactor("u003c"), f, testStatePlan(), DefaultStateLimits(),
 		NewLogBudget(1<<30, time.Hour), testStateSince)
+	b.Mark("fault_step", "row count 3 < 4")
 	b.Checkpoint(t.Context(), LogsAfterVerdict)
+
+	observations, err := os.ReadFile(filepath.Join(dir, b.rel(stateObservationsName)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !validJSONLines(observations) || strings.Contains(string(observations), "row count") ||
+		b.index.DroppedObservations != 2 {
+		t.Errorf("observations.jsonl holds a broken line or counts %d dropped, want the Event and the step:\n%s",
+			b.index.DroppedObservations, observations)
+	}
 
 	// The index is read from memory: as any JSON file WriteFile stores, it is
 	// refused when the raw redaction that removes the value would break it.
@@ -996,8 +1011,8 @@ func TestWriteFileNeverRestoresARemovedValueWhenARegisteredValueRemains(t *testi
 func TestWriteFileNeverStoresInvalidJSONThatWasValid(t *testing.T) {
 	r := NewRedactor("u003c")
 	for rel, in := range map[string]string{
-		testJSONFile: `{"reason":"row count 3 \u003c 4"}` + "\n",
-		"x.jsonl":    `{"reason":"healthy"}` + "\n" + `{"reason":"row count 3 \u003c 4"}` + "\n",
+		testJSONFile:  `{"reason":"row count 3 \u003c 4"}` + "\n",
+		testJSONLFile: `{"reason":"healthy"}` + "\n" + `{"reason":"row count 3 \u003c 4"}` + "\n",
 	} {
 		dir := t.TempDir()
 		err := r.WriteFile(dir, rel, []byte(in))
@@ -1023,8 +1038,8 @@ func TestWriteFileNeverStoresInvalidJSONThatWasValid(t *testing.T) {
 func TestWriteFileRedactsSeveralValuesOfOneFileOrLineAsRawText(t *testing.T) {
 	const values = `"-----BEGIN PRIVATE KEY-----" "SYNTHETIC TWO VALUES"`
 	for rel, in := range map[string]string{
-		testJSONFile: values + "\n",
-		"x.jsonl":    `"healthy"` + "\n" + values + "\n",
+		testJSONFile:  values + "\n",
+		testJSONLFile: `"healthy"` + "\n" + values + "\n",
 	} {
 		data := writeRedacted(t, NewRedactor(), rel, in)
 		if strings.Contains(data, "SYNTHETIC") {
@@ -1093,7 +1108,7 @@ func TestWriteFileKeepsTheHostOfAURLSplitOverStrings(t *testing.T) {
 func TestWriteFileKeepsTheJSONLRecordsBetweenTwoKeyMarkers(t *testing.T) {
 	in := `"` + testKeyBegin + `"` + "\n" + `{"status":"healthy","count":3}` + "\n" +
 		`"` + testKeyEnd + `"` + "\n"
-	data := writeRedacted(t, NewRedactor(), "x.jsonl", in)
+	data := writeRedacted(t, NewRedactor(), testJSONLFile, in)
 	if !strings.Contains(data, `{"status":"healthy","count":3}`) {
 		t.Errorf("x.jsonl changed a record between the markers:\n%s", data)
 	}
