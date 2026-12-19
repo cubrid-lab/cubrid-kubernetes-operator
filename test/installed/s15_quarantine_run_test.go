@@ -91,6 +91,12 @@ type s15QuarantineRun struct {
 	// down; ackAfterClose makes s15r1 acknowledge a write that long after
 	// the endpoint went.
 	brokerFor, ackAfterClose time.Duration
+	// ackAfterUncordon makes s15r1 acknowledge a write 5 ms after the node
+	// is first seen schedulable, while the quarantine still keeps the
+	// read-write path closed: the run sees the path closed before it
+	// uncordons the node, so the write comes after the closure the run
+	// judges from, however late the run saw it.
+	ackAfterUncordon bool
 	// reopenEarly gives the read-write Service its endpoint back when the
 	// node is first seen schedulable, while the quarantine is still in
 	// force.
@@ -372,6 +378,14 @@ func (q *s15QuarantineRun) history(id string) string {
 	case id == s15Clients[0] && q.ackAfterClose > 0:
 		answers = append(answers, s15Answer{clock(q.closedAt, q.ackAfterClose), workload.Acknowledged},
 			s15Answer{clock(q.closedAt, q.ackAfterClose+time.Millisecond), workload.Failed})
+		for i := range 20 {
+			answers = append(answers, s15Answer{clock(q.releasedAt, time.Duration(5+20*i)*time.Millisecond),
+				workload.Acknowledged})
+		}
+	case id == s15Clients[0] && q.ackAfterUncordon:
+		answers = append(answers, s15Answer{clock(q.closedAt, time.Millisecond), workload.Failed},
+			s15Answer{clock(q.uncordonSeenAt, 5*time.Millisecond), workload.Acknowledged},
+			s15Answer{clock(q.uncordonSeenAt, 6*time.Millisecond), workload.Failed})
 		for i := range 20 {
 			answers = append(answers, s15Answer{clock(q.releasedAt, time.Duration(5+20*i)*time.Millisecond),
 				workload.Acknowledged})
@@ -720,20 +734,22 @@ func TestRunS15JudgesTheClosedPathFromWhenTheReadWriteBrokersAreGone(t *testing.
 
 // An acknowledgement within s15ClosureSlack after the run saw the
 // read-write path closed is not judged: kube-proxy may still have routed
-// it, and the clients' clock offset is measured, not exact.
+// it, and the clients' clock offset is measured, not exact. The write is
+// acknowledged after the uncordon, so after the closure the run saw; a slack
+// longer than the whole run covers it, and without a slack it is judged.
 func TestRunS15DoesNotJudgeAcknowledgementsWithinTheClosureSlack(t *testing.T) {
 	for name, tc := range map[string]struct {
 		slack time.Duration
 		pass  bool
 	}{
-		"within the slack":        {slack: time.Second, pass: true},
+		"within the slack":        {slack: time.Minute, pass: true},
 		"without a slack, judged": {pass: false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := testS15Config(t, FaultDrainSlaveNode)
 			f, q := newS15QuarantineFixture(t, cfg)
 			s15ClosureSlack = tc.slack
-			q.ackAfterClose = 30 * time.Millisecond
+			q.ackAfterUncordon = true
 			if err := f.runner.RunHA(t.Context(), cfg); (err == nil) != tc.pass {
 				t.Fatalf("RunHA() = %v, want S15 passed %t", err, tc.pass)
 			}
