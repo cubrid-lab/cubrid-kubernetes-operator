@@ -187,8 +187,13 @@ type s15Probe struct {
 	Client     string    `json:"client"`
 	StartedAt  time.Time `json:"startedAt"`
 	AnsweredAt time.Time `json:"answeredAt"`
-	Outcome    string    `json:"outcome"`
-	Error      string    `json:"error,omitempty"`
+	// AcknowledgedAt is, for an acknowledged write, when its client recorded
+	// the acknowledgement, turned to the run's clock with the client node's
+	// measured offset and kept within StartedAt and AnsweredAt; nil when the
+	// run does not know it.
+	AcknowledgedAt *time.Time `json:"acknowledgedAt,omitempty"`
+	Outcome        string     `json:"outcome"`
+	Error          string     `json:"error,omitempty"`
 }
 
 // s15OpenConnection is what happened to the one connection s15OpenClient
@@ -312,11 +317,12 @@ type s15Record struct {
 	// still showed the quarantine, and no later than the first read that no
 	// longer showed it (or with no such read). The run cannot tell when the
 	// release happened between those reads, so these are recorded, not
-	// judged. A write through a new connection that started within
-	// s15ClosureSlack after the path was seen closed and was answered after
-	// the slack is recorded there too: it may have been acknowledged within
-	// the slack, which is not judged, as S07 judges a new connection by when
-	// it started.
+	// judged. A write through a new connection is judged by when its
+	// client recorded the acknowledgement (s15Probe.AcknowledgedAt); only
+	// when that is not known, one that started within s15ClosureSlack after
+	// the path was seen closed and was answered after the slack is recorded
+	// there too: it may have been acknowledged within the slack, which is not
+	// judged.
 	AcknowledgedAfterClosure            []string `json:"acknowledgedAfterClosure,omitempty"`
 	AcknowledgedAfterClosureUnconfirmed []string `json:"acknowledgedAfterClosureUnconfirmed,omitempty"`
 	// ClientsAcknowledgedAfterClosure and
@@ -1505,10 +1511,11 @@ func acknowledgedIn(closures []s15Closure, earliest, latest time.Time) (confirme
 
 // judgeProbes names the writes through new connections acknowledged while
 // a quarantine kept the read-write path closed, from everything read so far.
-// A probe's acknowledgement lies between when it started and when it was
-// answered, on the run's clock; the quarantine is read only between probes,
-// so a probe that started before a closure was seen was also answered
-// before it.
+// A probe's acknowledgement is when its client recorded it, on the run's
+// clock, when the run knows it (AcknowledgedAt), as for the clients that keep
+// writing; otherwise it lies between when the probe started and when it was
+// answered. The quarantine is read only between probes, so a probe that
+// started before a closure was seen was also answered before it.
 func (rec *s15Record) judgeProbes() {
 	closures := rec.judgedClosures()
 	rec.AcknowledgedAfterClosure, rec.AcknowledgedAfterClosureUnconfirmed = nil, nil
@@ -1516,7 +1523,11 @@ func (rec *s15Record) judgeProbes() {
 		if p.Outcome != workload.Acknowledged {
 			continue
 		}
-		switch confirmed, unconfirmed := acknowledgedIn(closures, p.StartedAt, p.AnsweredAt); {
+		earliest, latest := p.StartedAt, p.AnsweredAt
+		if p.AcknowledgedAt != nil {
+			earliest, latest = *p.AcknowledgedAt, *p.AcknowledgedAt
+		}
+		switch confirmed, unconfirmed := acknowledgedIn(closures, earliest, latest); {
 		case confirmed:
 			rec.AcknowledgedAfterClosure = append(rec.AcknowledgedAfterClosure, p.Client)
 		case unconfirmed:
@@ -1792,11 +1803,34 @@ func (h *haRun) newConnectionProbe(ctx context.Context, rec *s15Record) {
 		probe.Outcome = "no answer"
 	default:
 		probe.Outcome, probe.Error = op.Outcome, op.Error
+		probe.AcknowledgedAt = h.probeAcknowledgedAt(rec, probe, op)
 	}
 	if err != nil && probe.Error == "" {
 		probe.Error = err.Error()
 	}
 	rec.probeAnswered(probe)
+}
+
+// probeAcknowledgedAt is when the client recorded op's acknowledgement,
+// turned to the run's clock with the client node's measured offset and kept
+// within when the probe started and was answered, or nil when op was not
+// acknowledged or the offset is not known.
+func (h *haRun) probeAcknowledgedAt(rec *s15Record, probe s15Probe, op workload.Operation) *time.Time {
+	if op.Outcome != workload.Acknowledged || op.AcknowledgedAt.IsZero() || h.rec.Client == nil {
+		return nil
+	}
+	offset, ok := rec.ClockOffsets[h.rec.Client.Node]
+	if !ok {
+		return nil
+	}
+	at := op.AcknowledgedAt.Add(-time.Duration(offset * float64(time.Second))).UTC()
+	if at.Before(probe.StartedAt) {
+		at = probe.StartedAt
+	}
+	if at.After(probe.AnsweredAt) {
+		at = probe.AnsweredAt
+	}
+	return &at
 }
 
 // probeAnswered records the answer of one write through a new connection.

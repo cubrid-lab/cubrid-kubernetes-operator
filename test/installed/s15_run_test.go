@@ -564,3 +564,28 @@ func TestRunS15RecordsASurvivorRestartWhileTheMemberIsMissing(t *testing.T) {
 			testMemberLast)
 	}
 }
+
+// Each acknowledged write through a new connection keeps when its client
+// recorded the acknowledgement, on the run's clock and within the interval
+// the run saw it take.
+func TestRunS15RecordsWhenEachNewConnectionWasAcknowledged(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, _ := newS15Fixture(t, cfg)
+	if err := f.runner.RunHA(t.Context(), cfg); err != nil {
+		t.Fatalf("RunHA() = %v", err)
+	}
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	acknowledged := 0
+	for _, p := range rec.Probes {
+		if p.Outcome != workload.Acknowledged {
+			continue
+		}
+		acknowledged++
+		if a := p.AcknowledgedAt; a == nil || a.Before(p.StartedAt) || a.After(p.AnsweredAt) {
+			t.Fatalf("probe %+v: acknowledged at %v, want a time within its start and answer", p, a)
+		}
+	}
+	if acknowledged == 0 {
+		t.Fatal("no write through a new connection was acknowledged")
+	}
+}

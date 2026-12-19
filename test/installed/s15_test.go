@@ -1185,3 +1185,37 @@ func TestS15TimesAQuarantineReadFromTheRequestAndAReleaseFromTheAnswer(t *testin
 		})
 	}
 }
+
+// A write through a new connection that started within s15ClosureSlack after
+// the path was seen closed is judged by when the client recorded its
+// acknowledgement, turned to the run's clock, when the run knows it: past the
+// slack and no later than a read that still showed the quarantine, it is the
+// never-event, as for the clients that keep writing. Within the slack it is
+// not judged; with no acknowledgement time it may have been acknowledged
+// within the slack and is only recorded.
+func TestS15ProbesAreJudgedByTheirAcknowledgementWhenKnown(t *testing.T) {
+	slack := s15ClosureSlack
+	s15ClosureSlack = 2 * time.Second
+	t.Cleanup(func() { s15ClosureSlack = slack })
+	t0 := time.Date(2026, 12, 19, 13, 0, 0, 0, time.UTC)
+	sec := func(n float64) *time.Time {
+		at := t0.Add(time.Duration(n * float64(time.Second)))
+		return &at
+	}
+	unverified := &databasev1alpha1.WriteQuarantine{GenerationID: "g1",
+		Reason: databasev1alpha1.WriteQuarantinedMemberUnverified}
+	rec := &s15Record{}
+	rec.quarantineSeen(unverified, *sec(0))
+	rec.readWriteSeenClosed(*sec(1))
+	for id, acknowledged := range map[string]*time.Time{"s15n1": sec(4), "s15n2": sec(2.5), "s15n3": nil} {
+		rec.Probes = append(rec.Probes, s15Probe{Client: id, StartedAt: *sec(2), AnsweredAt: *sec(5),
+			AcknowledgedAt: acknowledged, Outcome: workload.Acknowledged})
+	}
+	rec.quarantineSeen(unverified, *sec(10))
+	if want := []string{"s15n1"}; !slices.Equal(rec.AcknowledgedAfterClosure, want) {
+		t.Fatalf("confirmed = %v, want %v", rec.AcknowledgedAfterClosure, want)
+	}
+	if want := []string{"s15n3"}; !slices.Equal(rec.AcknowledgedAfterClosureUnconfirmed, want) {
+		t.Fatalf("unconfirmed = %v, want %v", rec.AcknowledgedAfterClosureUnconfirmed, want)
+	}
+}

@@ -1086,10 +1086,14 @@ select the same runs.
      come after the release: it is recorded
      (`acknowledgedAfterClosureUnconfirmed`,
      `clientsAcknowledgedAfterClosureUnconfirmed`) and not judged. A write
-     through a new connection that started within the 2 seconds after `-rw`
-     was seen closed and was answered after them is recorded there too: it
-     may have been acknowledged within those 2 seconds, which are not judged,
-     as S07 judges a new connection by when it started. Once `-rw` was seen closed (no endpoint and no
+     through a new connection is judged by when its client recorded the
+     acknowledgement, turned to the run's clock with the client node's
+     measured offset and kept within when the write started and was answered
+     (`acknowledgedAt` in `newConnectionProbes`), as the clients that keep
+     writing are. Only when that time is not known, a write that started
+     within the 2 seconds after `-rw` was seen closed and was answered after
+     them is recorded there too: it may have been acknowledged within those
+     2 seconds, which are not judged. Once `-rw` was seen closed (no endpoint and no
      read-write Broker Pod) the run takes this closed path even if a write
      through a new connection was acknowledged before the closure. A
      quarantine recorded while `-rw` was never seen closed fails S15, even
