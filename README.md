@@ -6,7 +6,7 @@
 
 # CUBRID Kubernetes Operator
 
-> An experimental Kubernetes-native operator for running highly available CUBRID clusters.
+> An experimental Kubernetes-native operator for CUBRID. The initial v0.1 release is standalone-only; CUBRID HA remains research for later releases.
 
 > [!IMPORTANT]
 > This project is **early-stage and under active development**.
@@ -16,11 +16,10 @@
 > existing official CUBRID Operator.
 > See [Relationship to the existing CUBRID Operator](#relationship-to-the-existing-cubrid-operator).
 
-It is a Kubernetes control plane for CUBRID that coordinates **CUBRID native
-HA** with the Kubernetes lifecycle: CUBRID elects the master and performs
-failover, and the Operator reconciles Pods, storage, Brokers and Services
-around it, reports what it observes, and checks failure scenarios with real
-SQL.
+It reconciles CUBRID Pods, persistent storage, Brokers and client Services,
+reports observed health, and checks behavior with real SQL. The project also
+researches CUBRID native HA, where CUBRID elects the master and performs
+failover; those HA paths are not part of the initial standalone release claim.
 
 New to the project? [docs/architecture/](./docs/architecture/README.md) explains
 the architecture with diagrams before you read the design or the code.
@@ -136,10 +135,11 @@ observed. A release candidate must still pass the applicable scenarios on the
 pinned CUBRID 11.4.x/amd64 reference lab and an independently reproduced
 runbook. The schedule and the status of each item are in
 [ROADMAP.md](./ROADMAP.md#minimum-scope-delivery-reset--2026-12-16-utc); this
-README repeats no dates. The current
-[scenario contract](./docs/testing/scenario-contract.md#v01-candidate-acceptance--2026-11-21-decision)
-applies until a reviewed standalone profile replaces it. No date waives
-incomplete evidence or authorizes a lab fault or a release.
+README repeats no dates. The [standalone release profile](./docs/testing/standalone-release-profile.md)
+is the proposed replacement qualification path and remains No-Go until all of
+its required evidence is available. The [original HA scenario contract](./docs/testing/scenario-contract.md#v01-candidate-acceptance--2026-11-21-decision)
+continues to judge historical results; no date waives incomplete evidence or
+authorizes a lab fault or a release.
 
 - **API group:** `database.cubrid.io` is not proven owned by this project
   ([#20](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/20)).
