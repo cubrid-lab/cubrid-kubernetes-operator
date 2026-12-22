@@ -336,7 +336,7 @@ Three workflows take part, and only the last one publishes.
 
   ```sh
   gh workflow run publish.yml --ref main -f sha=<merge commit of the release PR> -f version=v0.1.0 \
-    -f install-profile=standalone \
+    -f install-profile=standalone -f installer-sha256=<qualified install.yaml SHA-256> \
     -f manager-digest=sha256:<manager digest> -f instance-manager-digest=sha256:<Instance Manager digest>
   ```
 
@@ -349,6 +349,12 @@ Three workflows take part, and only the last one publishes.
   again with its own copy of the checker, and requires `release-dry-run.json`
   to name the same profile. Both digests are required: they are the candidate's, as the candidate
   record names them ([promote mode](#promote-mode-the-candidate-images-copied-by-digest)).
+  The required `installer-sha256` is the 64-character lowercase hex hash of
+  the exact `install.yaml` used in qualification, not a hash taken from the
+  publishing run's newly rendered installer. Before any push, the publishing
+  runner refuses a missing, malformed or mismatched hash. The dry run remains
+  non-publishing and does not need that input. A different installer needs
+  qualification, not a new hash copied from the publication attempt.
   `publish.yml` never rebuilds the images.
 
 `publish.yml` has no push, pull request or schedule trigger. Its jobs run in
