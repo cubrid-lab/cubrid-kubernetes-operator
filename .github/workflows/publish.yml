@@ -366,6 +366,29 @@ jobs:
             exit 1
           fi
 
+      - name: Verify the pending release PR
+        id: release_pr
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          # Fetch first and check gh's own status: in a pipe only jq's status
+          # counts, and a failed later page would leave a partial list.
+          pulls=$(gh api --paginate --slurp "repos/$REPOSITORY/commits/$SHA/pulls") || {
+            echo "::error::Could not list the pull requests of $SHA"
+            exit 1
+          }
+          number=$(printf '%s' "$pulls" | jq -er --arg sha "$SHA" '
+            [ .[][] | select(.merged_at != null and .base.ref == "main" and
+                .merge_commit_sha == $sha and
+                any(.labels[]; .name == "autorelease: pending")) | .number ]
+            | unique
+            | if length == 1 and (.[0] | type == "number") then .[0] else empty end
+          ') || {
+            echo "::error::Expected exactly one merged release PR for $SHA labelled autorelease: pending"
+            exit 1
+          }
+          printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
+
       - name: Download the verified files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -565,19 +588,12 @@ jobs:
       # hand (a rerun is refused, because the version is now published).
       - name: Mark the release PR as released
         env:
+          RELEASE_PR: ${{ steps.release_pr.outputs.number }}
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
-          prs=$(gh api "repos/$REPOSITORY/commits/$SHA/pulls" | jq -r --arg sha "$SHA" \
-            '.[] | select(.merge_commit_sha == $sha and any(.labels[]; .name == "autorelease: pending")) | .number')
-          if [ -z "$prs" ]; then
-            echo "::error::$VERSION is published, but no merged release PR of $SHA is labelled autorelease: pending"
-            exit 1
-          fi
-          for n in $prs; do
-            gh api -X POST "repos/$REPOSITORY/issues/$n/labels" -f 'labels[]=autorelease: tagged' > /dev/null
-            gh api -X DELETE "repos/$REPOSITORY/issues/$n/labels/autorelease:%20pending" > /dev/null
-            echo "Marked release PR #$n as released"
-          done
+          gh api -X POST "repos/$REPOSITORY/issues/$RELEASE_PR/labels" -f 'labels[]=autorelease: tagged' > /dev/null
+          gh api -X DELETE "repos/$REPOSITORY/issues/$RELEASE_PR/labels/autorelease:%20pending" > /dev/null
+          echo "Marked release PR #$RELEASE_PR as released"
 
       # Also after a failed step, so a partial run says how far it got.
       - name: Write the result to the job summary
