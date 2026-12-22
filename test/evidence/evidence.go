@@ -408,7 +408,9 @@ func (s Summary) Checkpoint(dir string, r *Redactor, lane string, at time.Time) 
 // still written with the verdict and the error says why junit.xml is
 // missing. A junit.xml of an earlier write is then removed, as its
 // diagnostics may be older than those of summary.json, so that ReadRun
-// reports the report missing; an error to remove it is returned too.
+// reports the report missing; an error to remove it is returned too. A
+// summary.json that cannot be stored likewise removes that of an earlier
+// write, whose verdicts are older than those of the new junit.xml.
 func (s Summary) Write(dir string, r *Redactor) error {
 	out := s
 	out.SchemaVersion = SchemaVersion
@@ -436,23 +438,30 @@ func (s Summary) Write(dir string, r *Redactor) error {
 		out.Problems = []string{}
 	}
 
-	var reportErr error
 	report, err := xml.MarshalIndent(out.junit(), "", "  ")
 	if err == nil {
-		reportErr = r.WriteFile(dir, "junit.xml", append([]byte(xml.Header), append(report, '\n')...))
-	} else {
-		reportErr = err
+		err = r.WriteFile(dir, junitFile, append([]byte(xml.Header), append(report, '\n')...))
 	}
-	if reportErr != nil {
-		if err := os.Remove(filepath.Join(dir, "junit.xml")); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			reportErr = errors.Join(reportErr, fmt.Errorf("could not remove the junit.xml of an earlier write: %w", err))
-		}
-	}
+	reportErr := removeStale(dir, junitFile, err)
 	data, err := json.MarshalIndent(out.versioned(), "", "  ")
-	if err != nil {
-		return errors.Join(reportErr, err)
+	if err == nil {
+		err = r.WriteFile(dir, summaryFile, append(data, '\n'))
 	}
-	return errors.Join(reportErr, r.WriteFile(dir, "summary.json", append(data, '\n')))
+	return errors.Join(reportErr, removeStale(dir, summaryFile, err))
+}
+
+// removeStale returns err, the error that kept the file name of dir from
+// being written, after removing that file of an earlier write: its content is
+// older than that of the other file of the same write, and a reader would
+// take it for this write's. An error to remove it is returned too.
+func removeStale(dir, name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if rmErr := os.Remove(filepath.Join(dir, name)); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+		err = errors.Join(err, fmt.Errorf("could not remove the %s of an earlier write: %w", name, rmErr))
+	}
+	return err
 }
 
 // versioned adds to each scenario its key and display name, resolved under the
@@ -648,6 +657,28 @@ const curlUserStart = `(\bcurl\b(?:\\\r?\n|[^\n])*?\s(?:-u|--user)(?:=|\s+)`
 
 // Redactor removes credentials from text: the values it was given, and text
 // that has the form of a credential. It is safe for concurrent use.
+//
+// A JSON, JSON Lines or XML file is redacted a value at a time, and what a
+// value ends with is followed into the values after it (redactSiblings).
+// Known limits of that structured redaction, accepted for test evidence:
+//   - a value that ends with the start of a credential, such as
+//     "curl -u admin:", continues only into the next value of its own record,
+//     or into the first value of the same name in the next record (the first
+//     member of the next object of that name);
+//   - a private key whose end marker was cut off, and whose lines carry a log
+//     prefix such as a timestamp, is followed only up to its first prefixed
+//     line;
+//   - a quoted password whose closing quote is missing is taken up to the end
+//     of its first line;
+//   - a number, true, false or null is never a part of a private key;
+//   - a part of a key shorter than minKeyChunk (16 characters) may be left
+//     when the key's end marker was cut off;
+//   - XML text that many comments or processing instructions split is merged
+//     at a cost that grows with the square of the number of its parts.
+//
+// A number that holds a registered value and more, as 12345 holds 1234,
+// cannot be redacted and stay a number: WriteFile then stores nothing and
+// returns an error, and a snapshot leaves that object out.
 type Redactor struct {
 	mu      sync.Mutex
 	secrets []string
@@ -1199,9 +1230,10 @@ type jsonString struct {
 	member bool
 	// literal is set on a number, true, false or null that is not such a
 	// member's value. It is replaced whole, by the string "[REDACTED]", when
-	// it holds a registered credential, as a PIN written as a number may, or
+	// it is a registered credential, as a PIN written as a number may be, or
 	// when it continues the credential whose start the string before it ends
-	// with.
+	// with. A number that holds a registered credential and more cannot be
+	// redacted: the document is then refused (redactJSONStrings).
 	literal bool
 	text    string
 }
@@ -1254,7 +1286,10 @@ func (r *Redactor) redactEach(texts []structuredText) []string {
 
 // redactJSONStrings is redactJSON, with redact for the strings, numbers and
 // literals that are not member names. The caller checked that data is one
-// JSON value, or JSON Lines (lines).
+// JSON value, or JSON Lines (lines). ok is false, too, when a number holds a
+// registered value besides other characters, as 12345 holds 1234: the
+// redaction of the raw text that the caller falls back to then leaves the
+// document invalid, and nothing is stored (redactFile, writeObjects).
 func (r *Redactor) redactJSONStrings(data []byte, lines bool,
 	redact func([]structuredText) []string) (clean []byte, ok bool) {
 	found, texts, ok := scanJSON(data, lines)
@@ -1277,12 +1312,15 @@ func (r *Redactor) redactJSONStrings(data []byte, lines bool,
 		switch {
 		case s.member:
 			out = append(out, `"`+redacted+`"`...)
+		case s.literal && clean == s.text:
+			out = append(out, data[s.start:s.end]...)
+		case s.literal && clean == redacted:
+			out = append(out, `"`+redacted+`"`...)
 		case s.literal:
-			if clean != s.text {
-				out = append(out, `"`+redacted+`"`...)
-			} else {
-				out = append(out, data[s.start:s.end]...)
-			}
+			// A number that holds a registered value and more, such as a
+			// count whose digits include it: no replacement keeps it a number
+			// without losing its other digits.
+			return nil, false
 		case clean == s.text:
 			out = append(out, data[s.start:s.end]...)
 		default:

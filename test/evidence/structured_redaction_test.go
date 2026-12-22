@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -287,20 +288,7 @@ func TestSnapshotKeepsTheNextObjectWhenAnObjectEndsWithACredentialPrefix(t *test
 		file.Items[1].Spec.NodeName != "node-b" {
 		t.Errorf("the Pods file changed a Pod the index names:\n%s", data)
 	}
-	var stored int64
-	for _, s := range b.checkpoint().Sources {
-		if s.File == "" {
-			continue
-		}
-		info, err := os.Stat(filepath.Join(dir, s.File))
-		if err != nil {
-			t.Fatal(err)
-		}
-		stored += info.Size()
-	}
-	if stored != b.stored {
-		t.Errorf("the index accounts %d bytes, the files hold %d", b.stored, stored)
-	}
+	checkStoredBytes(t, dir, b)
 }
 
 // A raw log, and a file named .json that does not hold JSON, keep the
@@ -464,13 +452,11 @@ const slaveRowCount = "row count of table t1 is 3 on the slave"
 // so that the document stays JSON and the credential does not reach the file
 // (#254). A number that holds no credential, and the literals, stay.
 func TestWriteFileRedactsARegisteredCredentialWrittenAsANumber(t *testing.T) {
-	const secret = "918273645"
+	const secret = numberSecret
 	for rel, in := range map[string]string{
-		"member.json":   `{"pin":` + secret + `,"count":3,"ready":true,"note":null}` + "\n",
-		"array.json":    `{"pins":[1,` + secret + `,-2.5e3],"count":3,"ready":true,"note":null}` + "\n",
-		"lines.jsonl":   `{"pin":` + secret + `,"count":3,"ready":true,"note":null}` + "\n" + secret + "\n",
-		"inside.json":   `{"pin":1` + secret + `0,"count":3,"ready":true,"note":null}` + "\n",
-		"negative.json": `{"pin":-` + secret + `,"count":3,"ready":true,"note":null}` + "\n",
+		"member.json": `{"pin":` + secret + `,"count":3,"ready":true,"note":null}` + "\n",
+		"array.json":  `{"pins":[1,` + secret + `,-2.5e3],"count":3,"ready":true,"note":null}` + "\n",
+		"lines.jsonl": `{"pin":` + secret + `,"count":3,"ready":true,"note":null}` + "\n" + secret + "\n",
 	} {
 		t.Run(rel, func(t *testing.T) {
 			dir := t.TempDir()
@@ -690,34 +676,28 @@ func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T
 	dir := t.TempDir()
 	f := newFakeState()
 	f.lists[StateEvents] = testStateList(
-		`{"metadata":{"name":"lt","uid":"lt"},"reason":"SQLRowMismatch","message":"row count 3 < 4",`+
-			`"lastTimestamp":"2026-11-06T09:01:00Z","involvedObject":{"kind":"Pod","name":"ha-1"}}`,
+		ltEvent("2026-11-06T09:01:00Z"),
 		testEvent("newer", "Started", 1, "2026-11-06T09:02:00Z", "2026-11-06T09:02:00Z"))
-	b := NewStateBundle(dir, testLogScenario, NewRedactor("u003c"), f, testStatePlan(), DefaultStateLimits(),
+	b := NewStateBundle(dir, testLogScenario, NewRedactor(escapeBody), f, testStatePlan(), DefaultStateLimits(),
 		NewLogBudget(1<<30, time.Hour), testStateSince)
-	b.Mark("fault_step", "row count 3 < 4")
+	b.Mark("fault_step", ltMessage)
 	b.Checkpoint(t.Context(), LogsAfterVerdict)
 
 	observations, err := os.ReadFile(filepath.Join(dir, b.rel(stateObservationsName)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !validJSONLines(observations) || strings.Contains(string(observations), "row count") ||
+	if !validJSONLines(observations) || strings.Contains(string(observations), ltMessage) ||
 		b.index.DroppedObservations != 2 {
 		t.Errorf("observations.jsonl holds a broken line or counts %d dropped, want the Event and the step:\n%s",
 			b.index.DroppedObservations, observations)
 	}
 
-	var source StateSource
-	for _, s := range b.checkpoint().Sources {
-		if s.Source == StateEvents {
-			source = s
-		}
-	}
-	_, marked := b.events["lt"]
+	source := eventsSource(b)
+	_, marked := b.events[ltUID]
 	_, newerMarked := b.events["newer"]
 	if source.Status != LogTruncated || source.Stored != 1 || marked || !newerMarked ||
-		!strings.Contains(source.Reason, "invalid JSON") {
+		!strings.Contains(source.Reason, invalidJSONReason) {
 		t.Fatalf("the Events source = %+v, marked %v and %v; want truncated to the newer Event, with the reason",
 			source, marked, newerMarked)
 	}
@@ -725,23 +705,10 @@ func TestSnapshotNeverStoresInvalidJSONForASecretThatIsAnEscapeBody(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !json.Valid(data) || !strings.Contains(string(data), `"newer"`) || strings.Contains(string(data), "row count") {
+	if !json.Valid(data) || !strings.Contains(string(data), `"newer"`) || strings.Contains(string(data), ltMessage) {
 		t.Errorf("the Events file does not decode, or holds the wrong Events:\n%s", data)
 	}
-	var stored int64
-	for _, s := range b.checkpoint().Sources {
-		if s.File == "" {
-			continue
-		}
-		info, err := os.Stat(filepath.Join(dir, s.File))
-		if err != nil {
-			t.Fatal(err)
-		}
-		stored += info.Size()
-	}
-	if stored != b.stored {
-		t.Errorf("the index accounts %d bytes, the files hold %d", b.stored, stored)
-	}
+	checkStoredBytes(t, dir, b)
 }
 
 // writeRedacted stores in through WriteFile under rel and returns what the
@@ -935,7 +902,7 @@ func TestWriteFileRedactsThePasswordAfterAContinuedCurlCommand(t *testing.T) {
 // unquoted password of a curl command may be, is that credential: it becomes
 // the string "[REDACTED]", and the diagnostic after it stays.
 func TestWriteFileRedactsANumberThatContinuesACredential(t *testing.T) {
-	const secret = "918273645"
+	const secret = numberSecret
 	data := writeRedacted(t, NewRedactor(), testJSONFile, `["curl -u admin:",`+secret+`,"row mismatch"]`)
 	var got []any
 	if err := json.Unmarshal([]byte(data), &got); err != nil {
@@ -1024,7 +991,7 @@ func TestWriteFileNeverRestoresARemovedValueWhenARegisteredValueRemains(t *testi
 // document, WriteFile reports it and stores nothing. A file that was not
 // valid keeps the raw redaction and is stored.
 func TestWriteFileNeverStoresInvalidJSONThatWasValid(t *testing.T) {
-	r := NewRedactor("u003c")
+	r := NewRedactor(escapeBody)
 	for rel, in := range map[string]string{
 		testJSONFile:  `{"reason":"row count 3 \u003c 4"}` + "\n",
 		testJSONLFile: `{"reason":"healthy"}` + "\n" + `{"reason":"row count 3 \u003c 4"}` + "\n",
@@ -1473,7 +1440,7 @@ func TestSnapshotStaysWithinItsSizeBoundAfterTheRawRedaction(t *testing.T) {
 	// The newer Event, which the snapshot takes first, fits; the older one
 	// fits beside it only before the raw redaction lengthens it.
 	f.lists[StateEvents] = testStateList(event("lt", strings.Repeat("<", 300), "1"),
-		event("small", "row count 3 < 4", "2"))
+		event("small", ltMessage, "2"))
 	limits := DefaultStateLimits()
 	limits.SourceBytes = 3000
 	b := NewStateBundle(dir, testLogScenario, NewRedactor(`\u003c`), f, testStatePlan(), limits,
@@ -1606,5 +1573,171 @@ func TestWriteFileRedactsAKeySplitOverJSONLRecordsPastANestedMemberOfTheSameName
 	data := writeRedacted(t, NewRedactor(), testJSONLFile, in)
 	if strings.Contains(data, "SYNTH") || strings.Count(data, nested) != 2 || !strings.Contains(data, slaveRowCount) {
 		t.Errorf("x.jsonl keeps a part of the key or changed another field:\n%s", data)
+	}
+}
+
+// numberSecret is a registered credential made of digits, as a PIN may be.
+const numberSecret = "918273645"
+
+const (
+	// escapeBody is a registered value that is the body of the escape
+	// json.Marshal writes for <: removing it breaks that escape.
+	escapeBody = "u003c"
+	// ltMessage holds <, which json.Marshal writes as an escape.
+	ltMessage = "row count 3 < 4"
+	ltUID     = "lt"
+	// invalidJSONReason is in the reason of a source that left out an object
+	// whose redaction would not be JSON.
+	invalidJSONReason = "invalid JSON"
+)
+
+// ltEvent is an Event whose message is ltMessage, last observed at last.
+func ltEvent(last string) string {
+	return fmt.Sprintf(`{"metadata":{"name":%q,"uid":%q},"reason":"SQLRowMismatch","message":%q,`+
+		`"lastTimestamp":%q,"involvedObject":{"kind":"Pod","name":"ha-1"}}`, ltUID, ltUID, ltMessage, last)
+}
+
+// A number that holds a registered credential and more, such as a count whose
+// digits include it, cannot be redacted and stay a number: replacing it whole
+// by the string "[REDACTED]" would change its type and lose the rest of its
+// digits, which may be unrelated evidence. Nothing is stored, the previous
+// file stays, and the error says why. A number that is the credential alone
+// is still replaced (TestWriteFileRedactsARegisteredCredentialWrittenAsANumber).
+func TestWriteFileRefusesARegisteredCredentialInsideALargerNumber(t *testing.T) {
+	for name, in := range map[string]struct{ rel, data string }{
+		"larger":      {testJSONFile, `{"attempted":1` + numberSecret + `0,"reason":"` + slaveRowCount + `"}` + "\n"},
+		"negative":    {testJSONFile, `{"attempted":-` + numberSecret + `,"reason":"` + slaveRowCount + `"}` + "\n"},
+		"fraction":    {testJSONFile, `[` + numberSecret + `.5,"` + slaveRowCount + `"]` + "\n"},
+		"jsonl field": {testJSONLFile, `{"reason":"ready"}` + "\n" + `{"attempted":` + numberSecret + `1}` + "\n"},
+		"jsonl alone": {testJSONLFile, `{"reason":"ready"}` + "\n" + `2` + numberSecret + "\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			const earlier = `{"earlier":true}` + "\n"
+			if err := os.WriteFile(filepath.Join(dir, in.rel), []byte(earlier), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := NewRedactor(numberSecret).WriteFile(dir, in.rel, []byte(in.data))
+			if err == nil {
+				t.Error("WriteFile stored a number that holds the credential and more")
+			}
+			data, readErr := os.ReadFile(filepath.Join(dir, in.rel))
+			if readErr != nil || string(data) != earlier {
+				t.Errorf("%s = %q, %v; want the earlier file untouched", in.rel, data, readErr)
+			}
+		})
+	}
+}
+
+// An Event of a snapshot whose number holds a registered credential and more
+// is left out, as one whose redaction would not be JSON is: the source is
+// reported truncated with that reason, and the other Event is stored.
+func TestSnapshotLeavesOutAnEventWhoseNumberHoldsACredential(t *testing.T) {
+	dir := t.TempDir()
+	f := newFakeState()
+	f.lists[StateEvents] = testStateList(
+		testEvent("plain", "Pulling", 1, "2026-11-06T09:01:00Z", "2026-11-06T09:01:00Z"),
+		testEvent("counted", "Created", 1918273645, "2026-11-06T09:02:00Z", "2026-11-06T09:02:00Z"))
+	b := NewStateBundle(dir, testLogScenario, NewRedactor(numberSecret), f, testStatePlan(), DefaultStateLimits(),
+		NewLogBudget(1<<30, time.Hour), testStateSince)
+	b.Checkpoint(t.Context(), LogsAfterVerdict)
+	source := eventsSource(b)
+	_, counted := b.events["counted"]
+	_, plain := b.events["plain"]
+	if source.Status != LogTruncated || source.Stored != 1 || counted || !plain ||
+		!strings.Contains(source.Reason, invalidJSONReason) {
+		t.Fatalf("the Events source = %+v, stored %v and %v; want the older Event alone, with the reason",
+			source, counted, plain)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, source.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(data) || strings.Contains(string(data), numberSecret) || strings.Contains(string(data), redacted) {
+		t.Errorf("the Events file does not decode, or holds the counted Event:\n%s", data)
+	}
+}
+
+// checkStoredBytes checks that the bytes the index of b accounts are those
+// its files hold.
+func checkStoredBytes(t *testing.T, dir string, b *StateBundle) {
+	t.Helper()
+	var stored int64
+	for _, s := range b.checkpoint().Sources {
+		if s.File == "" {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(dir, s.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored += info.Size()
+	}
+	if stored != b.stored {
+		t.Errorf("the index accounts %d bytes, the files hold %d", b.stored, stored)
+	}
+}
+
+// eventsSource returns the Events source of the checkpoint b took last.
+func eventsSource(b *StateBundle) StateSource {
+	for _, s := range b.checkpoint().Sources {
+		if s.Source == StateEvents {
+			return s
+		}
+	}
+	return StateSource{}
+}
+
+// When the newest Event cannot be redacted into JSON, as one whose message
+// holds < while u003c is registered, it alone is left out: the older Events,
+// which hold no such value, are still stored and counted as stored, and the
+// index names the source truncated with that reason.
+func TestSnapshotKeepsTheOlderEventsWhenTheNewestCannotBeRedacted(t *testing.T) {
+	dir := t.TempDir()
+	f := newFakeState()
+	f.lists[StateEvents] = testStateList(
+		testEvent("first", "Evicted", 1, "2026-11-06T09:01:00Z", "2026-11-06T09:01:00Z"),
+		testEvent("second", "Created", 1, "2026-11-06T09:02:00Z", "2026-11-06T09:02:00Z"),
+		ltEvent("2026-11-06T09:03:00Z"))
+	b := NewStateBundle(dir, testLogScenario, NewRedactor(escapeBody), f, testStatePlan(), DefaultStateLimits(),
+		NewLogBudget(1<<30, time.Hour), testStateSince)
+	b.Checkpoint(t.Context(), LogsAfterVerdict)
+	source := eventsSource(b)
+	_, lt := b.events[ltUID]
+	_, first := b.events["first"]
+	_, second := b.events["second"]
+	if source.Status != LogTruncated || source.Stored != 2 || lt || !first || !second ||
+		!strings.Contains(source.Reason, invalidJSONReason) {
+		t.Fatalf("the Events source = %+v, stored %v, %v and %v; want the two older Events, with the reason",
+			source, lt, first, second)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, source.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(data) || !strings.Contains(string(data), `"first"`) || !strings.Contains(string(data), `"second"`) ||
+		strings.Contains(string(data), ltMessage) {
+		t.Errorf("the Events file does not decode, or holds the wrong Events:\n%s", data)
+	}
+	checkStoredBytes(t, dir, b)
+}
+
+// When summary.json cannot be stored, as when removing a registered value
+// that is the body of the escape u003c would break it, a summary.json of an
+// earlier write is removed too: its verdicts and diagnostics are older than
+// those of the JUnit report written beside it, and ReadRun would take them
+// for this write's. The error says why.
+func TestSummaryRemovesAnEarlierSummaryWhenTheNewOneFails(t *testing.T) {
+	dir := t.TempDir()
+	s := Summary{Scenarios: []Scenario{{ID: s01ID, Result: Fail, Reason: slaveRowCount}}}
+	if err := s.Write(dir, NewRedactor()); err != nil {
+		t.Fatal(err)
+	}
+	s.Scenarios[0].Reason = ltMessage + " on the slave"
+	if err := s.Write(dir, NewRedactor(escapeBody)); err == nil {
+		t.Fatal("Write stored a summary.json whose escape the redaction breaks")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "summary.json")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the summary.json of the earlier write is kept beside the newer JUnit report: %v", err)
 	}
 }
