@@ -27,7 +27,7 @@ Season: **2026-10-05 to 2026-12-27** (see issue #77).
 
 ### Minimum-scope delivery reset — 2026-12-16 UTC
 
-The maintainer targets Dec 25 for a minimum experimental release (Dec 27 final deadline) and preservation of unsuccessful experiments as research. The [current work order and issue dispositions](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/308#issuecomment-7758925896) cover all open issues.
+The maintainer targets Dec 25 for a minimum experimental release (Dec 27 final deadline) and preservation of unsuccessful experiments as research. The [standalone-only decision](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/308#issuecomment-7774446264) supersedes the earlier work order; #308 tracks the open issues.
 
 | Dates (UTC) | Delivery checkpoint |
 |---|---|
@@ -38,30 +38,29 @@ The maintainer targets Dec 25 for a minimum experimental release (Dec 27 final d
 | Dec 25 | Target publication after all applicable evidence and approval |
 | Dec 26–27 | Contingency; Dec 27 final deadline; No-Go if evidence is missing |
 
-Priority target: a fresh standalone-only release with lifecycle, managed RW/RO, basic backup/new-cluster restore, authentication, retention, truthful status, data integrity and security. HA and Pod failover are excluded unless separately proven safe within the deadline. [Standalone installer and contract proposal](https://github.com/cubrid-lab/cubrid-kubernetes-operator/pull/1241) starts admission isolation; full runtime isolation and evidence remain pending. Target v0.2 for HA recovery, VM/partition/rebuild/drain, auto-rejoin/failback and unattended password rotation; v0.3+ for broader upgrades, CSI and optional monitoring. No zero-RPO claim.
+v0.1 scope: a fresh standalone-only release with lifecycle, managed RW/RO, basic backup/new-cluster restore, authentication, retention, truthful status, data integrity and security. HA, failover, VM/partition/rebuild/drain, auto-rejoin/failback and unattended password rotation target v0.2; broader upgrades, CSI and optional monitoring target v0.3+. No zero-RPO claim. The admission overlay (#1241), profile verifier (#1243), release workflow profile check (#1244), restore cleanup (#1224) and Go security update (#1228) are merged; the [standalone release profile](docs/testing/standalone-release-profile.md) still needs runtime isolation and the missing registered standalone result paths, installer identity, real SQL, backup/restore, authentication and independent reproduction.
 
-The target does not yet replace the existing candidate contract below: ae43ed43 keeps its original verdicts and mandatory evidence. Any narrower candidate needs a reviewed explicit profile, safely excluded paths, matching scenario registry/verifier and negative tests; do not remove or relabel prior failures. ADR-0005, final-head security/CI, applicable SQL/VM evidence, independent reproduction and publication authority remain intact. No new fault authority.
+The original ae43ed43 HA campaign is No-Go under its own contract; its raw results and requirements below remain preserved. For the fresh standalone candidate, all applicable requirements in the standalone profile must pass; its unimplemented rows are No-Go. Keep #1246 last, after the remaining isolation and evidence-path fixes. Final-head security/CI, applicable SQL evidence, independent reproduction and publication authority remain intact. No new fault authority.
 
 Research output records expected/actual behavior, original verdict, measurements, provenance, confirmed causes versus hypotheses, component ownership, mitigations and residual risk. On No-Go still deliver the evidence and demo package, without claiming a release.
 
 ### v0.1 release calendar — 2026-11-21 decision
 
-Nov 29 remains a **scope/safety checkpoint**, not candidate approval.
+Historical HA campaign: Nov 29 was a **scope/safety checkpoint**, not candidate approval.
 The Dec 07 freeze precedes Dec 08–16 repeated scenarios/24-hour soak
 (extended from Dec 14), Dec 17–20 independent runbooks and Dec 21–27
-conditional review; the delivery reset above coordinates prospective work.
-Missing required evidence is No-Go; dates do not grant VM fault authority.
+conditional review. Missing evidence is No-Go; dates do not grant VM fault authority.
 
 ### v0.1 execution focus — intake frozen 2026-11-18
 
 [#954](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/954)
 froze new feature/design intake on Nov 18. The Nov 21 maintainer
-decision narrows the **release claim**, not ADR-0005 invariants or prior
+decision narrowed the **release claim**, not ADR-0005 invariants or prior
 test verdicts. [#308](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/308)
 owns current task order. The CUBRID engine is read-only; no upstream patches,
-issues or PRs. Work in order: (1) align release judges, (2) prove managed
-`-rw` safety and S10, (3) backup/storage/required tests, (4) candidate/soak
-and independent reproduction. Owners remain unchanged.
+issues or PRs. The table below preserves the original HA campaign gates;
+standalone release acceptance follows the Dec 16 reset and its separate profile.
+Owners remain unchanged.
 
 #### Current execution gates — 2026-11-21 scope decision
 
@@ -74,8 +73,8 @@ and independent reproduction. Owners remain unchanged.
 | **4 — Measured limits** | #1035: 13 acknowledged lost in induced S04 stall; #938 graceful delay. | S04 roles/routing and timing/loss distribution; S03 graceful and S07–S08 closure time disclosed. |
 | **5 — Candidate** | #126 and #127 have no pinned-candidate pass yet. | Freeze Dec 07; extended repeats/soak Dec 08–16; reproduce Dec 17–20; review Dec 21–27. |
 
-The former 30 s S04, S03 graceful and S07 numeric thresholds remain in
-**historical** results, not v0.1 release pass criteria. S04 roles/routing
+For the original HA campaign, the former 30 s S04, S03 graceful and S07 numeric
+thresholds remain in **historical** results, not the narrowed HA pass criteria. S04 roles/routing
 must recover. S07–S08 must prove **no managed `-rw` acknowledgement after
 actual closure**, including existing sessions. Nothing grants zero RPO,
 changes raw failed verdicts or substitutes Kind for VM/SQL qualification.
@@ -100,9 +99,10 @@ No speculative architecture or CI framework enters v0.1.
 
 ### Required
 
-The initial support claim is limited to one pinned CUBRID 11.4.x/amd64
-configuration on one reference environment, the three-VM lab of #80 as its
-[inventory](docs/testing/lab-inventory.md) records it: three k3s workers
+The table below records the original HA scope, not the standalone release gate.
+
+The reference support claim is limited to one pinned CUBRID 11.4.x/amd64
+configuration on the three-VM reference lab of #80 as its [inventory](docs/testing/lab-inventory.md) records it: three k3s workers
 (`v1.37.2+k3s1`, upgraded 2026-11-18) with 2 vCPU and 8 GiB each, and the
 node-local `local-path` StorageClass, which is **not CSI**. Evidence from it
 establishes no CSI semantics (attach/detach, a volume following its Pod to
@@ -161,20 +161,20 @@ v0.1 issue.
 
 ## Implementation and validation inventory
 
-One row per v0.1 capability or area. **Level** is the highest evidence level
+One row per implemented or studied capability, including HA research outside v0.1. **Level** is the highest evidence level
 reached, from `code`, `unit-envtest`, `Kind`, `VM-lab` to `candidate`, or
 `not run`, with its limits in brackets; no row is at `candidate` yet. A Kind
 or VM-lab entry is a run of the named steps, not a scenario pass unless it
 says so. **Open blockers** lists the open issues the evidence names; "none
 recorded; live check unowned" means a live check is still missing and no open
-issue owns it. `#126` (candidate qualification) applies to every row of a
-required scenario S00–S15. The run details live on the linked issues and PRs;
+issue owns it. `#126` tracks qualification: the separate standalone profile governs
+v0.1; the original required S00–S15 rows preserve prior HA evidence. The run details live on the linked issues and PRs;
 the long-form narrative this table replaced is kept in the
 [ROADMAP at `5655948`][old-roadmap]. Review a row when a relevant PR merges or
 candidate evidence arrives.
 
-**Candidate status:** none of the required paths or mandatory measured
-observations has exact-candidate qualification. Historical Kind/VM passes,
+**Candidate status:** the standalone candidate is not yet qualified; the original HA
+candidate remains No-Go. Historical Kind/VM passes,
 failed/blocked S04/S07–S08 runs and #702/#1035 acknowledged-write loss
 remain unchanged. #931's healthy restart was verified once on an older VM
 build; S10 rebuilt a slave/former primary on earlier VM runs; backup,
