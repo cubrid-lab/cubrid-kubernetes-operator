@@ -676,7 +676,8 @@ func TestPublishPendingReleasePRLookup(t *testing.T) {
 		t.Fatal("publish-production has no step that verifies the pending release PR")
 	}
 	pr := func(n int, sha, label string) string {
-		return fmt.Sprintf(`{"number":%d,"merged_at":"2026-12-22T00:00:00Z","base":{"ref":"main"},"merge_commit_sha":%q,"labels":[{"name":%q}]}`, n, sha, label)
+		return fmt.Sprintf(`{"number":%d,"merged_at":"2026-12-22T00:00:00Z","base":{"ref":"main"},`+
+			`"merge_commit_sha":%q,"labels":[{"name":%q}]}`, n, sha, label)
 	}
 	const pending = "autorelease: pending"
 	cases := []struct {
@@ -710,8 +711,7 @@ func TestPublishPendingReleasePRLookup(t *testing.T) {
 			cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "REPOSITORY=o/r", "SHA=abc", "GITHUB_OUTPUT=" + out}
 			combined, err := cmd.CombinedOutput()
 			code := 0
-			var exit *exec.ExitError
-			if errors.As(err, &exit) {
+			if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 				code = exit.ExitCode()
 			} else if err != nil {
 				t.Fatal(err)
