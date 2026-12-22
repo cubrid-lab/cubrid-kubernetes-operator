@@ -18,8 +18,10 @@ package release
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -653,5 +655,77 @@ func TestReleasePleaseWorkflowNeverPublishes(t *testing.T) {
 	}
 	if cfg["release-type"] != "go" {
 		t.Errorf("release-please-config.json release-type is %v; want go", cfg["release-type"])
+	}
+}
+
+// The publish job accepts a release commit only if exactly one merged main PR
+// of that commit carries autorelease: pending (#124). The step runs under the
+// runner's default shell (bash -e, no pipefail), so a failed gh request must
+// stop it by its own status: with a pipe into jq only jq's status would count,
+// and a page printed before a later page failed would be taken for the whole
+// list.
+func TestPublishPendingReleasePRLookup(t *testing.T) {
+	_, wf := readWorkflow(t, "publish.yml")
+	var script string
+	for _, s := range wf.Jobs["publish-production"].Steps {
+		if s.Name == "Verify the pending release PR" {
+			script = s.Run
+		}
+	}
+	if script == "" {
+		t.Fatal("publish-production has no step that verifies the pending release PR")
+	}
+	pr := func(n int, sha, label string) string {
+		return fmt.Sprintf(`{"number":%d,"merged_at":"2026-12-22T00:00:00Z","base":{"ref":"main"},"merge_commit_sha":%q,"labels":[{"name":%q}]}`, n, sha, label)
+	}
+	const pending = "autorelease: pending"
+	cases := []struct {
+		name   string
+		pages  string // what gh prints before it exits
+		ghExit int
+		want   int
+		number string
+	}{
+		{"one matching PR", "[[" + pr(5, "abc", pending) + "]]", 0, 0, "5"},
+		{"no PR", "[[]]", 0, 1, ""},
+		{"a PR of another commit", "[[" + pr(5, "other", pending) + "]]", 0, 1, ""},
+		{"a PR without the label", "[[" + pr(5, "abc", "autorelease: tagged") + "]]", 0, 1, ""},
+		{"two matching PRs", "[[" + pr(5, "abc", pending) + "],[" + pr(6, "abc", pending) + "]]", 0, 1, ""},
+		{"gh fails after a valid first page", "[[" + pr(5, "abc", pending) + "]]", 1, 1, ""},
+		{"gh fails without output", "", 1, 1, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fake := fmt.Sprintf("#!/bin/bash\nprintf '%%s' '%s'\nexit %d\n", c.pages, c.ghExit)
+			if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(fake), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(dir, "output")
+			cmd := exec.Command("bash", "--noprofile", "--norc", "-e", "-c", script)
+			cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "REPOSITORY=o/r", "SHA=abc", "GITHUB_OUTPUT=" + out}
+			combined, err := cmd.CombinedOutput()
+			code := 0
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				code = exit.ExitCode()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			written, _ := os.ReadFile(out)
+			if (code == 0) != (c.want == 0) {
+				t.Fatalf("exit %d, want success=%v:\n%s", code, c.want == 0, combined)
+			}
+			if c.number == "" && len(written) != 0 {
+				t.Errorf("the step wrote an output although it refused: %q", written)
+			}
+			if c.number != "" && string(written) != "number="+c.number+"\n" {
+				t.Errorf("output %q, want number=%s", written, c.number)
+			}
+		})
 	}
 }

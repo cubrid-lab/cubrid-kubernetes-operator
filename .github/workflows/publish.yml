@@ -371,7 +371,13 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
-          number=$(gh api --paginate --slurp "repos/$REPOSITORY/commits/$SHA/pulls" | jq -er --arg sha "$SHA" '
+          # Fetch first and check gh's own status: in a pipe only jq's status
+          # counts, and a failed later page would leave a partial list.
+          pulls=$(gh api --paginate --slurp "repos/$REPOSITORY/commits/$SHA/pulls") || {
+            echo "::error::Could not list the pull requests of $SHA"
+            exit 1
+          }
+          number=$(printf '%s' "$pulls" | jq -er --arg sha "$SHA" '
             [ .[][] | select(.merged_at != null and .base.ref == "main" and
                 .merge_commit_sha == $sha and
                 any(.labels[]; .name == "autorelease: pending")) | .number ]
