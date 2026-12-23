@@ -48,6 +48,9 @@ type anyJob struct {
 
 // keyGuardStep is release-commit's check that no App key is a repository or
 // organization secret.
+// pushImagesStep is the publish step that pushes the verified images.
+const pushImagesStep = "Push the verified images"
+
 const keyGuardStep = "Refuse App keys stored outside their environments"
 
 // The values publish.yml trusts (the digests, the archive SHA-256s and the
@@ -128,7 +131,7 @@ func TestPublishComparesAgainstTheBuildOutputs(t *testing.T) {
 		switch s.Name {
 		case "Check the verified files against the build outputs":
 			check = k
-		case "Push the verified images":
+		case pushImagesStep:
 			push = k
 		}
 	}
@@ -298,7 +301,7 @@ func TestPublishWorkflowIsGated(t *testing.T) {
 // and checked.
 var publishOrder = []string{
 	"Refuse a version that already has a tag or a published release",
-	"Push the verified images",
+	pushImagesStep,
 	"Draft the release with the verified files",
 	"Publish the checked draft",
 }
@@ -749,7 +752,7 @@ func TestPublishRequiresQualifiedInstallerBytes(t *testing.T) {
 			download = i
 		case "Require the qualified installer bytes":
 			check = i
-		case "Push the verified images":
+		case pushImagesStep:
 			push = i
 		}
 	}
