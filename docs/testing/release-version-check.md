@@ -645,8 +645,8 @@ tests check that the dry run builds only without digests and copies only
 with both, with the workflow's own script after the commit check, that a
 calling workflow cannot switch the release commit check off, and that
 `publish.yml` requires both digests, passes them to `verify`, requires the
-verified digests to be them and reads the tags back between the push and
-the draft. It also reads the
+verified digests to be them, requires the qualified installer hash before the
+push and reads the tags back between the push and the draft. It also reads the
 workflows: `publish.yml` has only the manual trigger and runs only from
 `main`; only `publish-production` can write and read secrets (besides the
 key-visibility check), runs in `production` and writes the release with the
