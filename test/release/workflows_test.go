@@ -17,6 +17,7 @@ limitations under the License.
 package release
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,6 +48,9 @@ type anyJob struct {
 
 // keyGuardStep is release-commit's check that no App key is a repository or
 // organization secret.
+// pushImagesStep is the publish step that pushes the verified images.
+const pushImagesStep = "Push the verified images"
+
 const keyGuardStep = "Refuse App keys stored outside their environments"
 
 // The values publish.yml trusts (the digests, the archive SHA-256s and the
@@ -127,7 +131,7 @@ func TestPublishComparesAgainstTheBuildOutputs(t *testing.T) {
 		switch s.Name {
 		case "Check the verified files against the build outputs":
 			check = k
-		case "Push the verified images":
+		case pushImagesStep:
 			push = k
 		}
 	}
@@ -297,7 +301,7 @@ func TestPublishWorkflowIsGated(t *testing.T) {
 // and checked.
 var publishOrder = []string{
 	"Refuse a version that already has a tag or a published release",
-	"Push the verified images",
+	pushImagesStep,
 	"Draft the release with the verified files",
 	"Publish the checked draft",
 }
@@ -725,6 +729,69 @@ func TestPublishPendingReleasePRLookup(t *testing.T) {
 			}
 			if c.number != "" && string(written) != "number="+c.number+"\n" {
 				t.Errorf("output %q, want number=%s", written, c.number)
+			}
+		})
+	}
+}
+
+// The installer job cannot choose the hash used to authorize its own output.
+// Run the actual production shell guard with both matching and bad inputs.
+func TestPublishRequiresQualifiedInstallerBytes(t *testing.T) {
+	_, wf := readWorkflow(t, "publish.yml")
+	dispatch, _ := wf.On["workflow_dispatch"].(map[string]any)
+	inputs, _ := dispatch["inputs"].(map[string]any)
+	input, _ := inputs["installer-sha256"].(map[string]any)
+	if input["required"] != true || input["default"] != nil {
+		t.Fatal("installer-sha256 must be a required input without a default")
+	}
+	pub := wf.Jobs["publish-production"]
+	download, check, push := -1, -1, -1
+	for i, s := range pub.Steps {
+		switch s.Name {
+		case "Download the verified files":
+			download = i
+		case "Require the qualified installer bytes":
+			check = i
+		case pushImagesStep:
+			push = i
+		}
+	}
+	if download < 0 || check <= download || push <= check {
+		t.Fatal("the qualified installer must be checked after download and before push")
+	}
+	s := pub.Steps[check]
+	if s.Env["EXPECTED_INSTALLER_SHA256"] != "${{ inputs.installer-sha256 }}" {
+		t.Fatal("the expected installer hash must come from the workflow input")
+	}
+	data := []byte("kind: List\nitems: []\n")
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	for _, tc := range []struct {
+		name, expected string
+		content        []byte
+		wantOK         bool
+	}{
+		{"matching", digest, data, true},
+		{"missing hash", "", data, false},
+		{"malformed hash", "sha256:" + digest, data, false},
+		{"changed bytes", digest, []byte("kind: List\nitems: []\n# changed\n"), false},
+		{"missing file", digest, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			verified := filepath.Join(dir, "verified")
+			if err := os.Mkdir(verified, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.content != nil {
+				if err := os.WriteFile(filepath.Join(verified, "install.yaml"), tc.content, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command("bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", s.Run)
+			cmd.Env = append(os.Environ(), "RUNNER_TEMP="+dir, "EXPECTED_INSTALLER_SHA256="+tc.expected)
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("qualified installer guard: %v; output %s", err, out)
 			}
 		})
 	}

@@ -6,7 +6,7 @@ name: Publish Release
 # release-please keeps up to date (release-please.yml):
 #
 #   gh workflow run publish.yml --ref main -f sha=<merge commit of the release PR> -f version=vX.Y.Z \
-#     -f install-profile=<full|standalone> \
+#     -f install-profile=<full|standalone> -f installer-sha256=<qualified installer SHA-256> \
 #     -f manager-digest=sha256:... -f instance-manager-digest=sha256:...
 #
 # The images are not rebuilt (#126): the release publishes the candidate, the
@@ -51,6 +51,9 @@ on:
         required: true
       install-profile:
         description: "Installer profile the release ships: full or standalone (no default)"
+        required: true
+      installer-sha256:
+        description: "SHA-256 (64 lowercase hex digits) of install.yaml from the qualified candidate evidence"
         required: true
       manager-digest:
         description: "Candidate manager digest (sha256:...) of main-<sha>, as the candidate record names it"
@@ -117,6 +120,15 @@ jobs:
           esac
           if [[ "$INPUT_VERSION" =~ ^v0\.1\.(0|[1-9][0-9]*)$ ]] && [ "$INPUT_INSTALL_PROFILE" != standalone ]; then
             echo "::error::v0.1 releases publish only the standalone install profile"
+            exit 1
+          fi
+
+      - name: Check the format of the qualified installer hash
+        env:
+          EXPECTED_INSTALLER_SHA256: ${{ inputs.installer-sha256 }}
+        run: |
+          if [[ ! "$EXPECTED_INSTALLER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::installer-sha256 must be 64 lowercase hex digits"
             exit 1
           fi
 
@@ -412,6 +424,22 @@ jobs:
         with:
           name: ${{ needs.release-commit.outputs.notes-artifact }}
           path: ${{ runner.temp }}/notes
+
+      # Unlike the dry-run checksum list, this hash comes from the qualified
+      # candidate evidence, outside the installer job. Check before any push.
+      - name: Require the qualified installer bytes
+        env:
+          EXPECTED_INSTALLER_SHA256: ${{ inputs.installer-sha256 }}
+        run: |
+          if [[ ! "$EXPECTED_INSTALLER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::installer-sha256 must be 64 lowercase hex digits"
+            exit 1
+          fi
+          actual=$(sha256sum "$RUNNER_TEMP/verified/install.yaml")
+          if [ "${actual%% *}" != "$EXPECTED_INSTALLER_SHA256" ]; then
+            echo "::error::install.yaml differs from the qualified candidate installer"
+            exit 1
+          fi
 
       # The trusted values are the verify job's outputs, which its
       # build-images job set before any candidate code ran on a runner; the
