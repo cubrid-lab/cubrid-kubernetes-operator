@@ -50,11 +50,23 @@ HA matrix is not sufficient.
 
 Existing S11/S12 successful lanes require LAB01 and the exact restore runner
 creates a three-member target. They cannot establish this profile by renaming
-their output or dropping LAB01. Add standalone result keys and isolated
-runners with the same artifact, SQL and safety oracles; verify rejected
-wrong-profile, missing, malformed, failed and foreign-candidate evidence.
-No standalone Go verdict until those implementations and acceptance decisions
-exist.
+their output or dropping LAB01.
+
+**Maintainer decision of 2026-12-23 UTC (#126).** For v0.1, standalone backup,
+restore into a new cluster, and the standalone real SQL (S00) and retention
+(S13) behaviour are accepted on recorded manual evidence instead of registered
+results, if the maintainer repeats the run personally (#127) and keeps the
+evidence in the form #94 reviews. The standalone-only Kind lane and the
+registered standalone backup and new-cluster restore runners move to v0.2,
+where they must use the same artifact, SQL and safety oracles and verify
+rejected wrong-profile, missing, malformed, failed and foreign-candidate
+evidence. Everything else in the table above stays required, including the
+refusals (denied credentials, interrupted upload, tampered artifact, occupied
+target), a failed restore never starting incomplete data, Instance Manager
+authorization, credential-leak and final-image checks, and the soak and
+repetition decision. A manual record is not a Go verdict: no standalone Go
+exists until the remaining requirements and acceptance decisions are met, and
+an agent's rehearsal is not the maintainer's reproduction.
 
 ## Standalone verification
 
@@ -66,27 +78,33 @@ go run ./test/evidence/cmd/candidate-matrix -verify -profile standalone \
 ```
 
 `-profile full`, the default, keeps the existing HA judgment; an unknown
-profile is refused. The standalone profile requires the registered results
-`standalone-database-sql` (S00), `installed-standalone-sql-smoke` (LAB00),
+profile is refused. The standalone profile requires the registered result
+`installed-standalone-sql-smoke` (LAB00) and admits
+`installed-preallocated-standalone-smoke`, `standalone-database-sql` (S00),
 `cluster-deletion-retention-retain` and `cluster-deletion-retention-delete`
-(S13), and admits `installed-preallocated-standalone-smoke`. Every other
-result, and every run of a lane that requires one, is No-Go: LAB01, HA,
-multi-member and unregistered evidence cannot establish the profile.
+(S13) when a standalone lane records them. Every other result, and every run
+of a lane that requires one, is No-Go: LAB01, HA, multi-member and
+unregistered evidence cannot establish the profile.
 
-These requirements have no registered result or runner, so each is No-Go:
+These requirements have no registered result or runner, so each stays No-Go:
 
 - the standalone installer identity, which index version 2 does not record;
-- installation and isolation, and standalone authentication and security;
-- the proposed keys `installed-standalone-backup-complete`,
-  `-denied-credentials` and `-interrupted-upload` (S11 variants
-  `standalone-complete`, `standalone-denied-credentials` and
-  `standalone-interrupted-upload`) and
-  `installed-standalone-restore-new-cluster-exact`, `-tampered` and
-  `-occupied-target` (S12 variants with the same `standalone-` prefix).
+- installation and isolation, and standalone authentication and security.
+
+By the decision above, these are not judged by the verifier. The report lists
+them under the manual gates, and they never count as Go: standalone real SQL
+and retention (S00 and S13), and the proposed keys
+`installed-standalone-backup-complete`, `-denied-credentials` and
+`-interrupted-upload` (S11 variants `standalone-complete`,
+`standalone-denied-credentials` and `standalone-interrupted-upload`) and
+`installed-standalone-restore-new-cluster-exact`, `-tampered` and
+`-occupied-target` (S12 variants with the same `standalone-` prefix). Their
+recorded manual evidence is reviewed in #94. No manual run yet covers the
+interrupted upload, or whether a failed restore leaves the engine unstarted.
 
 S00 and S13 are recorded only by the full Kind lane, which also records HA
 results, so a standalone index cannot hold them until a lane records them
-alone. Preserve the #1224 restore cleanup fix and #1227 security fix as
+alone; that lane moves to v0.2. Preserve the #1224 restore cleanup fix and #1227 security fix as
 candidate prerequisites. #1225/#1226 may be deferred only after their
 reachable paths are demonstrably excluded. Reuse the existing lab controls
 and do not authorize any experiment here.

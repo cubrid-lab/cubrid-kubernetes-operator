@@ -31,9 +31,12 @@ const (
 	// standaloneProfileName is the one-member contract proposed in
 	// docs/testing/standalone-release-profile.md.
 	standaloneProfileName = "standalone"
-	// plannedKey is the reason of a standalone backup or restore requirement
-	// whose key the registry does not hold.
-	plannedKey = "proposed key: no registered result and no runner records it, so no run can prove it"
+	// manualEvidence is the reason of a standalone requirement that the
+	// maintainer decision of 2026-12-23 UTC (#126) accepts on recorded manual
+	// evidence repeated by the maintainer (#127) and reviewed in #94: no
+	// registered result and no runner records it until v0.2.
+	manualEvidence = "recorded manual evidence repeated by the maintainer replaces the registered runner, " +
+		"which moves to v0.2"
 	// backupFamily and restoreFamily are the S11 and S12 families the
 	// standalone backup and restore results belong to.
 	backupFamily  = "S11"
@@ -52,12 +55,18 @@ type candidateProfile struct {
 	required []string
 	allowed  []string
 	pending  []pendingRequirement
-	gates    []string
+	// manual are the requirements the maintainer decision of 2026-12-23 UTC
+	// accepts on recorded manual evidence instead of a registered runner. The
+	// verifier does not judge them: they are listed with the manual gates and
+	// never count as Go.
+	manual []pendingRequirement
+	gates  []string
 }
 
-// pendingRequirement is a required row of the standalone profile that no
-// registered result can meet. key is the proposed result key, or "-" for a
-// requirement that is not one scenario result.
+// pendingRequirement is a requirement of the standalone profile that no
+// registered result can meet: a required row that stays No-Go, or a manual
+// requirement. key is the proposed result key, or "-" for a requirement that
+// is not one scenario result.
 type pendingRequirement struct {
 	id, variant, key, reason string
 }
@@ -81,17 +90,17 @@ func fullProfile(families []string) candidateProfile {
 func standaloneProfile() candidateProfile {
 	backup := func(variant, what string) pendingRequirement {
 		return pendingRequirement{backupFamily, standaloneProfileName + "-" + variant,
-			"installed-standalone-backup-" + variant, what + "; " + plannedKey}
+			"installed-standalone-backup-" + variant, what + "; " + manualEvidence}
 	}
 	restore := func(variant, what string) pendingRequirement {
 		return pendingRequirement{restoreFamily, standaloneProfileName + "-" + variant,
-			"installed-standalone-restore-new-cluster-" + variant, what + "; " + plannedKey}
+			"installed-standalone-restore-new-cluster-" + variant, what + "; " + manualEvidence}
 	}
 	return candidateProfile{
-		name: standaloneProfileName,
-		required: []string{"standalone-database-sql", "installed-standalone-sql-smoke",
+		name:     standaloneProfileName,
+		required: []string{"installed-standalone-sql-smoke"},
+		allowed: []string{"installed-preallocated-standalone-smoke", "standalone-database-sql",
 			"cluster-deletion-retention-retain", "cluster-deletion-retention-delete"},
-		allowed: []string{"installed-preallocated-standalone-smoke"},
 		pending: []pendingRequirement{
 			{"Installer identity", standaloneProfileName, "-", "index version 2 records no installer profile or installer " +
 				"digest, so no run is bound to the standalone installer"},
@@ -102,13 +111,19 @@ func standaloneProfile() candidateProfile {
 				"credentials, Instance Manager authorization and refused requests, the search for leaked " +
 				"credentials and the built image toolchain provenance; the registered S14 results come only " +
 				"from the full Kind lane"},
+		},
+		manual: []pendingRequirement{
+			{"S00 and S13", standaloneProfileName, "-", "real SQL (standalone-database-sql) and the retain and delete " +
+				"retention variants (cluster-deletion-retention-retain, cluster-deletion-retention-delete) of a " +
+				"standalone cluster; the standalone-only Kind lane that would record them moves to v0.2; " + manualEvidence},
 			backup("complete", "full backup of the standalone database with a verified manifest and checksums, "+
 				"the source unchanged"),
 			backup("denied-credentials", "denied credentials never reported Completed"),
-			backup("interrupted-upload", "a failed upload never reported Completed"),
+			backup("interrupted-upload", "a failed upload never reported Completed; no manual run covers it yet"),
 			restore("exact", "restore into a fresh single-member target with the exact known-point data and "+
 				"successful new writes"),
-			restore("tampered", "a tampered artifact refused and no incomplete data started"),
+			restore("tampered", "a tampered artifact refused and no incomplete data started; no manual run has "+
+				"checked that the engine stays unstarted after a failed restore"),
 			restore("occupied-target", "an occupied target refused"),
 		},
 		gates: []string{
@@ -230,6 +245,8 @@ func writeStandaloneHeader(report *strings.Builder, c candidate, shown string) {
 		"HA matrix. A run whose registered lane requires a result outside the profile is No-Go, and so is every " +
 		"result outside it: HA, LAB01, multi-member and unregistered evidence cannot establish the profile. " +
 		"Each required result is checked as the full profile checks it, on finished, indexed runs of this " +
-		"commit and these images. A requirement that no registered result records is No-Go. Raw and judged " +
-		"verdicts are shown unchanged. This is not release approval.\n\n")
+		"commit and these images. A requirement that no registered result records is No-Go, except the ones the " +
+		"maintainer decision of 2026-12-23 UTC accepts on recorded manual evidence: they are listed with the " +
+		"manual gates, are not judged here and never count as Go. Raw and judged verdicts are shown unchanged. " +
+		"This is not release approval.\n\n")
 }
