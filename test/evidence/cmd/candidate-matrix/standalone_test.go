@@ -405,10 +405,14 @@ func TestStandalonePlannedKeysAreNotRegistered(t *testing.T) {
 // the verifier does not judge and no verdict stands for.
 func manualGateSection(t *testing.T, out string) string {
 	t.Helper()
-	start := strings.Index(out, "## Manual gates not checked")
-	end := strings.Index(out, "## Required variants")
-	if start < 0 || end < start {
+	const heading = "## Manual gates not checked"
+	start := strings.Index(out, heading)
+	if start < 0 {
 		t.Fatalf("the report has no manual gates section:\n%s", out)
 	}
-	return out[start:end]
+	rest := out[start+len(heading):]
+	if end := strings.Index(rest, "\n## "); end >= 0 {
+		rest = rest[:end]
+	}
+	return rest
 }
