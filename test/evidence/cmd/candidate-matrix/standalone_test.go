@@ -170,7 +170,7 @@ func TestStandaloneVerifierIsNoGoUntilItsRunnersExist(t *testing.T) {
 		}
 	}
 	gates := manualGateSection(t, out)
-	for _, want := range []string{"S00", "S13", "installed-standalone-backup-complete",
+	for _, want := range []string{standaloneSQLKey, retainKey, deleteKey, "installed-standalone-backup-complete",
 		"installed-standalone-backup-denied-credentials", "installed-standalone-backup-interrupted-upload",
 		"installed-standalone-restore-new-cluster-exact", "installed-standalone-restore-new-cluster-tampered",
 		"installed-standalone-restore-new-cluster-occupied-target", "recorded manual evidence"} {
