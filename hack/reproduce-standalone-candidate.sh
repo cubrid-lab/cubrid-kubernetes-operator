@@ -515,18 +515,21 @@ for step in "${STEPS[@]}"; do
   rows+="| \`$step\` | $started | $(now) | $result |"$'\n'
 done
 
+# Bounded, so that a cluster that does not answer cannot keep the report from
+# being written: at most 4 minutes for the diagnostics and 1 for the log.
+collect() { timeout --kill-after=5 20 kubectl "$@"; }
 if [ "$verdict" != pass ]; then
   {
-    kubectl get pods -A -o wide
-    kubectl get events -A --sort-by=.lastTimestamp
-    kubectl get cubridclusters,cubridbackups -A -o yaml
-    for pod in $(kubectl -n "$NS" get pods -o name); do
+    collect get pods -A -o wide
+    collect get events -A --sort-by=.lastTimestamp
+    collect get cubridclusters,cubridbackups -A -o yaml
+    for pod in $(collect -n "$NS" get pods -o name | head -n 7); do
       echo "--- $pod"
-      kubectl -n "$NS" logs "$pod" --all-containers --tail=300
+      collect -n "$NS" logs "$pod" --all-containers --tail=300
     done
   } >"$EVIDENCE_DIR/diagnostics.log" 2>&1 || true
 fi
-kubectl -n "$SYSTEM_NS" logs "deployment/$MANAGER" --tail=-1 >"$EVIDENCE_DIR/manager.log" 2>&1 || true
+timeout --kill-after=5 55 kubectl -n "$SYSTEM_NS" logs "deployment/$MANAGER" --tail=-1 >"$EVIDENCE_DIR/manager.log" 2>&1 || true
 
 {
   echo "# Automated reproduction of the standalone candidate: $verdict"
