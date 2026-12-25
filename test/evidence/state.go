@@ -502,7 +502,8 @@ func parseItems[T any](items []json.RawMessage, convert func(T) (stateItem, erro
 	return out, nil
 }
 
-// store keeps the newest objects that fit, whole, and names what is missing.
+// store keeps the newest objects that fit, whole, leaving out one that would
+// be invalid JSON once redacted, and names what is missing.
 func (b *StateBundle) store(list StateList, items []stateItem, room int64, source *StateSource) {
 	for _, item := range items {
 		b.observe(item.observations...)
@@ -516,7 +517,8 @@ func (b *StateBundle) store(list StateList, items []stateItem, room int64, sourc
 
 	file := stateFile{Source: list.Source, Checkpoint: b.checkpoint().Name, CollectedAt: time.Now().UTC(),
 		Clock: ClockRunner}
-	lines, kept := b.encode(items, room-fileOverhead(file))
+	lines, stored, unencodable := b.encode(items, room-fileOverhead(file))
+	kept := len(stored)
 	var clean []byte
 	if kept > 0 {
 		var err error
@@ -527,7 +529,8 @@ func (b *StateBundle) store(list StateList, items []stateItem, room int64, sourc
 			return
 		}
 		rel := b.rel(b.checkpoint().Name + "/" + fileName(list.Source) + ".json")
-		if err := b.redactor.WriteFile(b.dir, rel, append(clean, '\n')); err != nil {
+		written, err := b.redactor.writeObjects(b.dir, rel, append(clean, '\n'), room)
+		if err != nil {
 			b.setProblem(err)
 			source.Status, source.Reason = LogUnavailable, "the file could not be written: "+
 				indexReason(b.redactor, err.Error())
@@ -535,12 +538,12 @@ func (b *StateBundle) store(list StateList, items []stateItem, room int64, sourc
 		}
 		source.File = rel
 		source.Stored = kept
-		b.stored += int64(len(clean)) + 1
-		b.budget.spendBytes(int64(len(clean)) + 1)
+		b.stored += written
+		b.budget.spendBytes(written)
 		// Only now is an Event stored, so a later checkpoint may count it as
 		// unchanged, and the index may name the objects the file holds.
-		for _, item := range items[len(items)-kept:] {
-			switch {
+		for _, k := range stored {
+			switch item := items[k]; {
 			case list.Source == StateEvents:
 				b.events[item.object.UID] = item.eventState
 			case item.object.Name != "":
@@ -551,6 +554,8 @@ func (b *StateBundle) store(list StateList, items []stateItem, room int64, sourc
 	switch {
 	case source.Status != "":
 		// parse found the source obsolete; it says why.
+	case unencodable > 0:
+		source.Status, source.Reason = LogTruncated, unencodableReason(kept, unencodable, len(items), room)
 	case kept < len(items):
 		source.Status = LogTruncated
 		source.Reason = fmt.Sprintf("only the newest %d of %d objects fit the size bound of %d bytes", kept, len(items), room)
@@ -570,6 +575,18 @@ func (b *StateBundle) store(list StateList, items []stateItem, room int64, sourc
 	}
 }
 
+// unencodableReason says why a source holds only kept of its total objects
+// when some of them would be invalid JSON once redacted, and the older ones
+// that were not taken for lack of room, if any.
+func unencodableReason(kept, unencodable, total int, room int64) string {
+	reason := fmt.Sprintf("only %d of %d objects were stored: %d would be invalid JSON once their "+
+		"credentials are removed", kept, total, unencodable)
+	if left := total - kept - unencodable; left > 0 {
+		reason += fmt.Sprintf(", and the oldest %d did not fit the size bound of %d bytes", left, room)
+	}
+	return reason
+}
+
 // fileOverhead is what a source's file holds besides its objects.
 func fileOverhead(file stateFile) int64 {
 	data, err := json.Marshal(file)
@@ -580,22 +597,47 @@ func fileOverhead(file stateFile) int64 {
 }
 
 // encode redacts each object and returns the newest that fit in room, with the
-// comma that separates each from the next.
-func (b *StateBundle) encode(items []stateItem, room int64) ([]json.RawMessage, int) {
-	var lines []json.RawMessage
-	for _, item := range slices.Backward(items) {
+// comma that separates each from the next, and the indexes of their items,
+// oldest first. An object that cannot be encoded as JSON once redacted is left
+// out and counted (unencodable), and the older ones are still taken, so that
+// one such object does not cost the evidence of the others. It stops at the
+// first object that does not fit.
+func (b *StateBundle) encode(items []stateItem, room int64) (lines []json.RawMessage, kept []int, unencodable int) {
+	for i, item := range slices.Backward(items) {
 		data, err := json.Marshal(item.value)
 		if err != nil {
-			break
+			unencodable++
+			continue
 		}
-		clean := b.redactor.Redact(data)
+		clean, ok := b.redactObject(data)
+		if !ok {
+			unencodable++
+			continue
+		}
 		if room -= int64(len(clean)) + 1; room < 0 {
 			break
 		}
 		lines = append(lines, clean)
+		kept = append(kept, i)
 	}
 	slices.Reverse(lines)
-	return lines, len(lines)
+	slices.Reverse(kept)
+	return lines, kept, unencodable
+}
+
+// redactObject redacts one JSON object of a file a string at a time, so that
+// it stays JSON and the file holds the bytes counted for it (#254), and as
+// raw text where a registered value remains, as the redaction of the file
+// does: that may make it longer. ok is false when data is not JSON, and when
+// the raw redaction leaves it invalid, as removing a registered value that is
+// the body of an escape such as u003c does.
+func (b *StateBundle) redactObject(data []byte) (clean []byte, ok bool) {
+	clean, ok = b.redactor.redactJSON(data)
+	if ok && b.redactor.holdsSecret(clean) {
+		clean = b.redactor.Redact(clean)
+		ok = json.Valid(clean)
+	}
+	return clean, ok
 }
 
 // lost returns the objects of a source an earlier checkpoint saw that are not
@@ -809,7 +851,13 @@ func (b *StateBundle) writeObservations() {
 		if err != nil {
 			continue
 		}
-		data = append(b.redactor.Redact(data), '\n')
+		// The raw redaction of a registered value that is the body of an
+		// escape, such as u003c, breaks the line: it is dropped, not stored.
+		clean, ok := b.redactObject(data)
+		if !ok {
+			continue
+		}
+		data = append(clean, '\n')
 		if room -= int64(len(data)); room < 0 {
 			break
 		}
