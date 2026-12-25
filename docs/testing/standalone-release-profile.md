@@ -46,7 +46,7 @@ HA matrix is not sufficient.
 | Authentication and security | Standalone DBA credentials, Instance Manager authorization and negative requests, no credential leakage, final-head security checks and built image toolchain provenance. |
 | Standalone backup | Full backup of actual standalone DB, verified manifest and checksums, denied credentials/failed upload never reported Completed; source unchanged. |
 | Standalone restore | Restore into fresh single-member target, exact known-point data and successful new writes; tampered artifact and occupied target refused; failed restore never starts incomplete data. |
-| Durability and review | Standalone workload and capacity observation; explicit decision on appropriate soak and repetition count; independent installation and backup/restore reproduction; release approval. |
+| Durability and review | Standalone workload and capacity observation; explicit decision on appropriate soak and repetition count; installation and backup/restore reproduction, for v0.1 an automated run that the maintainer reviews (decision of 2026-12-25 UTC below); release approval. |
 
 Existing S11/S12 successful lanes require LAB01 and the exact restore runner
 creates a three-member target. They cannot establish this profile by renaming

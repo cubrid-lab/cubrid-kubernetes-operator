@@ -33,9 +33,10 @@ const (
 	standaloneProfileName = "standalone"
 	// manualEvidence is the reason of a standalone requirement that the
 	// maintainer decision of 2026-12-23 UTC (#126) accepts on recorded manual
-	// evidence repeated by the maintainer (#127) and reviewed in #94: no
-	// registered result and no runner records it until v0.2.
-	manualEvidence = "recorded manual evidence repeated by the maintainer replaces the registered runner, " +
+	// evidence reviewed in #94. By the decision of 2026-12-25 UTC (#127) the
+	// maintainer reviews an automated run instead of repeating it by hand.
+	// No registered result and no runner records it until v0.2.
+	manualEvidence = "recorded evidence that the maintainer reviews replaces the registered runner, " +
 		"which moves to v0.2"
 	// backupFamily and restoreFamily are the S11 and S12 families the
 	// standalone backup and restore results belong to.
@@ -132,7 +133,8 @@ func standaloneProfile() candidateProfile {
 			"index completeness: every attempt on the candidate indexed, failures, reruns and attempts refused " +
 				"before they created anything included; an attempt whose bundle is not under -runs cannot be " +
 				"detected here",
-			"independent reproduction of the installation and of standalone backup and restore",
+			"an automated reproduction of the installation and of standalone backup and restore, " +
+				"reviewed by the maintainer (#127)",
 			"release approval",
 		},
 	}
