@@ -46,7 +46,7 @@ HA matrix is not sufficient.
 | Authentication and security | Standalone DBA credentials, Instance Manager authorization and negative requests, no credential leakage, final-head security checks and built image toolchain provenance. |
 | Standalone backup | Full backup of actual standalone DB, verified manifest and checksums, denied credentials/failed upload never reported Completed; source unchanged. |
 | Standalone restore | Restore into fresh single-member target, exact known-point data and successful new writes; tampered artifact and occupied target refused; failed restore never starts incomplete data. |
-| Durability and review | Standalone workload and capacity observation; explicit decision on appropriate soak and repetition count; independent installation and backup/restore reproduction; release approval. |
+| Durability and review | Standalone workload and capacity observation; explicit decision on appropriate soak and repetition count; installation and backup/restore reproduction, for v0.1 an automated run that the maintainer reviews (decision of 2026-12-25 UTC below); release approval. |
 
 Existing S11/S12 successful lanes require LAB01 and the exact restore runner
 creates a three-member target. They cannot establish this profile by renaming
@@ -67,6 +67,17 @@ authorization, credential-leak and final-image checks, and the soak and
 repetition decision. A manual record is not a Go verdict: no standalone Go
 exists until the remaining requirements and acceptance decisions are met, and
 an agent's rehearsal is not the maintainer's reproduction.
+
+**Maintainer decision of 2026-12-25 UTC (#127).** The maintainer's personal
+repetition of the run is replaced, for v0.1, by a run of the
+[Standalone Reproduction workflow](../../.github/workflows/standalone-reproduction.yml)
+against the pinned candidate that the maintainer reviews and records on #127
+([reproduction kit, section 0](v0.1-reproduction-kit.md#0-who-reproduces-and-what-it-can-and-cannot-claim)).
+The run covers installation, SQL, both retention policies, a Pod replacement,
+a backup and a restore into a new cluster. It does not cover the refusals, the
+authorization, credential-leak and final-image checks, or the soak and
+repetition decision; those requirements are unchanged. The release notes must
+say that no person reproduced the procedure by hand.
 
 ## Standalone verification
 
