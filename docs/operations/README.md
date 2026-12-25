@@ -156,7 +156,9 @@ kubectl -n "$NS" get pods -l "app.kubernetes.io/instance=$CLUSTER,app.kubernetes
   -o jsonpath='{range .items[*]}{.metadata.name}{range .status.containerStatuses[*]}{"\t"}{.name}{"\t"}{.image}{"\t"}{.imageID}{end}{"\n"}{end}'
 ```
 
-Record `imageID` as printed. The runtime may write it in another form than
+Record `imageID` as printed, and compare only `imageID`: the `.image` column
+can print the runtime's local image ID (`sha256:…`), which is not the
+digest. The runtime may write `imageID` in another form than
 the Pod specification's reference (for example `<repository>@sha256:<digest>`);
 compare the `sha256:` digest with the intended one and record a difference
 instead of treating it as a match. An empty value means the container has not
@@ -204,7 +206,9 @@ needs `IM_IMG`.
 - A disposable, explicitly authorized candidate environment and its context
   (see [section 1](#1-preflight--before-touching-a-cluster)); never a
   cluster that holds valued data.
-- A checkout of the candidate commit, with Go and network access: the
+- A checkout of the candidate commit, with Go and network access (`go.mod`
+  names the Go version and the `toolchain`; an installed Go of 1.21 or later
+  downloads that toolchain unless `GOTOOLCHAIN=local` is set): the
   Makefile downloads `kustomize` and `controller-gen` into `bin/` and
   regenerates manifests before `deploy` and `build-installer`.
 - A manager image and an Instance Manager image that the cluster's nodes
@@ -257,8 +261,14 @@ kubectl config current-context
 
 ```
 
-Then install with one of two options. Option A deploys straight from the
-source tree:
+Then install with one of two options. For the v0.1 standalone release, use
+Option B with `INSTALL_PROFILE=standalone`: that profile adds an admission
+rule to the `CubridCluster` CRD that refuses HA and any topology other than
+one member ([v0.1.0 upgrade notes](../releases/v0.1.0.md#upgrade-notes)).
+Option A, and Option B without `INSTALL_PROFILE`, install the `full`
+profile, which has no such rule.
+
+Option A deploys straight from the source tree (`full` profile only):
 
 ```sh
 make deploy IMG="$IMG" IM_IMG="$IM_IMG"
@@ -267,7 +277,7 @@ make deploy IMG="$IMG" IM_IMG="$IM_IMG"
 Option B renders one file, which you can review, then applies it:
 
 ```sh
-make build-installer IMG="$IMG" IM_IMG="$IM_IMG"
+make build-installer INSTALL_PROFILE=standalone IMG="$IMG" IM_IMG="$IM_IMG"
 kubectl apply -f dist/install.yaml
 ```
 
@@ -279,6 +289,7 @@ would keep a trailing newline in the key, which the store then refuses; a
 value written with `printf '%s'` to a file has none):
 
 ```sh
+: "${OBJECT_STORE_ACCESS_KEY:?set it to the store's access key}" "${OBJECT_STORE_SECRET_KEY:?set it to the store's secret key}"
 kubectl create namespace "$NS"
 kubectl -n "$NS" create secret generic <secret-name> \
   --from-literal=accessKey="$OBJECT_STORE_ACCESS_KEY" \
@@ -295,6 +306,9 @@ the source of backups:
 CLUSTER="cubridcluster-sample"
 kubectl -n "$NS" apply -f <your-copy-of-the-sample>.yaml
 kubectl -n "$NS" wait cubridcluster/"$CLUSTER" --for=condition=Ready --timeout=10m
+# Ready does not include the Brokers; they can follow it by a few seconds.
+kubectl -n "$NS" wait cubridcluster/"$CLUSTER" --for=condition=BrokerReady --timeout=5m
+kubectl -n "$NS" wait cubridcluster/"$CLUSTER" --for=condition=RoutingReady --timeout=5m
 ```
 
 #### Create a three-member HA cluster
@@ -376,7 +390,9 @@ Expected result:
 
 - `kubectl get crd cubridclusters.database.cubrid.io cubridbackups.database.cubrid.io`
   lists both CRDs.
-- `kubectl -n cubrid-kubernetes-operator-system get deployment
+- After `kubectl -n cubrid-kubernetes-operator-system rollout status
+  deployment/cubrid-kubernetes-operator-controller-manager --timeout=5m`,
+  `kubectl -n cubrid-kubernetes-operator-system get deployment
   cubrid-kubernetes-operator-controller-manager` shows `1/1` ready, and
   `kubectl -n cubrid-kubernetes-operator-system get deployment -o yaml` has
   `--instance-manager-image=<your IM_IMG>` in the manager's `args`. Record
@@ -386,7 +402,8 @@ Expected result:
   `True` (`kubectl -n "$NS" get cubridcluster "$CLUSTER" -o
   jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\n"}{end}'`),
   the Pod `$CLUSTER-0` is `Ready`, and `status.instances[].role` is
-  observed. A three-member HA cluster also needs `HAReady=True`,
+  observed: `unknown` on a standalone member, which has no HA role. A
+  three-member HA cluster also needs `HAReady=True`,
   `PrimaryResolved=True` and `ReplicationHealthy=True`
   ([Conditions](../observability.md#conditions)).
 - A SQL write and read-back over TCP on a member, as `<db>@<member hostname>`,
@@ -419,7 +436,9 @@ Expected result:
   ```
 
   The last statement prints one row, `1` and `'installed'`. Keep any `-199` or
-  `-111` message, even when a row is printed. If the cluster names a DBA
+  `-111` message, even when a row is printed. A
+  `NOTIFICATION ... CODE = -971` line before the output is `csql`'s notice
+  that it connected, not an error. If the cluster names a DBA
   password Secret, follow [DBA password](dba-password.md) instead of the empty
   password this command assumes. The sample's database is `appdb`; replace
   it with your database name.

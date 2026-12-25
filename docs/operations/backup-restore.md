@@ -372,8 +372,9 @@ kubectl -n "$NS" get cubridbackup "$BR_BACKUP" \
 `True`; `status.artifact.uri` ends in `/manifest.json` and is under the
 bucket and prefix you set; `manifestDigest` and `sizeBytes` are set;
 `targetInstance` names a member of the cluster, and for `PreferStandby` on an
-HA cluster `targetRole` is normally the standby. With your object store's own
-client, list the prefix and confirm `manifest.json` and its objects exist.
+HA cluster `targetRole` is normally the standby. On a standalone cluster
+`targetRole` is `unknown`, because its one member has no HA role. With your
+object store's own client, list the prefix and confirm `manifest.json` and its objects exist.
 The phase `Completed` means the controller accepted the reported artifact; it
 does not download or rehash the objects, and it does not show that a restore
 works (see [section 5](#5-establish-a-usable-restore-independently)).
@@ -450,8 +451,13 @@ spec:
 BR_RECOVERY="<new-cluster>"             # the new cluster's metadata.name
 RESTORE_MANIFEST="restore-cluster.yaml"  # set to the file you wrote above
 kubectl -n "$NS" apply -f "$RESTORE_MANIFEST" &&
-  kubectl -n "$NS" wait cubridcluster/"$BR_RECOVERY" --for=condition=Ready --timeout=2h
+  kubectl -n "$NS" wait cubridcluster/"$BR_RECOVERY" --for=condition=Ready --timeout=2h &&
+  kubectl -n "$NS" wait cubridcluster/"$BR_RECOVERY" --for=condition=RoutingReady --timeout=5m
 ```
+
+`Ready` does not include the Brokers: `RoutingReady` can become `True` a few
+seconds after it, and until then `WriteEndpointReady` can be `False` with
+`NoBrokerAvailable`.
 
 To watch progress while the wait runs, use a second terminal with the same
 context, `NS` and `BR_RECOVERY`. Stop the watch with Ctrl-C.

@@ -350,6 +350,13 @@ func verifyProfile(out io.Writer, indexPath, runRoot string, p candidateProfile)
 	for _, gate := range p.gates {
 		report.WriteString("- " + gate + "\n")
 	}
+	for _, m := range p.manual {
+		label := m.key
+		if label == "-" {
+			label = m.id
+		}
+		report.WriteString("- " + label + ": " + m.reason + "\n")
+	}
 	report.WriteString("\n")
 	writeRunsAndResults(&report, runs, unindexed, required)
 	if _, err := io.WriteString(out, report.String()); err != nil {

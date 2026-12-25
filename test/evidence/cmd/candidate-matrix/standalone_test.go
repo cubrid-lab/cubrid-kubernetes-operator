@@ -35,7 +35,6 @@ const (
 	retainKey        = "cluster-deletion-retention-retain"
 	deleteKey        = "cluster-deletion-retention-delete"
 	outsideProfile   = "outside the standalone profile"
-	noRunner         = "no registered result and no runner records it"
 )
 
 // standaloneCandidate is the candidate of buildCandidate with its power-off
@@ -161,9 +160,22 @@ func TestStandaloneVerifierIsNoGoUntilItsRunnersExist(t *testing.T) {
 	if row := requiredRow(t, out, smokeKey); !strings.Contains(row, "| GO |") {
 		t.Errorf("the standalone smoke of the candidate is not Go: %s", row)
 	}
+	// The maintainer decision of 2026-12-23 UTC moves the standalone-only Kind
+	// lane (S00 and S13) to v0.2 and accepts those behaviours on recorded
+	// manual evidence: they are listed as manual gates, not as required rows
+	// the verifier could pass or fail, and never counted as Go.
 	for _, key := range []string{standaloneSQLKey, retainKey, deleteKey} {
-		if row := requiredRow(t, out, key); !strings.Contains(row, "| NO-GO |") || !strings.Contains(row, noRecord) {
-			t.Errorf("required %s without a record is not No-Go: %s", key, row)
+		if strings.Contains(requiredTable(out), "| "+key+" |") {
+			t.Errorf("%s is a required row of the standalone profile:\n%s", key, requiredTable(out))
+		}
+	}
+	gates := manualGateSection(t, out)
+	for _, want := range []string{standaloneSQLKey, retainKey, deleteKey, "installed-standalone-backup-complete",
+		"installed-standalone-backup-denied-credentials", "installed-standalone-backup-interrupted-upload",
+		"installed-standalone-restore-new-cluster-exact", "installed-standalone-restore-new-cluster-tampered",
+		"installed-standalone-restore-new-cluster-occupied-target", "recorded manual evidence"} {
+		if !strings.Contains(gates, want) {
+			t.Errorf("the manual gates do not list %q:\n%s", want, gates)
 		}
 	}
 	p := standaloneProfile()
@@ -179,10 +191,10 @@ func TestStandaloneVerifierIsNoGoUntilItsRunnersExist(t *testing.T) {
 			t.Errorf("requirement %s without a runner is not No-Go: %s", label, row)
 		}
 	}
-	planned := []string{"installed-standalone-backup-complete", "installed-standalone-restore-new-cluster-exact"}
-	for _, key := range planned {
-		if row := requiredRow(t, out, key); !strings.Contains(row, noRunner) {
-			t.Errorf("planned %s does not say that no runner records it: %s", key, row)
+	for _, key := range []string{"installed-standalone-backup-complete",
+		"installed-standalone-restore-new-cluster-exact"} {
+		if strings.Contains(requiredTable(out), "| "+key+" |") {
+			t.Errorf("manual evidence %s is a required row: %s", key, requiredTable(out))
 		}
 	}
 	if row := requiredRow(t, out, "Installer identity"); !strings.Contains(row, "records no installer") {
@@ -213,6 +225,10 @@ func TestStandaloneVerifierIsGoWhenEveryRequirementPasses(t *testing.T) {
 	out, ok := runProfile(t, root, manifest, p)
 	if !ok || !strings.Contains(out, standaloneGo) {
 		t.Fatalf("a standalone candidate whose every requirement passed was not Go:\n%s", out)
+	}
+	if gates := manualGateSection(t, out); !strings.Contains(gates, "recorded manual evidence") ||
+		!strings.Contains(gates, "installed-standalone-restore-new-cluster-exact") {
+		t.Errorf("a Go verdict dropped the manual evidence gates:\n%s", gates)
 	}
 	// The preallocated standalone smoke is a standalone result the profile
 	// admits without requiring it.
@@ -371,7 +387,8 @@ func TestStandaloneVerifierRejectsMissingMalformedFailedAndForeignEvidence(t *te
 // registers them. Their variants differ from every HA variant, so an HA
 // record cannot resolve to them.
 func TestStandalonePlannedKeysAreNotRegistered(t *testing.T) {
-	for _, pending := range standaloneProfile().pending {
+	p := standaloneProfile()
+	for _, pending := range slices.Concat(p.pending, p.manual) {
 		if pending.key == "-" {
 			continue
 		}
@@ -382,4 +399,16 @@ func TestStandalonePlannedKeysAreNotRegistered(t *testing.T) {
 			t.Errorf("planned variant %s/%s is registered", pending.id, pending.variant)
 		}
 	}
+}
+
+// manualGateSection is the "Manual gates not checked" part of a report: what
+// the verifier does not judge and no verdict stands for.
+func manualGateSection(t *testing.T, out string) string {
+	t.Helper()
+	_, rest, found := strings.Cut(out, "## Manual gates not checked")
+	if !found {
+		t.Fatalf("the report has no manual gates section:\n%s", out)
+	}
+	section, _, _ := strings.Cut(rest, "\n## ")
+	return section
 }
