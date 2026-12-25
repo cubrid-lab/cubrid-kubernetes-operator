@@ -257,8 +257,14 @@ kubectl config current-context
 
 ```
 
-Then install with one of two options. Option A deploys straight from the
-source tree:
+Then install with one of two options. For the v0.1 standalone release, use
+Option B with `INSTALL_PROFILE=standalone`: that profile adds an admission
+rule to the `CubridCluster` CRD that refuses HA and any topology other than
+one member ([v0.1.0 upgrade notes](../releases/v0.1.0.md#upgrade-notes)).
+Option A, and Option B without `INSTALL_PROFILE`, install the `full`
+profile, which has no such rule.
+
+Option A deploys straight from the source tree (`full` profile only):
 
 ```sh
 make deploy IMG="$IMG" IM_IMG="$IM_IMG"
@@ -267,7 +273,7 @@ make deploy IMG="$IMG" IM_IMG="$IM_IMG"
 Option B renders one file, which you can review, then applies it:
 
 ```sh
-make build-installer IMG="$IMG" IM_IMG="$IM_IMG"
+make build-installer INSTALL_PROFILE=standalone IMG="$IMG" IM_IMG="$IM_IMG"
 kubectl apply -f dist/install.yaml
 ```
 
