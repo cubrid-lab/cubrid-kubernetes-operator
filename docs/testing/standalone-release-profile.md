@@ -68,6 +68,17 @@ repetition decision. A manual record is not a Go verdict: no standalone Go
 exists until the remaining requirements and acceptance decisions are met, and
 an agent's rehearsal is not the maintainer's reproduction.
 
+**Maintainer decision of 2026-12-25 UTC (#127).** The maintainer's personal
+repetition of the run is replaced, for v0.1, by a run of the
+[Standalone Reproduction workflow](../../.github/workflows/standalone-reproduction.yml)
+against the pinned candidate that the maintainer reviews and records on #127
+([reproduction kit, section 0](v0.1-reproduction-kit.md#0-who-reproduces-and-what-it-can-and-cannot-claim)).
+The run covers installation, SQL, both retention policies, a Pod replacement,
+a backup and a restore into a new cluster. It does not cover the refusals, the
+authorization, credential-leak and final-image checks, or the soak and
+repetition decision; those requirements are unchanged. The release notes must
+say that no person reproduced the procedure by hand.
+
 ## Standalone verification
 
 The candidate verifier judges an index by this profile when asked:

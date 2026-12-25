@@ -482,8 +482,12 @@ procedure, not a verified customer installation guide.
 For v0.1.0, the maintainer decided on 2026-12-07 UTC on
 [#127](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/127#issuecomment-7467885161)
 to perform the reproduction personally; that reviewer is not a second person
-from outside the project, so this criterion is not met in its original sense
-and the release notes and the final review must disclose that limitation.
+from outside the project. On 2026-12-25 UTC the maintainer replaced that
+personal run, for v0.1.0, with an automated run that the maintainer reviews
+([reproduction kit, section 0](../testing/v0.1-reproduction-kit.md#0-who-reproduces-and-what-it-can-and-cannot-claim)).
+This criterion is therefore not met in its original sense: no person has
+followed the path by hand. The release notes and the final review must
+disclose that limitation.
 
 ### Check access through the Broker Services
 
