@@ -37,6 +37,8 @@ jobs:
       OBJECT_STORE_IMAGE: docker.io/chrislusf/seaweedfs:3.80
       KIND_EXPERIMENTAL_PROVIDER: docker
       KIND_CLUSTER: standalone-reproduction
+      # One directory for each attempt; the script refuses an existing one.
+      EVIDENCE_DIR: reproduction-evidence-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Clone the procedure
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,26 +69,27 @@ jobs:
           node_image=$(sed -n 's/^KIND_NODE_IMAGE ?= //p' Makefile)
           bin/kind create cluster --name "$KIND_CLUSTER" --image "$node_image" --wait 5m
 
+      # The script ends its steps after TIME_BUDGET (60 minutes by default),
+      # which leaves time to write the report of a run that hangs.
       - name: Run the reproduction
+        id: reproduction
         timeout-minutes: 70
         env:
           CANDIDATE_DIR: ${{ github.workspace }}/candidate
-          EVIDENCE_DIR: ${{ github.workspace }}/reproduction-evidence
         run: hack/reproduce-standalone-candidate.sh
 
+      # Only evidence that this attempt's script completed and searched for
+      # credentials is shown or uploaded, for a failed run too.
       - name: Show the report
-        if: ${{ always() && hashFiles('reproduction-evidence/report.md') != '' }}
-        run: cat reproduction-evidence/report.md >> "$GITHUB_STEP_SUMMARY"
+        if: ${{ always() && steps.reproduction.outputs.evidence == 'cleared' }}
+        run: cat "$EVIDENCE_DIR/report.md" >> "$GITHUB_STEP_SUMMARY"
 
-      # The script writes the report last, after a failed run too, and deletes
-      # the directory when it finds a credential in it. Without a report the
-      # search did not finish, so nothing is uploaded.
       - name: Upload the evidence
-        if: ${{ always() && hashFiles('reproduction-evidence/report.md') != '' }}
+        if: ${{ always() && steps.reproduction.outputs.evidence == 'cleared' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: standalone-reproduction-evidence
-          path: reproduction-evidence/
+          path: ${{ env.EVIDENCE_DIR }}/
           retention-days: 90
           if-no-files-found: error
 

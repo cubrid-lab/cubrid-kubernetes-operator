@@ -18,6 +18,11 @@
 #   INSTALLER_SHA256        SHA-256 of the standalone install.yaml (required)
 #   OBJECT_STORE_IMAGE      SeaweedFS image for the throwaway store (required)
 #   EVIDENCE_DIR            new directory for the report and logs (required)
+#   TIME_BUDGET             seconds for all steps together (default 3600)
+#
+# Under GitHub Actions it sets the step output `evidence=cleared` once the
+# evidence is complete and was searched for the store credentials; only then
+# may the evidence be shown or uploaded.
 #
 # Exit status: 0 only when every step passed. A step that could not start for
 # lack of the client image or package index is `blocked`; the steps after a
@@ -461,6 +466,11 @@ esac
 CANDIDATE_DIR=$(cd "$CANDIDATE_DIR" && pwd)
 mkdir "$EVIDENCE_DIR"
 EVIDENCE_DIR=$(cd "$EVIDENCE_DIR" && pwd)
+TIME_BUDGET=${TIME_BUDGET:-3600}
+[[ $TIME_BUDGET =~ ^[1-9][0-9]*$ ]] || {
+  echo "TIME_BUDGET must be a positive number of seconds" >&2
+  exit 2
+}
 OBJECT_STORE_ACCESS_KEY=ak$(openssl rand -hex 16)
 OBJECT_STORE_SECRET_KEY=sk$(openssl rand -hex 32)
 export CANDIDATE_DIR EVIDENCE_DIR OBJECT_STORE_ACCESS_KEY OBJECT_STORE_SECRET_KEY
@@ -480,8 +490,21 @@ for step in "${STEPS[@]}"; do
     continue
   fi
   echo "== $step ($started)"
-  rc=0
-  bash "$SELF" --step "$step" 2>&1 | tee "$EVIDENCE_DIR/$step.log" || rc=${PIPESTATUS[0]}
+  # A step that hangs is ended here, so that the report is still written.
+  left=$((TIME_BUDGET - SECONDS))
+  [ "$left" -gt 0 ] || left=1
+  set +e
+  timeout --kill-after=15 "$left" bash "$SELF" --step "$step" 2>&1 | tee "$EVIDENCE_DIR/$step.log"
+  status=("${PIPESTATUS[@]}")
+  set -e
+  rc=${status[0]}
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    echo "FAIL: $step was ended at the time budget of $TIME_BUDGET s" | tee -a "$EVIDENCE_DIR/$step.log"
+  fi
+  if [ "${status[1]}" -ne 0 ]; then
+    echo "FAIL: the log of $step could not be written" >&2
+    rc=1
+  fi
   case $rc in
     0) result=pass ;;
     "$BLOCKED") result=blocked ;;
@@ -517,7 +540,7 @@ kubectl -n "$SYSTEM_NS" logs "deployment/$MANAGER" --tail=-1 >"$EVIDENCE_DIR/man
   echo "- Instance Manager image: \`$INSTANCE_MANAGER_IMAGE\`"
   echo "- Window (UTC): $begin to $(now)"
   if [ -n "${GITHUB_RUN_ID:-}" ]; then
-    echo "- Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT"
+    echo "- Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT, started by $GITHUB_EVENT_NAME on $GITHUB_REF_NAME"
   fi
   echo
   echo "| Step of the reproduction kit | Start (UTC) | End (UTC) | Result |"
@@ -532,11 +555,15 @@ kubectl -n "$SYSTEM_NS" logs "deployment/$MANAGER" --tail=-1 >"$EVIDENCE_DIR/man
 } >"$EVIDENCE_DIR/report.md"
 
 # The generated store credentials must not appear in anything that is kept.
-if grep -rqF -e "$OBJECT_STORE_ACCESS_KEY" -e "$OBJECT_STORE_SECRET_KEY" "$EVIDENCE_DIR"; then
+# Only grep's "nothing found" clears the evidence; a search that failed does not.
+rc=0
+grep -rqF -e "$OBJECT_STORE_ACCESS_KEY" -e "$OBJECT_STORE_SECRET_KEY" "$EVIDENCE_DIR" || rc=$?
+if [ "$rc" -ne 1 ]; then
   rm -rf "$EVIDENCE_DIR"
-  echo "FAIL: the evidence held an object-store credential and was deleted" >&2
+  echo "FAIL: the evidence held an object-store credential or could not be searched, and was deleted" >&2
   exit 1
 fi
+if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "evidence=cleared" >>"$GITHUB_OUTPUT"; fi
 
 cat "$EVIDENCE_DIR/report.md"
 [ "$verdict" = pass ]
