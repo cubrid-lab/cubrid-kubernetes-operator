@@ -1,0 +1,99 @@
+name: Standalone Reproduction
+
+# Runs the installation, SQL, backup and restore steps of
+# docs/testing/v0.1-reproduction-kit.md against the pinned v0.1.0 candidate on
+# a throwaway Kind cluster (#127). The candidate is fixed below: it is not
+# rebuilt from the branch, and another candidate needs a reviewed change here.
+# A successful run is evidence for the maintainer's review. It publishes
+# nothing and approves nothing.
+#
+# Start it with `gh workflow run standalone-reproduction.yml`. A pull request
+# runs it only when it changes the procedure's own files.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/standalone-reproduction.yml
+      - hack/reproduce-standalone-candidate.sh
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  reproduce:
+    name: Reproduce the standalone candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CANDIDATE_SHA: 7bade1c3a3ab6ba5335613e0cd492fd3140016d5
+      MANAGER_IMAGE: ghcr.io/cubrid-lab/cubrid-kubernetes-operator/manager:v0.1.0@sha256:d1f8f303bc05bb9ad108348f99ad1f1b1b73cfe350e282343c52a6e05b02a333
+      INSTANCE_MANAGER_IMAGE: ghcr.io/cubrid-lab/cubrid-kubernetes-operator/instance-manager:v0.1.0@sha256:1883664c5654bffe6c5a8b0510476ace993da69307c15f13b508500124110562
+      INSTALLER_SHA256: 185503d00d850f5904759871aef6ad81e07b5e112dc95c8e18985bc9e41e6ec0
+      OBJECT_STORE_IMAGE: docker.io/chrislusf/seaweedfs:3.80
+      KIND_EXPERIMENTAL_PROVIDER: docker
+      KIND_CLUSTER: standalone-reproduction
+      # One directory for each attempt; the script refuses an existing one.
+      EVIDENCE_DIR: reproduction-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Clone the procedure
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Clone the candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: candidate/go.mod
+          cache: false
+
+      # The kind version and its node image are pinned in the Makefile.
+      - name: Create the throwaway cluster
+        run: |
+          for attempt in 1 2 3; do
+            if make kind; then break; fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 15
+          done
+          node_image=$(sed -n 's/^KIND_NODE_IMAGE ?= //p' Makefile)
+          bin/kind create cluster --name "$KIND_CLUSTER" --image "$node_image" --wait 5m
+
+      # The script ends its steps after TIME_BUDGET (60 minutes by default),
+      # which leaves time to write the report of a run that hangs.
+      - name: Run the reproduction
+        id: reproduction
+        timeout-minutes: 70
+        env:
+          CANDIDATE_DIR: ${{ github.workspace }}/candidate
+        run: hack/reproduce-standalone-candidate.sh
+
+      # Only evidence that this attempt's script completed and searched for
+      # credentials is shown or uploaded, for a failed run too.
+      - name: Show the report
+        if: ${{ always() && steps.reproduction.outputs.evidence == 'cleared' }}
+        run: cat "$EVIDENCE_DIR/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the evidence
+        if: ${{ always() && steps.reproduction.outputs.evidence == 'cleared' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: standalone-reproduction-evidence
+          path: ${{ env.EVIDENCE_DIR }}/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Delete the throwaway cluster
+        if: ${{ always() }}
+        run: |
+          if [ -x bin/kind ]; then bin/kind delete cluster --name "$KIND_CLUSTER"; fi
