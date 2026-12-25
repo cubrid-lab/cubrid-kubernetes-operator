@@ -36,7 +36,8 @@ const (
 	// evidence reviewed in #94. By the decision of 2026-12-25 UTC (#127) the
 	// maintainer reviews an automated run instead of repeating it by hand.
 	// No registered result and no runner records it until v0.2.
-	manualEvidence = "recorded evidence that the maintainer reviews replaces the registered runner, " +
+	manualEvidence = "recorded manual evidence, or an automated reproduction run where it covers this, " +
+		"reviewed by the maintainer replaces the registered runner, " +
 		"which moves to v0.2"
 	// backupFamily and restoreFamily are the S11 and S12 families the
 	// standalone backup and restore results belong to.
