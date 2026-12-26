@@ -79,6 +79,15 @@ authorization, credential-leak and final-image checks, or the soak and
 repetition decision; those requirements are unchanged. The release notes must
 say that no person reproduced the procedure by hand.
 
+**Maintainer decision of 2026-12-26 UTC (#126).** For v0.1, three repetitions
+of the reproduction and one 60-minute continuous SQL workload on the pinned
+candidate, each on a disposable one-node Kind cluster, are enough repetition
+and duration ([runs](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/127#issuecomment-8070399606),
+[workload](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/126)). A longer
+standalone soak moves to v0.2. The release notes must say that no longer soak
+was run. The decision sets the amount; #94 still reviews the evidence. The
+24-hour soak of the HA campaign is unchanged.
+
 ## Standalone verification
 
 The candidate verifier judges an index by this profile when asked:
