@@ -991,7 +991,7 @@ kubectl -n "$NS" get cubridcluster -o custom-columns=NAME:.metadata.name,RETENTI
 kubectl -n "$NS" get pvc -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,VOLUME:.spec.volumeName
 kubectl get pv -o custom-columns=NAME:.metadata.name,RECLAIM:.spec.persistentVolumeReclaimPolicy,CLAIM:.spec.claimRef.name
 
-kubectl -n "$NS" delete cubridcluster "$CLUSTER" --wait=true
+kubectl -n "$NS" delete cubridcluster "$CLUSTER" --wait=true   # never with --cascade=foreground, see below
 kubectl -n "$NS" get pods,pvc                       # claims remain under retentionPolicy Retain
 
 # Controller, RBAC and CRDs. This also deletes any CubridCluster or CubridBackup left anywhere.
@@ -999,6 +999,12 @@ kubectl get cubridclusters -A                       # must list nothing you stil
 make undeploy ignore-not-found=true                 # or: kubectl delete -f dist/install.yaml
 # make uninstall deletes only the CRDs, with the same effect on the custom resources.
 ```
+
+Do not delete a `CubridCluster` with `--cascade=foreground`, and check which
+deletion a GitOps or other tool requests. The Operator does not yet notice
+that the cluster is being deleted and creates its objects again while
+Kubernetes deletes them ([#1257](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/1257)).
+With `retentionPolicy: Delete` the deletion can go on without ending.
 
 Do not run `make undeploy`, `make uninstall` or `kubectl delete -f
 dist/install.yaml` while a cluster you still need exists. To remove kept
@@ -1022,7 +1028,8 @@ asks the store for nothing.
 
 | Seen | Do |
 |---|---|
-| `delete cubridcluster` hangs | `kubectl -n "$NS" get pods,statefulset`; wait for Pods to terminate. Do not remove finalizers or force-delete Pods of a member that may be a master without reading [observability](../observability.md). |
+| `delete cubridcluster` hangs and new Pods or claims keep appearing | A foreground deletion ([#1257](https://github.com/cubrid-lab/cubrid-kubernetes-operator/issues/1257)). Check with `kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.metadata.finalizers}'` that it lists `foregroundDeletion`. If the Operator also manages an HA cluster, first read what an Operator restart does ([upgrade note in ADR-0005 section 8](../adr/0005-failover-split-brain.md#8-write-path-quarantine-policy-113)). Stop the Operator, which leaves **every** cluster unmanaged meanwhile. If a GitOps tool manages its Deployment, suspend that first, or the tool starts the Operator again. `kubectl -n cubrid-kubernetes-operator-system scale deployment cubrid-kubernetes-operator-controller-manager --replicas=0`, and check that no manager Pod is left. When the `CubridCluster` is gone, scale it back to `1` and resume the tool. Do not remove the finalizer. |
+| `delete cubridcluster` hangs otherwise | `kubectl -n "$NS" get pods,statefulset`; wait for Pods to terminate. Do not remove finalizers or force-delete Pods of a member that may be a master without reading [observability](../observability.md). |
 | A claim you meant to keep is gone | The retention policy was `Delete`, or something else deleted it. Check `.spec.storage.retentionPolicy` in the recorded manifest and the reclaim policy of the PV; if the PV is `Released` with `Retain`, ask an administrator before reusing it. Record it as data loss. |
 | `make undeploy` reports a missing object | Rerun with `ignore-not-found=true`. |
 | Namespace stuck `Terminating` | An object with a finalizer remains; list with `kubectl api-resources --verbs=list --namespaced -o name | xargs -n1 kubectl -n "$NS" get`. Do not delete PVCs to unblock it. |
