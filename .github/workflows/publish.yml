@@ -20,7 +20,8 @@ name: Publish Release
 # reviewers of the `production` environment. In order:
 #   release-commit      the commit is on main and is the release PR's merge
 #                       for this version; its CHANGELOG.md section becomes the
-#                       notes; `production` requires reviewers; exactly one
+#                       notes, plus reviewed v0.1.0 disclosures from this
+#                       workflow revision; `production` requires reviewers; exactly one
 #                       successful dev-images.yml run on main for the commit
 #                       recorded the candidate digests; both packages answer
 #                       them without credentials.
@@ -246,6 +247,20 @@ jobs:
           if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes/notes.md"; then
             echo "::error::CHANGELOG.md at $INPUT_SHA has no section for $want"
             exit 1
+          fi
+          # v0.1.0's candidate is frozen, but subsequent reviewed disclosures
+          # must also reach the public release body. Read the supplement from
+          # the trusted workflow revision on main and bind it to this candidate.
+          if [ "$INPUT_VERSION" = v0.1.0 ]; then
+            disclosure="$RUNNER_TEMP/v01-disclosures.md"
+            if ! git show "$workflow_sha:docs/releases/v0.1.0-publication-disclosures.md" > "$disclosure" ||
+              [ "$(head -n 1 "$disclosure")" != "<!-- candidate: $INPUT_SHA -->" ] ||
+              ! tail -n +2 "$disclosure" | grep -q '[^[:space:]]'; then
+              echo "::error::Missing or mismatched reviewed v0.1.0 candidate disclosures"
+              exit 1
+            fi
+            { tail -n +2 "$disclosure"; printf '\n'; cat "$RUNNER_TEMP/notes/notes.md"; } > "$RUNNER_TEMP/combined-notes.md"
+            mv "$RUNNER_TEMP/combined-notes.md" "$RUNNER_TEMP/notes/notes.md"
           fi
 
       # The main-<sha> tag alone does not show who pushed it: any workflow
