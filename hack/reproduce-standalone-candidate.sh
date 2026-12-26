@@ -427,11 +427,34 @@ step_11_teardown() {
   show kubectl delete namespace "$NS" --wait=true --timeout=5m
 }
 
-STEPS=(
-  step_1_preflight step_2_source step_3_install step_4_namespace_and_store
-  step_5_create_cluster step_6_sql step_7_broker_check step_8_replace_pod
-  step_9_backup step_10_restore step_11_teardown
-)
+# Experiment for #1257, not for merging: what does a foreground deletion do on
+# a real cluster? The step records what happened; it does not judge it.
+foreground_delete() { # foreground_delete NAME POLICY
+  local name=$1 start rc=0 watch=$EVIDENCE_DIR/watch-$1.log
+  cluster_manifest "$name" "{\"storage\":{\"retentionPolicy\":\"$2\"}}" | kubectl -n "$NS" apply -f -
+  wait_cluster_ready "$name" 10m
+  kubectl -n "$NS" get sts,deploy,pod,pvc -o custom-columns=KIND:.kind,NAME:.metadata.name,UID:.metadata.uid
+  kubectl -n "$NS" get statefulsets,deployments --watch-only --output-watch-events \
+    -o custom-columns=KIND:.kind,NAME:.metadata.name,UID:.metadata.uid,CREATED:.metadata.creationTimestamp,DELETING:.metadata.deletionTimestamp >"$watch" 2>&1 &
+  local watcher=$!
+  sleep 2
+  start=$SECONDS
+  show kubectl -n "$NS" delete cubridcluster "$name" --cascade=foreground --wait=true --timeout=5m || rc=$?
+  fact "$name ($2): foreground delete" "exit $rc after $((SECONDS - start)) s"
+  sleep 60
+  fact "$name ($2): cluster 60 s later" "$(kubectl -n "$NS" get cubridcluster "$name" -o name --ignore-not-found)"
+  kill "$watcher" || true
+  cat "$watch"
+  fact "$name ($2): child ADDED events after the delete" "$(grep -c '^ADDED' "$watch" || true)"
+  fact "$name ($2): distinct child UIDs seen" "$(awk '{print $2,$3,$4}' "$watch" | sort -u | grep -c -- - || true)"
+  fact "$name ($2): left over" "$(kubectl -n "$NS" get sts,deploy,pod,pvc -o name | tr '\n' ' ')"
+  kubectl -n "$NS" get events --sort-by=.lastTimestamp | tail -60
+}
+step_fg_retain() { foreground_delete fgretain Retain; }
+step_fg_delete() { foreground_delete fgdelete Delete; }
+step_fg_retain_again() { foreground_delete fgretain2 Retain; }
+STEPS=(step_1_preflight step_2_source step_3_install step_4_namespace_and_store
+  step_fg_retain step_fg_delete step_fg_retain_again)
 
 for name in CANDIDATE_DIR CANDIDATE_SHA MANAGER_IMAGE INSTANCE_MANAGER_IMAGE \
   INSTALLER_SHA256 OBJECT_STORE_IMAGE EVIDENCE_DIR; do
