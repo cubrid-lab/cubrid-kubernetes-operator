@@ -427,34 +427,37 @@ step_11_teardown() {
   show kubectl delete namespace "$NS" --wait=true --timeout=5m
 }
 
-# Experiment for #1257, not for merging: what does a foreground deletion do on
-# a real cluster? The step records what happened; it does not judge it.
-foreground_delete() { # foreground_delete NAME POLICY
-  local name=$1 start rc=0 watch=$EVIDENCE_DIR/watch-$1.log
+# Experiment for #1257, not for merging: does stopping the Operator let a
+# foreground deletion end?
+gone_within() { # gone_within NAME SECONDS
+  show kubectl -n "$NS" wait "cubridcluster/$1" --for=delete --timeout="$2s"
+}
+workaround() { # workaround NAME POLICY
+  local name=$1 start rc=0 uid
   cluster_manifest "$name" "{\"storage\":{\"retentionPolicy\":\"$2\"}}" | kubectl -n "$NS" apply -f -
   wait_cluster_ready "$name" 10m
-  kubectl -n "$NS" get sts,deploy,pod,pvc -o custom-columns=KIND:.kind,NAME:.metadata.name,UID:.metadata.uid
-  kubectl -n "$NS" get statefulsets,deployments --watch-only --output-watch-events \
-    -o custom-columns=KIND:.kind,NAME:.metadata.name,UID:.metadata.uid,CREATED:.metadata.creationTimestamp,DELETING:.metadata.deletionTimestamp >"$watch" 2>&1 &
-  local watcher=$!
-  sleep 2
-  start=$SECONDS
-  show kubectl -n "$NS" delete cubridcluster "$name" --cascade=foreground --wait=true --timeout=5m || rc=$?
-  fact "$name ($2): foreground delete" "exit $rc after $((SECONDS - start)) s"
-  sleep 60
-  fact "$name ($2): cluster 60 s later" "$(kubectl -n "$NS" get cubridcluster "$name" -o name --ignore-not-found)"
-  kill "$watcher" || true
-  cat "$watch"
-  fact "$name ($2): child ADDED events after the delete" "$(grep -c '^ADDED' "$watch" || true)"
-  fact "$name ($2): distinct child UIDs seen" "$(awk '{print $2,$3,$4}' "$watch" | sort -u | grep -c -- - || true)"
-  fact "$name ($2): left over" "$(kubectl -n "$NS" get sts,deploy,pod,pvc -o name | tr '\n' ' ')"
-  kubectl -n "$NS" get events --sort-by=.lastTimestamp | tail -60
+  uid=$(jsonpath "pvc/data-$name-0" '{.metadata.uid}')
+  sql "$name-0" "CREATE TABLE t (id INT PRIMARY KEY, note VARCHAR(40));"
+  show kubectl -n "$NS" delete cubridcluster "$name" --cascade=foreground --wait=false
+  gone_within "$name" 60 || rc=$?
+  fact "$name ($2): gone within 60 s with the Operator running" "$([ "$rc" -eq 0 ] && echo yes || echo no)"
+  fact "$name ($2): claim UID before and now" "$uid, $(kubectl -n "$NS" get pvc "data-$name-0" --ignore-not-found -o jsonpath='{.metadata.uid}')"
+  show kubectl -n "$SYSTEM_NS" scale "deployment/$MANAGER" --replicas=0
+  show kubectl -n "$SYSTEM_NS" wait pod -l control-plane=controller-manager --for=delete --timeout=2m
+  start=$SECONDS; rc=0
+  gone_within "$name" 300 || rc=$?
+  fact "$name ($2): after stopping the Operator" "$([ "$rc" -eq 0 ] && echo gone || echo still there) after $((SECONDS - start)) s"
+  show kubectl -n "$SYSTEM_NS" scale "deployment/$MANAGER" --replicas=1
+  show kubectl -n "$SYSTEM_NS" rollout status "deployment/$MANAGER" --timeout=5m
+  sleep 45
+  fact "$name ($2): left 45 s after the Operator is back" "$(kubectl -n "$NS" get cubridcluster,sts,deploy,pod,pvc -o name | grep "$name" | tr '\n' ' ' || true)"
+  fact "$name ($2): claim UID at the end" "$(kubectl -n "$NS" get pvc "data-$name-0" --ignore-not-found -o jsonpath='{.metadata.uid}')"
 }
-step_fg_retain() { foreground_delete fgretain Retain; }
-step_fg_delete() { foreground_delete fgdelete Delete; }
-step_fg_retain_again() { foreground_delete fgretain2 Retain; }
+step_wa_delete() { workaround wadelete Delete; }
+step_wa_retain() { workaround waretain Retain; }
+step_wa_delete_again() { workaround wadelete2 Delete; }
 STEPS=(step_1_preflight step_2_source step_3_install step_4_namespace_and_store
-  step_fg_retain step_fg_delete step_fg_retain_again)
+  step_wa_delete step_wa_retain step_wa_delete_again)
 
 for name in CANDIDATE_DIR CANDIDATE_SHA MANAGER_IMAGE INSTANCE_MANAGER_IMAGE \
   INSTALLER_SHA256 OBJECT_STORE_IMAGE EVIDENCE_DIR; do
