@@ -253,7 +253,7 @@ jobs:
           # the trusted workflow revision on main and bind it to this candidate.
           if [ "$INPUT_VERSION" = v0.1.0 ]; then
             disclosure="$RUNNER_TEMP/v01-disclosures.md"
-            if ! git show "$workflow_sha:docs/releases/v0.1.0-publication-disclosures.md" > "$disclosure" ||
+            if ! git show "$workflow_sha:docs/releases/publication-disclosures-v0.1.0.md" > "$disclosure" ||
               [ "$(head -n 1 "$disclosure")" != "<!-- candidate: $INPUT_SHA -->" ] ||
               ! tail -n +2 "$disclosure" | grep -q '[^[:space:]]'; then
               echo "::error::Missing or mismatched reviewed v0.1.0 candidate disclosures"

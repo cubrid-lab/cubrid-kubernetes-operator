@@ -378,7 +378,7 @@ this order, and a failure stops every later step:
    first parent does not. A later ordinary commit, which still names the same
    version, is refused. It takes the version's `CHANGELOG.md` section as the
    release notes. For v0.1.0 only, it prepends the reviewed
-   `docs/releases/v0.1.0-publication-disclosures.md` from the trusted
+   `docs/releases/publication-disclosures-v0.1.0.md` from the trusted
    workflow revision on `main`; its first-line candidate marker must exactly
    match the requested release commit, and its body must be nonempty.
    This preserves the frozen candidate changelog while including later

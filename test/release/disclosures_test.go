@@ -41,7 +41,7 @@ func TestV010PublicationDisclosures(t *testing.T) {
 	}
 	script := "set -euo pipefail\n# v0.1.0's candidate is frozen" + block
 	const candidate = "7bade1c3a3ab6ba5335613e0cd492fd3140016d5"
-	const rel = "docs/releases/v0.1.0-publication-disclosures.md"
+	const rel = "docs/releases/publication-disclosures-v0.1.0.md"
 	actual, err := os.ReadFile("../../" + rel)
 	if err != nil {
 		t.Fatal(err)
@@ -51,15 +51,15 @@ func TestV010PublicationDisclosures(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name, version, requested, disclosure string
-		wantSuccess, wantSupplement          bool
+		name, tag, requested, disclosure string
+		wantSuccess, wantSupplement      bool
 	}{
-		{"matching", "v0.1.0", candidate, string(actual), true, true},
-		{"different candidate", "v0.1.0", strings.Repeat("0", 40), string(actual), false, false},
-		{"wrong marker", "v0.1.0", candidate, "<!-- candidate: wrong -->\nbody\n", false, false},
-		{"empty body", "v0.1.0", candidate, "<!-- candidate: " + candidate + " -->\n \n", false, false},
-		{"missing file", "v0.1.0", candidate, "", false, false},
-		{"other version", "v0.2.0", candidate, "", true, false},
+		{"matching", version, candidate, string(actual), true, true},
+		{"different candidate", version, strings.Repeat("0", 40), string(actual), false, false},
+		{"wrong marker", version, candidate, "<!-- candidate: wrong -->\nbody\n", false, false},
+		{"empty body", version, candidate, "<!-- candidate: " + candidate + " -->\n \n", false, false},
+		{"missing file", version, candidate, "", false, false},
+		{"other version", nextMinor, candidate, "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := t.TempDir()
@@ -99,7 +99,8 @@ func TestV010PublicationDisclosures(t *testing.T) {
 			}
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = repo
-			cmd.Env = append(os.Environ(), "INPUT_VERSION="+tc.version, "INPUT_SHA="+tc.requested, "workflow_sha="+sha, "RUNNER_TEMP="+runner)
+			cmd.Env = append(os.Environ(), "INPUT_VERSION="+tc.tag, "INPUT_SHA="+tc.requested,
+				"workflow_sha="+sha, "RUNNER_TEMP="+runner)
 			out, err := cmd.CombinedOutput()
 			if (err == nil) != tc.wantSuccess {
 				t.Fatalf("success = %t, want %t: %s", err == nil, tc.wantSuccess, out)

@@ -40,6 +40,7 @@ import (
 const (
 	repository = "cubrid-lab/cubrid-kubernetes-operator"
 	version    = "v0.1.0"
+	nextMinor  = "v0.2.0"
 	token      = "ci-secret"
 	sha        = "0123456789abcdef0123456789abcdef01234567"
 	otherSHA   = "89abcdef0123456789abcdef0123456789abcdef"
