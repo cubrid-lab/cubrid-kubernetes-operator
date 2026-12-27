@@ -377,7 +377,13 @@ this order, and a failure stops every later step:
    `.release-please-manifest.json` at the commit sets the version and at its
    first parent does not. A later ordinary commit, which still names the same
    version, is refused. It takes the version's `CHANGELOG.md` section as the
-   release notes. It then requires the candidate digests to be the ones
+   release notes. For v0.1.0 only, it prepends the reviewed
+   `docs/releases/publication-disclosures-v0.1.0.md` from the trusted
+   workflow revision on `main`; its first-line candidate marker must exactly
+   match the requested release commit, and its body must be nonempty.
+   This preserves the frozen candidate changelog while including later
+   reviewed disclosures. A replacement candidate requires reviewing and
+   updating the supplement before publication. It then requires the candidate digests to be the ones
    exactly one successful `dev-images.yml` run on `main` for the commit
    recorded (`hack/release-dev-images-run.sh`, as in
    [promote mode](#promote-mode-the-candidate-images-copied-by-digest)),
