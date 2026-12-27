@@ -188,7 +188,28 @@ func recordCleanup(rec *record, cleanupErr error) error {
 	return err
 }
 
+var smokeReleaseTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+
+// validSmokeImage also accepts the installer's release tag paired with a
+// mandatory digest. Only the syntax check sees a tag-free copy. Deployment
+// and Pod comparisons and the retained record use the original reference.
+func validSmokeImage(image, commit string) bool {
+	if evidence.ValidPinnedImage(image, commit) {
+		return true
+	}
+	name, digest, found := strings.Cut(image, "@sha256:")
+	colon := strings.LastIndexByte(name, ':')
+	if !found || colon < 0 || !smokeReleaseTag.MatchString(name[colon+1:]) {
+		return false
+	}
+	return evidence.ValidDigestImage(name[:colon] + "@sha256:" + digest)
+}
+
 func (c Config) validate() error {
+	return c.validateWithImages(evidence.ValidPinnedImage)
+}
+
+func (c Config) validateWithImages(validImage func(string, string) bool) error {
 	if c.ClusterUID == "" {
 		return errors.New("the expected kube-system namespace UID is required to identify the target cluster")
 	}
@@ -220,7 +241,7 @@ func (c Config) validate() error {
 		return errors.New("the selected commit must be a full lowercase Git SHA")
 	}
 	for _, image := range []string{c.OperatorImage, c.InstanceManagerImage} {
-		if !evidence.ValidPinnedImage(image, c.Commit) {
+		if !validImage(image, c.Commit) {
 			return errors.New("expected images must be pinned by digest or tagged main-<selected commit>")
 		}
 	}
@@ -279,7 +300,11 @@ func (r *Runner) Run(ctx context.Context, cfg Config) (runErr error) {
 		cfg.NamespaceMode = FreshNamespace
 	}
 	requirements, declarationErr := cfg.smokeRequirements()
-	if err := errors.Join(declarationErr, cfg.validate()); err != nil {
+	validateImage := evidence.ValidPinnedImage
+	if cfg.NamespaceMode == FreshNamespace {
+		validateImage = validSmokeImage
+	}
+	if err := errors.Join(declarationErr, cfg.validateWithImages(validateImage)); err != nil {
 		return err
 	}
 	if r.Client == nil || r.Command == nil {
