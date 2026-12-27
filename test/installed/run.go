@@ -205,6 +205,13 @@ func validSmokeImage(image, commit string) bool {
 	return evidence.ValidDigestImage(name[:colon] + "@sha256:" + digest)
 }
 
+func (c Config) validateSmoke() error {
+	if c.NamespaceMode == FreshNamespace {
+		return c.validateWithImages(validSmokeImage)
+	}
+	return c.validate()
+}
+
 func (c Config) validate() error {
 	return c.validateWithImages(evidence.ValidPinnedImage)
 }
@@ -300,11 +307,7 @@ func (r *Runner) Run(ctx context.Context, cfg Config) (runErr error) {
 		cfg.NamespaceMode = FreshNamespace
 	}
 	requirements, declarationErr := cfg.smokeRequirements()
-	validateImage := evidence.ValidPinnedImage
-	if cfg.NamespaceMode == FreshNamespace {
-		validateImage = validSmokeImage
-	}
-	if err := errors.Join(declarationErr, cfg.validateWithImages(validateImage)); err != nil {
+	if err := errors.Join(declarationErr, cfg.validateSmoke()); err != nil {
 		return err
 	}
 	if r.Client == nil || r.Command == nil {
