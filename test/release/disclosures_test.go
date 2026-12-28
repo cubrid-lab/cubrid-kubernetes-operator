@@ -57,6 +57,7 @@ func TestV010PublicationDisclosures(t *testing.T) {
 		{"matching", version, candidate, string(actual), true, true},
 		{"different candidate", version, strings.Repeat("0", 40), string(actual), false, false},
 		{"wrong marker", version, candidate, "<!-- candidate: wrong -->\nbody\n", false, false},
+		{"missing marker", version, candidate, "body\nmore body\n", false, false},
 		{"empty body", version, candidate, "<!-- candidate: " + candidate + " -->\n \n", false, false},
 		{"missing file", version, candidate, "", false, false},
 		{"other version", nextMinor, candidate, "", true, false},
