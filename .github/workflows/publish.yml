@@ -251,11 +251,15 @@ jobs:
           # v0.1.0's candidate is frozen, but subsequent reviewed disclosures
           # must also reach the public release body. Read the supplement from
           # the trusted workflow revision on main and bind it to this candidate.
+          # grep reads the body through process substitution, not a pipe: grep -q
+          # stops at the first match, so tail, which writes a body over 4 KiB in
+          # several pieces, could be killed by SIGPIPE, and a pipefail shell
+          # would report that as a failed check. The verdict is grep's alone.
           if [ "$INPUT_VERSION" = v0.1.0 ]; then
             disclosure="$RUNNER_TEMP/v01-disclosures.md"
             if ! git show "$workflow_sha:docs/releases/publication-disclosures-v0.1.0.md" > "$disclosure" ||
               [ "$(head -n 1 "$disclosure")" != "<!-- candidate: $INPUT_SHA -->" ] ||
-              ! tail -n +2 "$disclosure" | grep -q '[^[:space:]]'; then
+              ! grep -q '[^[:space:]]' < <(tail -n +2 "$disclosure"); then
               echo "::error::Missing or mismatched reviewed v0.1.0 candidate disclosures"
               exit 1
             fi
