@@ -119,8 +119,9 @@ and retention (S00 and S13), and the proposed keys
 `standalone-denied-credentials` and `standalone-interrupted-upload`) and
 `installed-standalone-restore-new-cluster-exact`, `-tampered` and
 `-occupied-target` (S12 variants with the same `standalone-` prefix). Their
-recorded manual evidence is reviewed in #94. No manual run yet covers the
-interrupted upload, or whether a failed restore leaves the engine unstarted.
+recorded manual evidence is reviewed in #94. Agent runs on 2026-12-24 UTC
+covered one interrupted upload and checked that a failed restore leaves the
+engine unstarted (#126); they are not accepted as manual evidence yet.
 
 S00 and S13 are recorded only by the full Kind lane, which also records HA
 results, so a standalone index cannot hold them until a lane records them

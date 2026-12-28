@@ -121,11 +121,13 @@ func standaloneProfile() candidateProfile {
 			backup("complete", "full backup of the standalone database with a verified manifest and checksums, "+
 				"the source unchanged"),
 			backup("denied-credentials", "denied credentials never reported Completed"),
-			backup("interrupted-upload", "a failed upload never reported Completed; no manual run covers it yet"),
+			backup("interrupted-upload", "a failed upload never reported Completed; an agent run on 2026-12-24 UTC "+
+				"covered one interrupted upload, but it is not accepted as manual evidence yet"),
 			restore("exact", "restore into a fresh single-member target with the exact known-point data and "+
 				"successful new writes"),
-			restore("tampered", "a tampered artifact refused and no incomplete data started; no manual run has "+
-				"checked that the engine stays unstarted after a failed restore"),
+			restore("tampered", "a tampered artifact refused and no incomplete data started; agent runs from "+
+				"2026-12-24 UTC checked that the engine stays unstarted after a failed restore, but they are not "+
+				"accepted as manual evidence yet"),
 			restore("occupied-target", "an occupied target refused"),
 		},
 		gates: []string{

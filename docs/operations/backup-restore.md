@@ -290,6 +290,15 @@ and [runbook reproduction](https://github.com/cubrid-lab/cubrid-kubernetes-opera
 
 **Prerequisites.**
 
+Set the namespace and the source cluster first, and read the database name
+from the source cluster; every command in this section uses them:
+
+```sh
+NS="<namespace>"; CLUSTER="<source-cluster>"
+DB="$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o jsonpath='{.spec.databases[0].name}')"
+echo "DB=$DB"   # stop here if it is empty
+```
+
 - The source `CubridCluster` is `Ready` and was created with
   `spec.objectStorage` (`endpoint`, `credentialsSecretRef.name`, and
   `insecure: true` only for a development store). The Pods read these at
@@ -351,7 +360,7 @@ deadline. The `Ready` Condition gives the reason of that wait; `status.phase`
 can stay empty until a target is recorded.
 
 ```sh
-NS="<namespace>"; CLUSTER="<source-cluster>"; DB="<database>"; BR_BACKUP="<new-backup-name>"
+BR_BACKUP="<new-backup-name>"   # NS, CLUSTER and DB as set at the start of this section
 kubectl -n "$NS" apply -f <your-copy-of-the-backup-sample>.yaml
 kubectl -n "$NS" get cubridbackup "$BR_BACKUP" -w     # until PHASE is Completed or Failed; stop with Ctrl-C
 # If the watch shows Failed, stop the wait and go to section 4.
