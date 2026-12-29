@@ -727,6 +727,57 @@ func TestRunFailsWhenTheDatabaseContainerRestartsDuringSQL(t *testing.T) {
 	}
 }
 
+func TestSmokeKeepsReleaseImageReferences(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.OperatorImage = "registry.example:5000/team/manager:v0.1.0@sha256:" + strings.Repeat("b", 64)
+	cfg.InstanceManagerImage = "registry.example:5000/team/instance-manager:v0.1.0@sha256:" + strings.Repeat("c", 64)
+	f := newConfiguredFixture(t, cfg)
+	if err := f.runner.Run(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.EvidenceDir, recordFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec record
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.ExpectedOperatorImage != cfg.OperatorImage || rec.ExpectedInstanceImage != cfg.InstanceManagerImage {
+		t.Fatal("the smoke record lost the installer's exact image references")
+	}
+	if !readSummary(t, cfg.EvidenceDir).Passed || f.deletes != 1 {
+		t.Fatal("the smoke run did not complete SQL and cleanup")
+	}
+}
+
+func TestSmokeRejectsUnpinnedOrMalformedReleaseImages(t *testing.T) {
+	digest := strings.Repeat("b", 64)
+	for _, image := range []string{
+		"repo:v0.1.0",
+		"repo:v0.1.0@sha256:" + digest[:63],
+		"repo:v0.1.0@sha256:" + strings.ToUpper(digest),
+		"repo:latest@sha256:" + digest,
+		"repo:tag:v0.1.0@sha256:" + digest,
+		"user:pass@repo:v0.1.0@sha256:" + digest,
+		"repo:v0.1.0@sha256:" + digest + "@sha256:" + digest,
+	} {
+		if validSmokeImage(image, strings.Repeat("a", 40)) {
+			t.Errorf("accepted invalid smoke image %q", image)
+		}
+	}
+}
+
+func TestSmokeChecksExactReleaseImageBeforeWrites(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.OperatorImage = "example.com/manager:v0.1.0@sha256:" + strings.Repeat("b", 64)
+	f := newConfiguredFixture(t, cfg)
+	cfg.OperatorImage = strings.Replace(cfg.OperatorImage, ":v0.1.0", ":v0.1.1", 1)
+	if err := f.runner.Run(t.Context(), cfg); err == nil || len(f.writes) != 0 || f.deletes != 0 {
+		t.Fatal("a tag mismatch with the same digest must stop the run before writes")
+	}
+}
+
 func TestPinnedImageReferencesExcludeCredentials(t *testing.T) {
 	commit, digest := strings.Repeat("a", 40), strings.Repeat("b", 64)
 	for _, image := range []string{
