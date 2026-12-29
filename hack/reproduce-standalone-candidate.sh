@@ -189,6 +189,47 @@ step_3_install() {
     fail "a cluster with three members was refused, but not by the standalone profile"
 }
 
+# PR evidence only. The procedure checkout is a synthetic merge and contains
+# the candidate and logs. Build the smoke command from the clean PR head so
+# Go's VCS stamp identifies the tool independently of the installed product.
+step_installed_smoke() (
+  local work revision context uid record
+  revision=$(jq -er '.pull_request.head.sha | select(test("^[0-9a-f]{40}$"))' "$GITHUB_EVENT_PATH")
+  fact "Smoke tool revision" "$revision"
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  git init -q "$work/src"
+  git -C "$work/src" fetch --no-tags --depth=1 "$(git -C "$ROOT" remote get-url origin)" "$revision"
+  git -C "$work/src" checkout -q --detach "$revision"
+  (
+    cd "$work/src"
+    go build -mod=readonly -buildvcs=true -o "$work/smoke" ./test/installed/cmd/smoke
+    go test -mod=readonly -count=1 -v ./test/installed -run '^(TestSmoke|TestPinnedImageReferences)'
+  )
+
+  context=$(kubectl config current-context)
+  expect "smoke context" "kind-$KIND_CLUSTER" "$context"
+  uid=$(kubectl get namespace kube-system -o jsonpath='{.metadata.uid}')
+  # Keep the kubeconfig and binary out of the uploaded evidence.
+  "$work/smoke" -level kind -namespace-mode fresh \
+    -kubeconfig "$HOME/.kube/config" -context "$context" -cluster-uid "$uid" \
+    -namespace cubrid-lab-reproduction-smoke -storage-class standard \
+    -operator-namespace "$SYSTEM_NS" -operator-deployment "$MANAGER" \
+    -operator-image "$MANAGER_IMAGE" -instance-manager-image "$INSTANCE_MANAGER_IMAGE" \
+    -commit "$CANDIDATE_SHA" -evidence-dir "$EVIDENCE_DIR/installed"
+
+  record="$EVIDENCE_DIR/installed/LAB00/record.json"
+  jq -e --arg tool "$revision" --arg product "$CANDIDATE_SHA" --arg uid "$uid" '
+    .harnessBuild.revision == $tool and .harnessBuild.modified == "false" and
+    .selectedCommit == $product and .kubernetesClusterUID == $uid and
+    .namespaceMode == "fresh" and .cleanup == "complete" and
+    (.sql | length > 0) and all(.sql[]; .error == null)
+  ' "$record" >/dev/null || fail "smoke provenance, SQL or cleanup evidence is incomplete"
+  expect_image_digest "Smoke manager" "$MANAGER_IMAGE" "$(jq -er '.operator.pods[0].imageID' "$record")"
+  expect_image_digest "Smoke database" "$INSTANCE_MANAGER_IMAGE" "$(jq -er '.database.imageID' "$record")"
+  fact "Installed SQL and cleanup" "passed on Kind (fresh namespace)"
+)
+
 step_4_namespace_and_store() {
   local config
   : "${OBJECT_STORE_ACCESS_KEY:?}" "${OBJECT_STORE_SECRET_KEY:?}"
@@ -428,7 +469,13 @@ step_11_teardown() {
 }
 
 STEPS=(
-  step_1_preflight step_2_source step_3_install step_4_namespace_and_store
+  step_1_preflight step_2_source step_3_install
+)
+if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
+  STEPS+=(step_installed_smoke)
+fi
+STEPS+=(
+  step_4_namespace_and_store
   step_5_create_cluster step_6_sql step_7_broker_check step_8_replace_pod
   step_9_backup step_10_restore step_11_teardown
 )
