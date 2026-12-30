@@ -95,3 +95,8 @@ Unresolved decision or dependency: None
 ## Related Issues
 
 <!-- Closes #123 for the issue this PR finishes. Refs #456 for its tracking issue. Issue numbers go here, not in the PR title. -->
+
+## Agent involvement (if material)
+
+- Agent role and scope of human verification:
+- For an authorized autonomous task, local non-reserved issue and accountable operator:
