@@ -16,12 +16,18 @@ on:
         description: 'Run bounded #126 qualification evidence (not publication)'
         type: boolean
         default: false
+      refusals:
+        description: 'Run bounded #126 upload/restore refusal checks (no 60-minute repeat)'
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/standalone-reproduction.yml
       - hack/reproduce-standalone-candidate.sh
       - hack/standalone-qualification.sh
       - hack/standalone-qualification-client.py
+      - hack/standalone-qualification-refusals.sh
+      - hack/standalone-qualification-refusals.py
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -57,13 +63,22 @@ jobs:
         id: scope
         env:
           MANUAL_QUALIFICATION: ${{ inputs.qualification || false }}
+          MANUAL_REFUSALS: ${{ inputs.refusals || false }}
         run: |
           qualification=0
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$MANUAL_QUALIFICATION" = true ]; then
-            qualification=1
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            if [ "$MANUAL_QUALIFICATION" = true ] && [ "$MANUAL_REFUSALS" = true ]; then
+              echo "::error::select one qualification mode only"; exit 1
+            elif [ "$MANUAL_REFUSALS" = true ]; then
+              qualification=2
+            elif [ "$MANUAL_QUALIFICATION" = true ]; then
+              qualification=1
+            fi
           elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             changed=$(git diff --name-only HEAD^1 HEAD)
-            if grep -Eq '^hack/standalone-qualification(-client\.py|\.sh)$' <<<"$changed"; then
+            if grep -Eq '^hack/standalone-qualification-refusals\.(py|sh)$' <<<"$changed"; then
+              qualification=2
+            elif grep -Eq '^hack/standalone-qualification(-client\.py|\.sh)$' <<<"$changed"; then
               qualification=1
             fi
           fi
@@ -102,7 +117,7 @@ jobs:
         env:
           CANDIDATE_DIR: ${{ github.workspace }}/candidate
           QUALIFICATION: ${{ steps.scope.outputs.qualification }}
-          TIME_BUDGET: ${{ steps.scope.outputs.qualification == '1' && '7500' || '3600' }}
+          TIME_BUDGET: ${{ steps.scope.outputs.qualification != '0' && '7500' || '3600' }}
         run: hack/reproduce-standalone-candidate.sh
 
       # Only evidence that this attempt's script completed and searched for

@@ -19,7 +19,7 @@
 #   OBJECT_STORE_IMAGE      SeaweedFS image for the throwaway store (required)
 #   EVIDENCE_DIR            new directory for the report and logs (required)
 #   TIME_BUDGET             seconds for all steps together (default 3600)
-#   QUALIFICATION           1: #126 opt-in candidate evidence (not the #127 reproduction)
+#   QUALIFICATION           1: #126 workload/auth/security; 2: #126 bounded refusal checks
 #
 # Under GitHub Actions it sets the step output `evidence=cleared` once the
 # evidence is complete and was searched for the store credentials; only then
@@ -470,13 +470,20 @@ step_11_teardown() {
 }
 
 QUALIFICATION=${QUALIFICATION:-0}
-case "$QUALIFICATION" in 0|1) ;; *) fail 'QUALIFICATION must be 0 or 1';; esac
+case "$QUALIFICATION" in 0|1|2) ;; *) fail 'QUALIFICATION must be 0, 1 or 2';; esac
 STEPS=(step_1_preflight step_2_source step_3_install)
 if [ "$QUALIFICATION" = 1 ]; then
   # shellcheck source=hack/standalone-qualification.sh
   source "$ROOT/hack/standalone-qualification.sh"
   STEPS+=(step_4_namespace_and_store step_qual_prepare step_qual_workload
     step_qual_auth_network step_qual_backup_restore step_qual_evidence_cleanup step_qual_image_security)
+elif [ "$QUALIFICATION" = 2 ]; then
+  # shellcheck source=hack/standalone-qualification.sh
+  source "$ROOT/hack/standalone-qualification.sh"
+  # shellcheck source=hack/standalone-qualification-refusals.sh
+  source "$ROOT/hack/standalone-qualification-refusals.sh"
+  STEPS+=(step_4_namespace_and_store step_neg_prepare step_neg_backup
+    step_neg_restore step_neg_occupied_rebuild step_neg_cleanup)
 else
   if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
     STEPS+=(step_installed_smoke)
@@ -527,7 +534,7 @@ TIME_BUDGET=${TIME_BUDGET:-3600}
 OBJECT_STORE_ACCESS_KEY=ak$(openssl rand -hex 16)
 OBJECT_STORE_SECRET_KEY=sk$(openssl rand -hex 32)
 export CANDIDATE_DIR EVIDENCE_DIR OBJECT_STORE_ACCESS_KEY OBJECT_STORE_SECRET_KEY QUALIFICATION
-if [ "$QUALIFICATION" = 1 ]; then
+if [ "$QUALIFICATION" != 0 ]; then
   # This path is never in the uploaded directory. Step output stays private
   # until the raw evidence has been searched for all known credentials.
   QUAL_PRIVATE_DIR=$(mktemp -d)
@@ -561,7 +568,7 @@ for step in "${STEPS[@]}"; do
   left=$((TIME_BUDGET - SECONDS))
   [ "$left" -gt 0 ] || left=1
   set +e
-  if [ "$QUALIFICATION" = 1 ]; then
+  if [ "$QUALIFICATION" != 0 ]; then
     timeout --kill-after=15 "$left" bash "$SELF" --step "$step" >"$EVIDENCE_DIR/$step.log" 2>&1
     status=("$?" 0)
   else
@@ -608,6 +615,9 @@ timeout --kill-after=5 55 kubectl -n "$SYSTEM_NS" logs "deployment/$MANAGER" --t
     echo "# Candidate qualification evidence (#126): $verdict"
     echo "This run supplements #127 and is not an independent reproduction or a release verdict."
     echo "Coverage: protected 60-minute SQL workload, both Brokers, token and network controls, exact-data fresh restore and exact-image scans. Interrupted upload/restore and occupied/tampered restore are separate outstanding controls; this report is not their evidence."
+  elif [ "$QUALIFICATION" = 2 ]; then
+    echo "# Candidate refusal evidence (#126): $verdict"
+    echo "Coverage: interrupted upload, cut/tampered restore and engine-unstarted checks, occupied-target refusal, standalone rebuild no-op and source-data preservation. No 60-minute repeat, HA/VM claims or release approval."
   else
     echo "# Automated reproduction of the standalone candidate: $verdict"
   fi
@@ -638,7 +648,7 @@ timeout --kill-after=5 55 kubectl -n "$SYSTEM_NS" logs "deployment/$MANAGER" --t
 # The generated store credentials must not appear in anything that is kept.
 # Only grep's "nothing found" clears the evidence; a search that failed does not.
 rc=0
-if [ "$QUALIFICATION" = 1 ]; then
+if [ "$QUALIFICATION" != 0 ]; then
   # The store config is itself a generated secret (an encoded JSON blob).
   if ! kubectl -n "$STORE_NS" get secret seaweedfs-s3 --ignore-not-found \
       -o jsonpath='{.data.s3\.json}' >"$QUAL_PRIVATE_DIR/store-config-encoded"; then
@@ -682,7 +692,7 @@ if [ "$rc" -ne 1 ]; then
   echo "FAIL: evidence contained a generated credential or could not be searched, and was deleted" >&2
   exit 1
 fi
-if [ "$QUALIFICATION" = 1 ]; then
+if [ "$QUALIFICATION" != 0 ]; then
   (cd "$EVIDENCE_DIR" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum) >"$EVIDENCE_DIR/SHA256SUMS"
 fi
 if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "evidence=cleared" >>"$GITHUB_OUTPUT"; fi
