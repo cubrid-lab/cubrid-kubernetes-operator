@@ -7,6 +7,7 @@ import re
 import socket
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -76,16 +77,18 @@ def check_rows(conn, n, tail=False, role="unspecified"):
         # Explicitly release each read cursor instead of depending on
         # destructor/deferred-close behavior of the pinned driver.
         with conn.cursor() as cur:
-            phase = "count"
+            phase = "count-execute"
             cur.execute("SELECT COUNT(*), MAX(id) FROM qualification_ledger")
+            phase = "count-fetch"
             count, maximum = cur.fetchone()
             require(count == n and maximum == n, "ledger count or max is incorrect")
-            phase = "rows"
+            phase = "rows-execute"
             cur.execute(
                 "SELECT id, marker FROM qualification_ledger"
                 + (f" WHERE id > {max(0, n-20)}" if tail else "")
                 + " ORDER BY id"
             )
+            phase = "rows-fetch"
             rows = [tuple(row) for row in cur.fetchall()]
             want = expected(n)[-20:] if tail else expected(n)
             require(rows == want, "ledger content differs")
@@ -230,16 +233,9 @@ def main():
 
 
 def safe_error_details(exc):
-    # Never print arbitrary exception text or traceback source lines. Numeric
-    # fields and an allowlisted driver message class identify the failing path.
-    fields = []
-    for key in ("code", "errno"):
-        value = getattr(exc, key, None)
-        if type(value) is int:
-            fields.append(f"{key}={value}")
-    sqlstate = getattr(exc, "sqlstate", None)
-    if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
-        fields.append(f"sqlstate={sqlstate}")
+    # Only emit known fixed message tags, bounded exception class names,
+    # numeric fields and pycubrid source function/line locations. Never
+    # output arbitrary error text, file paths, stack source or local values.
     known = {
         "socket communication failed": "socket-communication",
         "connection lost during receive": "connection-lost",
@@ -247,14 +243,46 @@ def safe_error_details(exc):
         "prepared handle belongs to an earlier physical session": "stale-handle",
         "CAS session replaced after parameter binding; retry operation": "session-replaced",
         "malformed response from broker": "malformed-response",
+        "CAS did not answer CHECK_CAS out of transaction and reconnecting failed": "cas-probe-reconnect-failed",
+        "replacement CAS session failed CHECK_CAS": "replacement-cas-probe-failed",
+        "failed to connect to CUBRID broker": "connect-failed",
+        "failed to restore session state after reconnect": "restore-session-failed",
+        "result set lost due to broker reconnect; re-execute the query to continue": "result-lost",
+        "result set lost due to broker reconnect mid-fetch; re-execute the query to continue": "result-lost-mid-fetch",
     }
-    tag = known.get(getattr(exc, "msg", None), "unclassified")
-    fields.append(f"class={tag}")
-    cause = exc.__cause__
-    if isinstance(cause, OSError):
-        fields.append("cause=timeout" if isinstance(cause, TimeoutError) else "cause=os-error")
-        if type(cause.errno) is int:
-            fields.append(f"cause_errno={cause.errno}")
+    driver_modules = {"connection.py", "cursor.py", "_connection_common.py",
+                      "_cursor_common.py", "protocol.py", "packet.py"}
+    fields = []
+    seen = set()
+    for depth in range(5):
+        if exc is None or id(exc) in seen:
+            break
+        seen.add(id(exc))
+        prefix = f"exception{depth}"
+        typename = type(exc).__name__
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", typename):
+            fields.append(f"{prefix}.type={typename}")
+        for key in ("code", "errno"):
+            value = getattr(exc, key, None)
+            if type(value) is int:
+                fields.append(f"{prefix}.{key}={value}")
+        state = getattr(exc, "sqlstate", None)
+        if isinstance(state, str) and re.fullmatch(r"[0-9A-Z]{5}", state):
+            fields.append(f"{prefix}.sqlstate={state}")
+        msg = getattr(exc, "msg", None)
+        tag = known.get(msg, "unclassified") if isinstance(msg, str) else "unclassified"
+        fields.append(f"{prefix}.class={tag}")
+        frames = []
+        for frame, line in traceback.walk_tb(exc.__traceback__):
+            module = frame.f_globals.get("__name__", "")
+            filename = os.path.basename(frame.f_code.co_filename)
+            name = frame.f_code.co_name
+            if (module.startswith("pycubrid.") and filename in driver_modules
+                    and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name)):
+                frames.append(f"{filename}:{name}:{line}")
+        if frames:
+            fields.append(f"{prefix}.driver_frames={','.join(frames[-8:])}")
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
     return " ".join(fields)
 
 
@@ -268,3 +296,4 @@ if __name__ == "__main__":
         print("QUALIFICATION-FAILED", type(exc).__name__, safe_error_details(exc),
               str(exc) if isinstance(exc, QualificationFailure) else "", file=sys.stderr, flush=True)
         sys.exit(1)
+

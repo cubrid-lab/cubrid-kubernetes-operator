@@ -68,6 +68,17 @@ qual_client() {
         printf '\n=== %s ===\n' "$broker"
         timeout --kill-after=5 20 kubectl -n "$NS" exec "$broker" -- cubrid broker status ||
           printf 'BROKER-STATUS-UNAVAILABLE\n'
+        # Print only fixed marker matches/numeric error codes: no raw SQL,
+        # passwords, addresses, exception text or arbitrary CAS log lines.
+        timeout --kill-after=5 20 kubectl -n "$NS" exec "$broker" -- sh -c '
+          for kind in sql_log error_log; do
+            printf "CAS-LOG-MARKERS %s\n" "$kind"
+            for f in /home/cubrid/CUBRID/log/broker/"$kind"/*; do
+              [ -f "$f" ] && [ -r "$f" ] || continue
+              grep -Eio "CHANGE CLIENT|SESSION TIMEOUT|CAS RESTART|CHECK_CAS|COMMUNICATION ERROR|CONNECTION RESET|error[=:][[:space:]]*-?[0-9]+" "$f" | tail -30
+            done
+          done
+        ' || printf 'CAS-LOG-MARKERS-UNAVAILABLE\n'
       done
     } >"$EVIDENCE_DIR/workload-broker-status.log" 2>&1 || true
   fi
@@ -204,9 +215,13 @@ step_qual_evidence_cleanup() {
 step_qual_image_security() (
   local dir="$EVIDENCE_DIR/image-security" scanner=aquasec/trivy:0.77.0 img name binary cid rc rev
   mkdir -p "$dir" "$QUAL_PRIVATE_DIR/trivy-cache"
+  # The hosted runner must be able to remove the scanner cache and read its
+  # evidence. Do not create root-owned directories under QUAL_PRIVATE_DIR.
+  local -a trivy_run=(docker run --rm --user "$(id -u):$(id -g)"
+    --workdir /tmp -e HOME=/tmp -v "$QUAL_PRIVATE_DIR/trivy-cache:/cache")
   docker pull "$scanner"
   docker image inspect --format '{{json .RepoDigests}}' "$scanner" >"$dir/trivy-image-digests.json"
-  docker run --rm "$scanner" --version >"$dir/trivy-version.txt"
+  "${trivy_run[@]}" "$scanner" --cache-dir /cache --version >"$dir/trivy-version.txt"
   (cd "$CANDIDATE_DIR" && make govulncheck)
   for name in manager instance-manager; do
     if [ "$name" = manager ]; then img=$MANAGER_IMAGE; binary=/manager
@@ -227,11 +242,12 @@ step_qual_image_security() (
     "$CANDIDATE_DIR/bin/govulncheck" -mode=binary "$QUAL_PRIVATE_DIR/$name" >"$dir/$name-govulncheck.txt" 2>&1 || rc=$?
     printf '%s\n' "$rc" >"$dir/$name-govulncheck-exit-code"
     [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || fail "binary govulncheck tool error"
-    docker run --rm -v "$dir:/output" -v "$QUAL_PRIVATE_DIR/trivy-cache:/root/.cache/trivy" "$scanner" image --image-src remote --scanners vuln \
+    "${trivy_run[@]}" -v "$dir:/output" "$scanner" --cache-dir /cache image --image-src remote --scanners vuln \
       --format json --output "/output/$name-trivy.json" --exit-code 0 "$img"
-    docker run --rm -v "$QUAL_PRIVATE_DIR/trivy-cache:/root/.cache/trivy" "$scanner" --version >"$dir/$name-trivy-version-and-db.txt"
+    "${trivy_run[@]}" "$scanner" --cache-dir /cache --version >"$dir/$name-trivy-version-and-db.txt"
     jq -e '.Results | type == "array" and length > 0' "$dir/$name-trivy.json" >/dev/null ||
       fail "missing Trivy scan results"
     fact "$name scan" "exact digest, original Trivy JSON and binary govulncheck kept; security disposition pending"
   done
 )
+
