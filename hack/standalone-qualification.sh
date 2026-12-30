@@ -31,7 +31,7 @@ qual_client() {
     {apiVersion:"v1",kind:"Pod",metadata:{name:$name,namespace:$namespace},
       spec:{restartPolicy:"Never",automountServiceAccountToken:false,
       containers:[{name:"client",image:"docker.io/library/python:3.12-slim",
-        env:[{name:"POD_NAMESPACE",value:$namespace},{name:"DBA_PASSWORD",valueFrom:{secretKeyRef:{name:$secret,key:"password"}}}],
+        env:([{name:"POD_NAMESPACE",value:$namespace}] + (if $action == "network" then [] else [{name:"DBA_PASSWORD",valueFrom:{secretKeyRef:{name:$secret,key:"password"}}}] end)),
         command:["sh","-c"],
         args:[(if $action == "network" then "exec python /qual/client.py \"$1\" \"$2\""
           else "pip install --quiet --no-cache-dir pycubrid==1.9.0 && exec python /qual/client.py \"$1\" \"$2\"" end),
@@ -191,7 +191,7 @@ step_qual_evidence_cleanup() {
 # needs review against the prior conditional disposition; do not hide it.
 step_qual_image_security() (
   local dir="$EVIDENCE_DIR/image-security" scanner=aquasec/trivy:0.77.0 img name binary cid rc rev
-  mkdir -p "$dir"
+  mkdir -p "$dir" "$QUAL_PRIVATE_DIR/trivy-cache"
   docker pull "$scanner"
   docker image inspect --format '{{json .RepoDigests}}' "$scanner" >"$dir/trivy-image-digests.json"
   docker run --rm "$scanner" --version >"$dir/trivy-version.txt"
@@ -215,8 +215,9 @@ step_qual_image_security() (
     "$CANDIDATE_DIR/bin/govulncheck" -mode=binary "$QUAL_PRIVATE_DIR/$name" >"$dir/$name-govulncheck.txt" 2>&1 || rc=$?
     printf '%s\n' "$rc" >"$dir/$name-govulncheck-exit-code"
     [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || fail "binary govulncheck tool error"
-    docker run --rm -v "$dir:/output" "$scanner" image --image-src remote --scanners vuln \
+    docker run --rm -v "$dir:/output" -v "$QUAL_PRIVATE_DIR/trivy-cache:/root/.cache/trivy" "$scanner" image --image-src remote --scanners vuln \
       --format json --output "/output/$name-trivy.json" --exit-code 0 "$img"
+    docker run --rm -v "$QUAL_PRIVATE_DIR/trivy-cache:/root/.cache/trivy" "$scanner" --version >"$dir/$name-trivy-version-and-db.txt"
     jq -e '.Results | type == "array" and length > 0' "$dir/$name-trivy.json" >/dev/null ||
       fail "missing Trivy scan results"
     fact "$name scan" "exact digest, original Trivy JSON and binary govulncheck kept; security disposition pending"

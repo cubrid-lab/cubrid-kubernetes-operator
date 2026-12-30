@@ -534,7 +534,11 @@ if [ "$QUALIFICATION" = 1 ]; then
   chmod 700 "$QUAL_PRIVATE_DIR"
   trap 'rm -rf -- "$QUAL_PRIVATE_DIR"' EXIT
   (umask 077; printf 'Dba-%s' "$(openssl rand -hex 24)" >"$QUAL_PRIVATE_DIR/dba"
-    printf '%s\n%s\n%s\n' "$OBJECT_STORE_ACCESS_KEY" "$OBJECT_STORE_SECRET_KEY" "$(cat "$QUAL_PRIVATE_DIR/dba")" >"$QUAL_PRIVATE_DIR/secret-patterns")
+    printf '%s\n%s\n%s\n' "$OBJECT_STORE_ACCESS_KEY" "$OBJECT_STORE_SECRET_KEY" "$(cat "$QUAL_PRIVATE_DIR/dba")" >"$QUAL_PRIVATE_DIR/secret-patterns"
+    for value in "$OBJECT_STORE_ACCESS_KEY" "$OBJECT_STORE_SECRET_KEY" "$(cat "$QUAL_PRIVATE_DIR/dba")"; do
+      printf '%s' "$value" | base64 -w0 >>"$QUAL_PRIVATE_DIR/secret-patterns"
+      printf '\n' >>"$QUAL_PRIVATE_DIR/secret-patterns"
+    done)
   export QUAL_PRIVATE_DIR
 fi
 if [ -n "${GITHUB_ACTIONS:-}" ]; then
@@ -635,6 +639,15 @@ timeout --kill-after=5 55 kubectl -n "$SYSTEM_NS" logs "deployment/$MANAGER" --t
 # Only grep's "nothing found" clears the evidence; a search that failed does not.
 rc=0
 if [ "$QUALIFICATION" = 1 ]; then
+  # The store config is itself a generated secret (an encoded JSON blob).
+  if ! kubectl -n "$STORE_NS" get secret seaweedfs-s3 --ignore-not-found \
+      -o jsonpath='{.data.s3\.json}' >"$QUAL_PRIVATE_DIR/store-config-encoded"; then
+    rm -rf "$EVIDENCE_DIR"; fail "could not collect store config credential pattern"
+  fi
+  if [ -s "$QUAL_PRIVATE_DIR/store-config-encoded" ]; then
+    cat "$QUAL_PRIVATE_DIR/store-config-encoded" >>"$QUAL_PRIVATE_DIR/secret-patterns"
+    printf '\n' >>"$QUAL_PRIVATE_DIR/secret-patterns"
+  fi
   # A failed preparation may have created a token before qual_token ran.
   # If the namespace still exists, enumerate its generated tokens privately.
   # Never upload if the secret search itself failed.
