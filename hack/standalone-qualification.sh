@@ -68,6 +68,17 @@ qual_client() {
         printf '\n=== %s ===\n' "$broker"
         timeout --kill-after=5 20 kubectl -n "$NS" exec "$broker" -- cubrid broker status ||
           printf 'BROKER-STATUS-UNAVAILABLE\n'
+        # Print only fixed marker matches/numeric error codes: no raw SQL,
+        # passwords, addresses, exception text or arbitrary CAS log lines.
+        timeout --kill-after=5 20 kubectl -n "$NS" exec "$broker" -- sh -c '
+          for kind in sql_log error_log; do
+            printf "CAS-LOG-MARKERS %s\n" "$kind"
+            for f in /home/cubrid/CUBRID/log/broker/"$kind"/*; do
+              [ -f "$f" ] && [ -r "$f" ] || continue
+              grep -Eio "CHANGE CLIENT|SESSION TIMEOUT|CAS RESTART|CHECK_CAS|COMMUNICATION ERROR|CONNECTION RESET|error[=:][[:space:]]*-?[0-9]+" "$f" | tail -30
+            done
+          done
+        ' || printf 'CAS-LOG-MARKERS-UNAVAILABLE\n'
       done
     } >"$EVIDENCE_DIR/workload-broker-status.log" 2>&1 || true
   fi
@@ -235,3 +246,4 @@ step_qual_image_security() (
     fact "$name scan" "exact digest, original Trivy JSON and binary govulncheck kept; security disposition pending"
   done
 )
+
