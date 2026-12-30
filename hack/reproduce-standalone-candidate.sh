@@ -19,6 +19,7 @@
 #   OBJECT_STORE_IMAGE      SeaweedFS image for the throwaway store (required)
 #   EVIDENCE_DIR            new directory for the report and logs (required)
 #   TIME_BUDGET             seconds for all steps together (default 3600)
+#   QUALIFICATION           1: #126 opt-in candidate evidence (not the #127 reproduction)
 #
 # Under GitHub Actions it sets the step output `evidence=cleared` once the
 # evidence is complete and was searched for the store credentials; only then
@@ -468,17 +469,22 @@ step_11_teardown() {
   show kubectl delete namespace "$NS" --wait=true --timeout=5m
 }
 
-STEPS=(
-  step_1_preflight step_2_source step_3_install
-)
-if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
-  STEPS+=(step_installed_smoke)
+QUALIFICATION=${QUALIFICATION:-0}
+case "$QUALIFICATION" in 0|1) ;; *) fail 'QUALIFICATION must be 0 or 1';; esac
+STEPS=(step_1_preflight step_2_source step_3_install)
+if [ "$QUALIFICATION" = 1 ]; then
+  # shellcheck source=hack/standalone-qualification.sh
+  source "$ROOT/hack/standalone-qualification.sh"
+  STEPS+=(step_4_namespace_and_store step_qual_prepare step_qual_workload
+    step_qual_auth_network step_qual_backup_restore step_qual_evidence_cleanup step_qual_image_security)
+else
+  if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
+    STEPS+=(step_installed_smoke)
+  fi
+  STEPS+=(step_4_namespace_and_store
+    step_5_create_cluster step_6_sql step_7_broker_check step_8_replace_pod
+    step_9_backup step_10_restore step_11_teardown)
 fi
-STEPS+=(
-  step_4_namespace_and_store
-  step_5_create_cluster step_6_sql step_7_broker_check step_8_replace_pod
-  step_9_backup step_10_restore step_11_teardown
-)
 
 for name in CANDIDATE_DIR CANDIDATE_SHA MANAGER_IMAGE INSTANCE_MANAGER_IMAGE \
   INSTALLER_SHA256 OBJECT_STORE_IMAGE EVIDENCE_DIR; do
@@ -520,7 +526,17 @@ TIME_BUDGET=${TIME_BUDGET:-3600}
 }
 OBJECT_STORE_ACCESS_KEY=ak$(openssl rand -hex 16)
 OBJECT_STORE_SECRET_KEY=sk$(openssl rand -hex 32)
-export CANDIDATE_DIR EVIDENCE_DIR OBJECT_STORE_ACCESS_KEY OBJECT_STORE_SECRET_KEY
+export CANDIDATE_DIR EVIDENCE_DIR OBJECT_STORE_ACCESS_KEY OBJECT_STORE_SECRET_KEY QUALIFICATION
+if [ "$QUALIFICATION" = 1 ]; then
+  # This path is never in the uploaded directory. Step output stays private
+  # until the raw evidence has been searched for all known credentials.
+  QUAL_PRIVATE_DIR=$(mktemp -d)
+  chmod 700 "$QUAL_PRIVATE_DIR"
+  trap 'rm -rf -- "$QUAL_PRIVATE_DIR"' EXIT
+  (umask 077; printf 'Dba-%s' "$(openssl rand -hex 24)" >"$QUAL_PRIVATE_DIR/dba"
+    printf '%s\n%s\n%s\n' "$OBJECT_STORE_ACCESS_KEY" "$OBJECT_STORE_SECRET_KEY" "$(cat "$QUAL_PRIVATE_DIR/dba")" >"$QUAL_PRIVATE_DIR/secret-patterns")
+  export QUAL_PRIVATE_DIR
+fi
 if [ -n "${GITHUB_ACTIONS:-}" ]; then
   echo "::add-mask::$OBJECT_STORE_ACCESS_KEY"
   echo "::add-mask::$OBJECT_STORE_SECRET_KEY"
@@ -541,8 +557,13 @@ for step in "${STEPS[@]}"; do
   left=$((TIME_BUDGET - SECONDS))
   [ "$left" -gt 0 ] || left=1
   set +e
-  timeout --kill-after=15 "$left" bash "$SELF" --step "$step" 2>&1 | tee "$EVIDENCE_DIR/$step.log"
-  status=("${PIPESTATUS[@]}")
+  if [ "$QUALIFICATION" = 1 ]; then
+    timeout --kill-after=15 "$left" bash "$SELF" --step "$step" >"$EVIDENCE_DIR/$step.log" 2>&1
+    status=("$?" 0)
+  else
+    timeout --kill-after=15 "$left" bash "$SELF" --step "$step" 2>&1 | tee "$EVIDENCE_DIR/$step.log"
+    status=("${PIPESTATUS[@]}")
+  fi
   set -e
   rc=${status[0]}
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
@@ -579,7 +600,13 @@ fi
 timeout --kill-after=5 55 kubectl -n "$SYSTEM_NS" logs "deployment/$MANAGER" --tail=-1 >"$EVIDENCE_DIR/manager.log" 2>&1 || true
 
 {
-  echo "# Automated reproduction of the standalone candidate: $verdict"
+  if [ "$QUALIFICATION" = 1 ]; then
+    echo "# Candidate qualification evidence (#126): $verdict"
+    echo "This run supplements #127 and is not an independent reproduction or a release verdict."
+    echo "Coverage: protected 60-minute SQL workload, both Brokers, token and network controls, exact-data fresh restore and exact-image scans. Interrupted upload/restore and occupied/tampered restore are separate outstanding controls; this report is not their evidence."
+  else
+    echo "# Automated reproduction of the standalone candidate: $verdict"
+  fi
   echo
   echo "This run used \`hack/reproduce-standalone-candidate.sh\` on a throwaway Kind cluster."
   echo "It is evidence for a maintainer to review, not a release approval, and no person"
@@ -607,11 +634,43 @@ timeout --kill-after=5 55 kubectl -n "$SYSTEM_NS" logs "deployment/$MANAGER" --t
 # The generated store credentials must not appear in anything that is kept.
 # Only grep's "nothing found" clears the evidence; a search that failed does not.
 rc=0
-grep -rqF -e "$OBJECT_STORE_ACCESS_KEY" -e "$OBJECT_STORE_SECRET_KEY" "$EVIDENCE_DIR" || rc=$?
+if [ "$QUALIFICATION" = 1 ]; then
+  # A failed preparation may have created a token before qual_token ran.
+  # If the namespace still exists, enumerate its generated tokens privately.
+  # Never upload if the secret search itself failed.
+  if ! kubectl get namespace "$NS" --ignore-not-found -o name >"$QUAL_PRIVATE_DIR/namespace"; then
+    rm -rf "$EVIDENCE_DIR"
+    fail "could not collect credential patterns"
+  fi
+  if [ -s "$QUAL_PRIVATE_DIR/namespace" ]; then
+    kubectl -n "$NS" get secrets -o json >"$QUAL_PRIVATE_DIR/secrets.json" || {
+      rm -rf "$EVIDENCE_DIR"; fail "could not collect credential patterns";
+    }
+    jq -er '.items[] | select(.metadata.name|endswith("-im-token")) | .data|to_entries[]|.value | select(length>0)' \
+      "$QUAL_PRIVATE_DIR/secrets.json" >"$QUAL_PRIVATE_DIR/encoded-tokens" || {
+      # jq -e exits nonzero when there are no tokens, which is fine only if
+      # the parsed list contains no matching secret.
+      jq -e '[.items[] | select(.metadata.name|endswith("-im-token"))] | length == 0' \
+         "$QUAL_PRIVATE_DIR/secrets.json" >/dev/null || { rm -rf "$EVIDENCE_DIR"; fail "token collection failed"; }
+    }
+    while IFS= read -r token; do
+      [ -n "$token" ] || continue
+      printf '%s\n' "$token" >>"$QUAL_PRIVATE_DIR/secret-patterns"
+      printf '%s' "$token" | base64 --decode >>"$QUAL_PRIVATE_DIR/secret-patterns" || { rm -rf "$EVIDENCE_DIR"; fail "token decode failed"; }
+      printf '\n' >>"$QUAL_PRIVATE_DIR/secret-patterns"
+    done <"$QUAL_PRIVATE_DIR/encoded-tokens"
+  fi
+  grep -rqF -f "$QUAL_PRIVATE_DIR/secret-patterns" "$EVIDENCE_DIR" || rc=$?
+else
+  grep -rqF -e "$OBJECT_STORE_ACCESS_KEY" -e "$OBJECT_STORE_SECRET_KEY" "$EVIDENCE_DIR" || rc=$?
+fi
 if [ "$rc" -ne 1 ]; then
   rm -rf "$EVIDENCE_DIR"
-  echo "FAIL: the evidence held an object-store credential or could not be searched, and was deleted" >&2
+  echo "FAIL: evidence contained a generated credential or could not be searched, and was deleted" >&2
   exit 1
+fi
+if [ "$QUALIFICATION" = 1 ]; then
+  (cd "$EVIDENCE_DIR" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum) >"$EVIDENCE_DIR/SHA256SUMS"
 fi
 if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "evidence=cleared" >>"$GITHUB_OUTPUT"; fi
 

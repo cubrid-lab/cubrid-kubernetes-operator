@@ -11,10 +11,17 @@ name: Standalone Reproduction
 # runs it only when it changes the procedure's own files.
 on:
   workflow_dispatch:
+    inputs:
+      qualification:
+        description: 'Run bounded #126 qualification evidence (not publication)'
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/standalone-reproduction.yml
       - hack/reproduce-standalone-candidate.sh
+      - hack/standalone-qualification.sh
+      - hack/standalone-qualification-client.py
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -26,7 +33,7 @@ jobs:
   reproduce:
     name: Reproduce the standalone candidate
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
     env:
@@ -44,6 +51,24 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+
+      - name: Select qualification scope
+        id: scope
+        env:
+          MANUAL_QUALIFICATION: ${{ inputs.qualification || false }}
+        run: |
+          qualification=0
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$MANUAL_QUALIFICATION" = true ]; then
+            qualification=1
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            if grep -Eq '^hack/standalone-qualification(-client\.py|\.sh)$' <<<"$changed"; then
+              qualification=1
+            fi
+          fi
+          echo "qualification=$qualification" >> "$GITHUB_OUTPUT"
+          echo "Selected qualification=$qualification"
 
       - name: Clone the candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,9 +98,11 @@ jobs:
       # which leaves time to write the report of a run that hangs.
       - name: Run the reproduction
         id: reproduction
-        timeout-minutes: 70
+        timeout-minutes: 135
         env:
           CANDIDATE_DIR: ${{ github.workspace }}/candidate
+          QUALIFICATION: ${{ steps.scope.outputs.qualification }}
+          TIME_BUDGET: ${{ steps.scope.outputs.qualification == '1' && '7500' || '3600' }}
         run: hack/reproduce-standalone-candidate.sh
 
       # Only evidence that this attempt's script completed and searched for
