@@ -540,7 +540,10 @@ if [ "$QUALIFICATION" != 0 ]; then
   QUAL_PRIVATE_DIR=$(mktemp -d)
   chmod 700 "$QUAL_PRIVATE_DIR"
   trap 'rm -rf -- "$QUAL_PRIVATE_DIR"' EXIT
-  (umask 077; printf 'Dba-%s' "$(openssl rand -hex 24)" >"$QUAL_PRIVATE_DIR/dba"
+  # The frozen candidate permits at most 31 bytes for the DBA password.
+  # 4 ASCII prefix bytes + 26 random hex characters = 30 bytes (104 random bits).
+  (umask 077; printf 'Dba-%s' "$(openssl rand -hex 13)" >"$QUAL_PRIVATE_DIR/dba"
+    [ "$(wc -c <"$QUAL_PRIVATE_DIR/dba")" -eq 30 ] || fail "invalid generated qualification DBA password length"
     printf '%s\n%s\n%s\n' "$OBJECT_STORE_ACCESS_KEY" "$OBJECT_STORE_SECRET_KEY" "$(cat "$QUAL_PRIVATE_DIR/dba")" >"$QUAL_PRIVATE_DIR/secret-patterns"
     for value in "$OBJECT_STORE_ACCESS_KEY" "$OBJECT_STORE_SECRET_KEY" "$(cat "$QUAL_PRIVATE_DIR/dba")"; do
       printf '%s' "$value" | base64 -w0 >>"$QUAL_PRIVATE_DIR/secret-patterns"
