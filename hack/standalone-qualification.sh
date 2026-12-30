@@ -59,6 +59,18 @@ qual_client() {
   done
   kubectl -n "$NS" logs "$name" >"$EVIDENCE_DIR/$name.log" 2>&1
   fact "$name imageID" "$(jsonpath "pod/$name" '{.status.containerStatuses[0].imageID}')"
+  if [ "$action" = workload ] && [ "$phase" != Succeeded ]; then
+    # Preserve bounded broker status for a failed client without logging
+    # arbitrary SQL, driver exception strings, or credential values.
+    {
+      kubectl -n "$NS" get pods -o wide
+      for broker in $(kubectl -n "$NS" get pods -o name | grep "^pod/$CLUSTER-broker-" || true); do
+        printf '\n=== %s ===\n' "$broker"
+        timeout --kill-after=5 20 kubectl -n "$NS" exec "$broker" -- cubrid broker status ||
+          printf 'BROKER-STATUS-UNAVAILABLE\n'
+      done
+    } >"$EVIDENCE_DIR/workload-broker-status.log" 2>&1 || true
+  fi
   expect "$name phase" Succeeded "$phase"
   case "$action" in
     workload)
