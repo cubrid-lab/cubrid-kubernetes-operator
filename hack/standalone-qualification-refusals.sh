@@ -134,15 +134,34 @@ neg_failed_restore() {
   expect_image_digest "$name image" "$INSTANCE_MANAGER_IMAGE" \
     "$(jsonpath "pod/$name-0" '{.status.containerStatuses[?(@.name=="cubrid")].imageID}')"
   qual_token "$name"
+  # Inspect Linux procfs with builtins; the candidate may not provide pgrep.
+  # Do not treat a tool failure or inaccessible table as an absent engine.
   kubectl -n "$NS" exec "$name-0" -c cubrid -- sh -ec '
-    command -v pgrep >/dev/null
-    for process in cub_master cub_server; do
-      rc=0
-      pgrep -x "$process" || rc=$?
-      test "$rc" -eq 1
+    [ -r "/proc/$$/comm" ] &&
+      IFS= read -r self <"/proc/$$/comm" && [ -n "$self" ] ||
+      { echo "ENGINE-AUDIT: procfs unavailable" >&2; exit 1; }
+    count=0
+    for path in /proc/[0-9]*; do
+      [ -d "$path" ] || continue
+      if IFS= read -r process <"$path/comm"; then
+        count=$((count+1))
+        case "$process" in
+          cub_master|cub_server) echo "ENGINE-AUDIT: CUBRID process observed" >&2; exit 1;;
+        esac
+      elif [ -d "$path" ]; then
+        echo "ENGINE-AUDIT: process name unreadable" >&2
+        exit 1
+      fi
     done
-    test ! -s "$CUBRID_DATABASES/databases.txt"
-    test ! -e "$CUBRID_DATABASES/appdb"
+    [ "$count" -gt 0 ] || { echo "ENGINE-AUDIT: no readable process names" >&2; exit 1; }
+    echo "ENGINE-AUDIT: process names checked=$count; no cub_master or cub_server"
+    [ -n "${CUBRID_DATABASES:-}" ] && [ -d "$CUBRID_DATABASES" ] &&
+      [ -r "$CUBRID_DATABASES" ] && [ -x "$CUBRID_DATABASES" ] ||
+      { echo "ENGINE-AUDIT: database root unavailable" >&2; exit 1; }
+    test ! -L "$CUBRID_DATABASES/databases.txt" && test ! -s "$CUBRID_DATABASES/databases.txt" ||
+      { echo "ENGINE-AUDIT: database registry nonempty or symlink" >&2; exit 1; }
+    test ! -e "$CUBRID_DATABASES/appdb" && test ! -L "$CUBRID_DATABASES/appdb" ||
+      { echo "ENGINE-AUDIT: database target exists" >&2; exit 1; }
     echo "ENGINE-UNSTARTED; no registered database"
   ' >"$EVIDENCE_DIR/$name-engine.log" 2>&1
   kubectl -n "$NS" exec "$name-0" -c cubrid -- sh -ec "$NEG_STAGING_AUDIT" sh /var/lib/cubrid/restore-staging \

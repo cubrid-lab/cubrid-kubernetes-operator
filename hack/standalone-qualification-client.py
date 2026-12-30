@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -69,26 +70,39 @@ def auth(cluster, pw):
         print(f"auth {cluster} {role} correct accepted", flush=True)
 
 
-def check_rows(conn, n, tail=False):
-    cur = conn.cursor()
-    cur.execute("SELECT COUNT(*), MAX(id) FROM qualification_ledger")
-    count, maximum = cur.fetchone()
-    require(count == n and maximum == n, "ledger count or max is incorrect")
-    cur.execute(
-        "SELECT id, marker FROM qualification_ledger"
-        + (f" WHERE id > {max(0, n-20)}" if tail else "")
-        + " ORDER BY id"
-    )
-    rows = [tuple(row) for row in cur.fetchall()]
-    want = expected(n)[-20:] if tail else expected(n)
-    require(rows == want, "ledger content differs")
-    conn.commit()
-    return rows
+def check_rows(conn, n, tail=False, role="unspecified"):
+    phase = "cursor"
+    try:
+        # Explicitly release each read cursor instead of depending on
+        # destructor/deferred-close behavior of the pinned driver.
+        with conn.cursor() as cur:
+            phase = "count"
+            cur.execute("SELECT COUNT(*), MAX(id) FROM qualification_ledger")
+            count, maximum = cur.fetchone()
+            require(count == n and maximum == n, "ledger count or max is incorrect")
+            phase = "rows"
+            cur.execute(
+                "SELECT id, marker FROM qualification_ledger"
+                + (f" WHERE id > {max(0, n-20)}" if tail else "")
+                + " ORDER BY id"
+            )
+            rows = [tuple(row) for row in cur.fetchall()]
+            want = expected(n)[-20:] if tail else expected(n)
+            require(rows == want, "ledger content differs")
+            phase = "cursor-close"
+        phase = "commit-read"
+        conn.commit()
+        return rows
+    except Exception:
+        print(f"READ-FAILED role={role} acknowledged={n} phase={phase}", flush=True)
+        raise
 
 
 def workload(cluster, pw):
     auth(cluster, pw)
     rw, ro = connect(cluster, "rw", pw), connect(cluster, "ro", pw)
+    phase = "create"
+    i = 0
     try:
         cur = rw.cursor()
         cur.execute("CREATE TABLE qualification_ledger (id INT PRIMARY KEY, marker VARCHAR(64))")
@@ -97,18 +111,27 @@ def workload(cluster, pw):
         for i in range(1, N + 1):
             due = start + i
             time.sleep(max(0, due - time.monotonic()))
+            phase = "insert"
             cur.execute(f"INSERT INTO qualification_ledger VALUES ({i}, '{marker(i)}')")
+            phase = "commit-write"
             rw.commit()  # never retry an ambiguous commit
             print(f"ack {i} {marker(i)} {time.monotonic()-start:.3f}", flush=True)
             if i % 30 == 0:
-                check_rows(rw, i, True)
-                check_rows(ro, i, True)
+                phase = "periodic-rw"
+                check_rows(rw, i, True, role="rw")
+                phase = "periodic-ro"
+                check_rows(ro, i, True, role="ro")
                 print(f"periodic exact read rw+ro {i}", flush=True)
         elapsed = time.monotonic() - start
         require(elapsed >= 3600, "workload ran less than 60 minutes")
-        rows = check_rows(rw, N)
-        require(check_rows(ro, N) == rows, "source brokers disagree")
+        phase = "final-rw"
+        rows = check_rows(rw, N, role="rw")
+        phase = "final-ro"
+        require(check_rows(ro, N, role="ro") == rows, "source brokers disagree")
         print(f"WORKLOAD-OK acknowledged={N} elapsed={elapsed:.3f} digest={digest(rows)}", flush=True)
+    except Exception:
+        print(f"WORKLOAD-FAILED iteration={i} phase={phase}", flush=True)
+        raise
     finally:
         ro.close()
         rw.close()
@@ -118,8 +141,8 @@ def verify(cluster, pw, write):
     auth(cluster, pw)
     rw, ro = connect(cluster, "rw", pw), connect(cluster, "ro", pw)
     try:
-        rows = check_rows(rw, N)
-        require(check_rows(ro, N) == rows, "broker digest differs")
+        rows = check_rows(rw, N, role="rw")
+        require(check_rows(ro, N, role="ro") == rows, "broker digest differs")
         print(f"VERIFY-OK {cluster} rows={N} digest={digest(rows)}", flush=True)
         if write:
             cur = rw.cursor()
@@ -206,6 +229,35 @@ def main():
             raise QualificationFailure("unknown qualification action")
 
 
+def safe_error_details(exc):
+    # Never print arbitrary exception text or traceback source lines. Numeric
+    # fields and an allowlisted driver message class identify the failing path.
+    fields = []
+    for key in ("code", "errno"):
+        value = getattr(exc, key, None)
+        if type(value) is int:
+            fields.append(f"{key}={value}")
+    sqlstate = getattr(exc, "sqlstate", None)
+    if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+        fields.append(f"sqlstate={sqlstate}")
+    known = {
+        "socket communication failed": "socket-communication",
+        "connection lost during receive": "connection-lost",
+        "prepared physical session changed during request": "session-changed",
+        "prepared handle belongs to an earlier physical session": "stale-handle",
+        "CAS session replaced after parameter binding; retry operation": "session-replaced",
+        "malformed response from broker": "malformed-response",
+    }
+    tag = known.get(getattr(exc, "msg", None), "unclassified")
+    fields.append(f"class={tag}")
+    cause = exc.__cause__
+    if isinstance(cause, OSError):
+        fields.append("cause=timeout" if isinstance(cause, TimeoutError) else "cause=os-error")
+        if type(cause.errno) is int:
+            fields.append(f"cause_errno={cause.errno}")
+    return " ".join(fields)
+
+
 if __name__ == "__main__":
     try:
         main()
@@ -213,6 +265,6 @@ if __name__ == "__main__":
         # Deliberately do not print exception strings from drivers/HTTP: a URL
         # or credential can otherwise appear in logs. Assertion messages above
         # are our own fixed strings and never interpolate a credential.
-        print("QUALIFICATION-FAILED", type(exc).__name__, getattr(exc, "errno", ""),
+        print("QUALIFICATION-FAILED", type(exc).__name__, safe_error_details(exc),
               str(exc) if isinstance(exc, QualificationFailure) else "", file=sys.stderr, flush=True)
         sys.exit(1)
