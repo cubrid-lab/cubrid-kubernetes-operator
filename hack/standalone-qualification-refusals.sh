@@ -35,6 +35,7 @@ step_neg_prepare() {
   grep -q '^FIXTURE-OK source rows=12000 digest=' "$EVIDENCE_DIR/qualification-seed-source.log" || fail "seed evidence missing"
   jsonpath "pod/$CLUSTER-0" '{.metadata.uid}' >"$EVIDENCE_DIR/refusal-source-uid"
   jsonpath "pvc/data-$CLUSTER-0" '{.metadata.uid}' >"$EVIDENCE_DIR/refusal-pvc-uid"
+  jsonpath "pod/$CLUSTER-0" '{.status.containerStatuses[?(@.name=="cubrid")].restartCount}' >"$EVIDENCE_DIR/refusal-source-restarts"
 }
 
 neg_backup() {
@@ -71,6 +72,9 @@ step_neg_backup() {
   grep -q '^CUT_UPLOAD bytes=3145728$' "$EVIDENCE_DIR/upload-proxy.log" ||
     fail "backup failed without observed upload cut"
   store_shell "fs.tree /buckets/$BUCKET" >"$EVIDENCE_DIR/refusal-object-tree.log"
+  grep -q 'qualification-positive' "$EVIDENCE_DIR/refusal-object-tree.log" &&
+    grep -q 'manifest.json' "$EVIDENCE_DIR/refusal-object-tree.log" ||
+    fail "object-store listing lacks positive backup control"
   if grep -q 'qualification-interrupted' "$EVIDENCE_DIR/refusal-object-tree.log"; then
     fail "the interrupted attempt left a prefix in the object store"
   fi
@@ -125,7 +129,7 @@ neg_failed_restore() {
   else
     [ "$(grep -c '^TAMPER_DOWNLOAD byte=0$' "$EVIDENCE_DIR/$mode-proxy.log")" -ge 3 ] || fail "tamper was not observed across retries"
   fi
-  fact "$mode refusal" "observed actual damaged transfer, Failed, Ready false, engine unstarted, no registered database or staging files"
+  fact "$mode refusal" "observed actual damaged transfer, Failed, Ready false, terminal engine unstarted and no registered database or staging files"
 }
 
 step_neg_restore() {
@@ -163,6 +167,7 @@ step_neg_occupied_rebuild() (
   done
   kubectl -n "$NS" annotate cubridcluster "$CLUSTER" database.cubrid.io/rebuild-member-
   qual_client read "$CLUSTER"
+  expect "source member restart count" "$(cat "$EVIDENCE_DIR/refusal-source-restarts")" "$(jsonpath "pod/$CLUSTER-0" '{.status.containerStatuses[?(@.name=="cubrid")].restartCount}')"
   expect "source fixture unchanged through failed backup/restores/rebuild request" \
     "$(sed -n 's/^FIXTURE-OK .*digest=//p' "$EVIDENCE_DIR/qualification-seed-source.log")" \
     "$(sed -n 's/^FIXTURE-OK .*digest=//p' "$EVIDENCE_DIR/qualification-read-source.log")"
