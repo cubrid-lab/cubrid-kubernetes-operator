@@ -2,6 +2,29 @@
 # Sourced for the bounded refusal-only #126 attempt. No 60-minute repeat.
 NEG_CLIENT=standalone-qualification-refusals.py
 
+# The immutable candidate image has no find(1). Use only its POSIX shell
+# builtins, including hidden entries. Do not follow symlinks or treat an
+# unreadable/missing directory as empty.
+NEG_STAGING_AUDIT='
+audit_staging() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] && [ -x "$1" ] ||
+    { printf "STAGING-UNREADABLE: %s\n" "$1" >&2; return 1; }
+  for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    if [ -L "$entry" ]; then
+      printf "STAGING-SYMLINK: %s\n" "$entry" >&2
+      return 1
+    elif [ -d "$entry" ]; then
+      audit_staging "$entry" || return 1
+    elif [ -e "$entry" ]; then
+      printf "STAGING-RESIDUE: %s\n" "$entry" >&2
+      return 1
+    fi
+  done
+}
+audit_staging "$1" || exit 1
+printf "STAGING-EMPTY: %s\n" "$1"
+'
+
 neg_proxy() {
   local mode=$1 name="cut-$1"
   jq -cn --arg name "$name" --arg mode "$mode" --arg ns "$STORE_NS" '
@@ -78,9 +101,10 @@ step_neg_backup() {
   if grep -q 'qualification-interrupted' "$EVIDENCE_DIR/refusal-object-tree.log"; then
     fail "the interrupted attempt left a prefix in the object store"
   fi
-  kubectl -n "$NS" exec "$CLUSTER-0" -c cubrid -- find /var/lib/cubrid/backup-staging -type f \
-    >"$EVIDENCE_DIR/refusal-backup-staging.log"
-  [ ! -s "$EVIDENCE_DIR/refusal-backup-staging.log" ] || fail "backup staging left files"
+  kubectl -n "$NS" exec "$CLUSTER-0" -c cubrid -- sh -ec "$NEG_STAGING_AUDIT" sh /var/lib/cubrid/backup-staging \
+    >"$EVIDENCE_DIR/refusal-backup-staging.log" 2>&1
+  grep -Fxq "STAGING-EMPTY: /var/lib/cubrid/backup-staging" "$EVIDENCE_DIR/refusal-backup-staging.log" ||
+    fail "backup staging emptiness not proven"
   fact "Interrupted upload" "observed 3 MiB cut, Failed, no artifact or failed prefix, no staged files"
 }
 
@@ -119,10 +143,12 @@ neg_failed_restore() {
     done
     test ! -s "$CUBRID_DATABASES/databases.txt"
     test ! -e "$CUBRID_DATABASES/appdb"
-    staged=$(find /var/lib/cubrid/restore-staging -type f -print -quit)
-    test -z "$staged"
-    echo "ENGINE-UNSTARTED; no registered database or staging files"
+    echo "ENGINE-UNSTARTED; no registered database"
   ' >"$EVIDENCE_DIR/$name-engine.log" 2>&1
+  kubectl -n "$NS" exec "$name-0" -c cubrid -- sh -ec "$NEG_STAGING_AUDIT" sh /var/lib/cubrid/restore-staging \
+    >>"$EVIDENCE_DIR/$name-engine.log" 2>&1
+  grep -Fxq "STAGING-EMPTY: /var/lib/cubrid/restore-staging" "$EVIDENCE_DIR/$name-engine.log" ||
+    fail "restore staging emptiness not proven"
   kubectl -n "$STORE_NS" logs "cut-$mode" >"$EVIDENCE_DIR/$mode-proxy.log"
   if [ "$mode" = download ]; then
     [ "$(grep -c '^CUT_DOWNLOAD bytes=3145728$' "$EVIDENCE_DIR/$mode-proxy.log")" -ge 3 ] || fail "download cuts were not observed across retries"
