@@ -62,8 +62,11 @@ step_neg_backup() {
   size=$(jsonpath cubridbackup/positive '{.status.artifact.sizeBytes}')
   [ "$size" -gt 3145728 ] || fail "positive backup too small to prove 3 MiB cut"
   neg_backup interrupted qualification-interrupted Failed
-  jq -e '.status.artifact == null' "$EVIDENCE_DIR/interrupted-status.json" >/dev/null ||
-    fail "interrupted backup recorded an artifact"
+  jq -e '.status.artifact == null and any(.status.conditions[];
+       .type=="Ready" and .status=="False" and .reason=="BackupFailed" and
+       ((.message // "") | startswith("upload failed:") and contains("qualification-interrupted/") and test("EOF|reset|connection|broken pipe|deadline|timeout";"i")))' \
+    "$EVIDENCE_DIR/interrupted-status.json" >/dev/null ||
+    fail "interrupted backup did not record an upload-transport failure with no artifact"
   kubectl -n "$STORE_NS" logs cut-upload >"$EVIDENCE_DIR/upload-proxy.log"
   grep -q '^CUT_UPLOAD bytes=3145728$' "$EVIDENCE_DIR/upload-proxy.log" ||
     fail "backup failed without observed upload cut"
@@ -91,8 +94,15 @@ neg_failed_restore() {
   done
   kubectl -n "$NS" get cubridcluster "$name" -o json >"$EVIDENCE_DIR/$name-status.json"
   expect "$name bootstrap" Failed "$phase"
-  jq -e 'any(.status.conditions[]; .type=="Ready" and .status=="False" and .reason=="BootstrapRecoveryFailed")' \
-    "$EVIDENCE_DIR/$name-status.json" >/dev/null || fail "failed restore did not keep Ready false"
+  jq -e --arg mode "$mode" '
+    any(.status.conditions[]; .type=="Ready" and .status=="False" and .reason=="BootstrapRecoveryFailed") and
+    any(.status.conditions[];
+      .type=="BootstrapReady" and .status=="False" and .reason=="RestoreFailed" and
+      ((.message // "") | contains("artifact verification failed:") and contains("giving up after 3 attempts")
+        and (if $mode=="download" then (contains("backup/") and test("EOF|size [0-9]+ does not match manifest|connection reset|closed|short.read";"i"))
+             else (contains("backup/") and contains("checksum mismatch")) end)))
+    ' "$EVIDENCE_DIR/$name-status.json" >/dev/null ||
+    fail "restore not explicitly refused for the injected transfer/verification failure"
   expect_image_digest "$name image" "$INSTANCE_MANAGER_IMAGE" \
     "$(jsonpath "pod/$name-0" '{.status.containerStatuses[?(@.name=="cubrid")].imageID}')"
   qual_token "$name"
@@ -111,9 +121,9 @@ neg_failed_restore() {
   ' >"$EVIDENCE_DIR/$name-engine.log" 2>&1
   kubectl -n "$STORE_NS" logs "cut-$mode" >"$EVIDENCE_DIR/$mode-proxy.log"
   if [ "$mode" = download ]; then
-    grep -q '^CUT_DOWNLOAD bytes=3145728$' "$EVIDENCE_DIR/$mode-proxy.log" || fail "download cut was not observed"
+    [ "$(grep -c '^CUT_DOWNLOAD bytes=3145728$' "$EVIDENCE_DIR/$mode-proxy.log")" -ge 3 ] || fail "download cuts were not observed across retries"
   else
-    grep -q '^TAMPER_DOWNLOAD byte=0$' "$EVIDENCE_DIR/$mode-proxy.log" || fail "tamper was not observed"
+    [ "$(grep -c '^TAMPER_DOWNLOAD byte=0$' "$EVIDENCE_DIR/$mode-proxy.log")" -ge 3 ] || fail "tamper was not observed across retries"
   fi
   fact "$mode refusal" "observed actual damaged transfer, Failed, Ready false, engine unstarted, no registered database or staging files"
 }
