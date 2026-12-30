@@ -183,7 +183,7 @@ step_neg_restore() {
 }
 
 step_neg_occupied_rebuild() (
-  local uri before after pf
+  local uri before after pf request applied request_epoch original_uid original_gen applied_rv baseline observed rv nudge witness=0 nudged=0 i
   uri=$(cat "$EVIDENCE_DIR/refusal-manifest-uri")
   kubectl -n "$NS" port-forward --address 127.0.0.1 "pod/$CLUSTER-0" 19090:9090 \
     >"$EVIDENCE_DIR/occupied-port-forward.log" 2>&1 &
@@ -198,34 +198,96 @@ step_neg_occupied_rebuild() (
     >"$EVIDENCE_DIR/occupied-restore.log" 2>&1
   grep -q '^OCCUPIED-TARGET-REFUSED$' "$EVIDENCE_DIR/occupied-restore.log" || fail "occupied restore control missing"
   before=$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o json)
-  jq -e '(.status.memberRebuildOffers // [] | length == 0) and .status.memberRebuild == null and .status.writeQuarantine == null' \
+  jq -e '(.status.memberRebuildOffers // [] | length == 0) and .status.memberRebuild == null and .status.writeQuarantine == null
+    and (.metadata.annotations["database.cubrid.io/rebuild-member"] == null)
+    and (.metadata.annotations["qualification.cubrid.io/reconcile-witness"] == null)' \
     <<<"$before" >/dev/null
-  kubectl -n "$NS" annotate cubridcluster "$CLUSTER" "database.cubrid.io/rebuild-member=$CLUSTER-0:no-standalone-offer" --overwrite
+  original_uid=$(jq -er '.metadata.uid | select(length > 0)' <<<"$before")
+  original_gen=$(jq -er '.metadata.generation | numbers' <<<"$before")
+  request="$CLUSTER-0:no-standalone-offer"
+  applied=$(kubectl -n "$NS" annotate cubridcluster "$CLUSTER" "database.cubrid.io/rebuild-member=$request" --overwrite -o json)
+  # Capture the clock after the API acknowledged the annotation.
+  request_epoch=$(date -u +%s)
+  applied_rv=$(jq -er '.metadata.resourceVersion | select(length > 0)' <<<"$applied")
+  baseline=$(jq -er --arg member "$CLUSTER-0" '[.status.instances[] | select(.name == $member)] |
+    select(length == 1) | .[0].lastObservedTime | fromdateiso8601' <<<"$applied")
+  jq -e --arg request "$request" --arg uid "$original_uid" --argjson gen "$original_gen" \
+    '.metadata.uid == $uid and .metadata.generation == $gen
+     and .metadata.annotations["database.cubrid.io/rebuild-member"] == $request' <<<"$applied" >/dev/null
+  jq -n --arg request "$request" --arg uid "$original_uid" --arg rv "$applied_rv" \
+    --argjson generation "$original_gen" --argjson start "$request_epoch" --argjson baseline "$baseline" \
+    '{request:$request,uid:$uid,generation:$generation,appliedResourceVersion:$rv,requestEpoch:$start,
+      baselineMemberObservedEpoch:$baseline}' >"$EVIDENCE_DIR/rebuild-request.json"
   for i in $(seq 1 12); do
+    # The frozen controller may suppress status-only timestamp changes for
+    # 30s. A harmless annotation change queues this same source again after
+    # the hold window, without changing its spec/status or rebuild request.
+    if [ "$i" -eq 8 ] && [ "$witness" -eq 0 ]; then
+      nudge=$(kubectl -n "$NS" annotate cubridcluster "$CLUSTER" "qualification.cubrid.io/reconcile-witness=$request_epoch" --overwrite -o json)
+      jq -e --arg request "$request" --arg uid "$original_uid" --argjson gen "$original_gen" --arg marker "$request_epoch" \
+        'select(.metadata.uid == $uid and .metadata.generation == $gen
+          and .metadata.annotations["database.cubrid.io/rebuild-member"] == $request
+          and .metadata.annotations["qualification.cubrid.io/reconcile-witness"] == $marker) |
+         {at:now,uid:.metadata.uid,generation:.metadata.generation,resourceVersion:.metadata.resourceVersion,
+          request:.metadata.annotations["database.cubrid.io/rebuild-member"],
+          nudge:.metadata.annotations["qualification.cubrid.io/reconcile-witness"]}' \
+        <<<"$nudge" >"$EVIDENCE_DIR/rebuild-nudge.json"
+      nudged=1
+    fi
     after=$(kubectl -n "$NS" get cubridcluster "$CLUSTER" -o json)
-    jq -e '(.status.memberRebuildOffers // [] | length == 0) and .status.memberRebuild == null and .status.writeQuarantine == null' \
-      <<<"$after" >/dev/null || fail "unsupported rebuild changed standalone state"
+    jq -e --arg request "$request" --arg uid "$original_uid" --argjson gen "$original_gen" \
+      '(.status.memberRebuildOffers // [] | length == 0) and .status.memberRebuild == null and .status.writeQuarantine == null
+       and .metadata.uid == $uid and .metadata.generation == $gen and .status.observedGeneration == $gen
+       and .metadata.annotations["database.cubrid.io/rebuild-member"] == $request' \
+      <<<"$after" >/dev/null || fail "unsupported rebuild changed standalone state or request"
+    # Only a fresh member observation, written by the frozen controller with
+    # this CR's current resourceVersion, witnesses a reconcile while the
+    # rebuild request remains active. An unchanged stale status cannot pass.
+    observed=$(jq -er --arg member "$CLUSTER-0" '[.status.instances[] | select(.name == $member)] |
+      select(length == 1) | .[0].lastObservedTime | fromdateiso8601' <<<"$after")
+    rv=$(jq -er '.metadata.resourceVersion | strings | select(length > 0)' <<<"$after")
+    if [ "$observed" -gt "$baseline" ] && [ "$observed" -gt "$request_epoch" ] && [ "$rv" != "$applied_rv" ]; then
+      witness=1
+    fi
     expect "member UID" "$(cat "$EVIDENCE_DIR/refusal-source-uid")" "$(jsonpath "pod/$CLUSTER-0" '{.metadata.uid}')"
     expect "claim UID" "$(cat "$EVIDENCE_DIR/refusal-pvc-uid")" "$(jsonpath "pvc/data-$CLUSTER-0" '{.metadata.uid}')"
-    printf '%s\n' "$after" | jq -c '{at:now,offers:.status.memberRebuildOffers,rebuild:.status.memberRebuild,quarantine:.status.writeQuarantine}' >>"$EVIDENCE_DIR/rebuild-observations.jsonl"
+    printf '%s\n' "$after" | jq -c --argjson observed "$observed" --argjson witness "$witness" \
+      '{at:now,request:.metadata.annotations["database.cubrid.io/rebuild-member"],
+        nudge:.metadata.annotations["qualification.cubrid.io/reconcile-witness"],
+        uid:.metadata.uid,generation:.metadata.generation,resourceVersion:.metadata.resourceVersion,
+        observedGeneration:.status.observedGeneration,memberObservedEpoch:$observed,witnessSeen:($witness == 1),
+        offers:.status.memberRebuildOffers,rebuild:.status.memberRebuild,quarantine:.status.writeQuarantine}' \
+      >>"$EVIDENCE_DIR/rebuild-observations.jsonl"
     sleep 5
   done
-  kubectl -n "$NS" annotate cubridcluster "$CLUSTER" database.cubrid.io/rebuild-member-
+  [ "$witness" -eq 1 ] || fail "no fresh source controller observation while rebuild request was present"
+  if [ "$nudged" -eq 1 ]; then
+    kubectl -n "$NS" annotate cubridcluster "$CLUSTER" database.cubrid.io/rebuild-member- qualification.cubrid.io/reconcile-witness-
+  else
+    kubectl -n "$NS" annotate cubridcluster "$CLUSTER" database.cubrid.io/rebuild-member-
+  fi
   qual_client read "$CLUSTER"
   expect "source member restart count" "$(cat "$EVIDENCE_DIR/refusal-source-restarts")" "$(jsonpath "pod/$CLUSTER-0" '{.status.containerStatuses[?(@.name=="cubrid")].restartCount}')"
   expect "source fixture unchanged through failed backup/restores/rebuild request" \
     "$(sed -n 's/^FIXTURE-OK .*digest=//p' "$EVIDENCE_DIR/qualification-seed-source.log")" \
     "$(sed -n 's/^FIXTURE-OK .*digest=//p' "$EVIDENCE_DIR/qualification-read-source.log")"
-  fact "Occupied and rebuild controls" "occupied-target refusal, no standalone offers/rebuild/quarantine, unchanged source UID/PVC and row digest"
+  fact "Occupied and rebuild controls" "occupied-target refusal, fresh controller member observation during request, no standalone offers/rebuild/quarantine, unchanged source UID/PVC and row digest"
 )
 
 step_neg_cleanup() {
-  local p name
+  local p name pods
   kubectl -n "$NS" get cubridclusters,cubridbackups,pods,events -o yaml >"$EVIDENCE_DIR/refusal-objects-events.yaml"
-  for p in $(kubectl -n "$NS" get pods -o name); do
+  pods=$(kubectl -n "$NS" get pods -o name) || fail "could not list pods for complete logs"
+  [ -n "$pods" ] || fail "pod list unexpectedly empty"
+  printf '%s\n' "$pods" >"$EVIDENCE_DIR/refusal-pod-list.txt"
+  for name in "$CLUSTER" failed-download failed-tamper; do
+    grep -Fxq "pod/$name-0" <<<"$pods" || fail "expected member absent from pod log list"
+  done
+  while IFS= read -r p; do
+    [ -n "$p" ] || fail "pod list contained an empty entry"
     kubectl -n "$NS" logs "$p" --all-containers --tail=-1 >"$EVIDENCE_DIR/refusal-pod-${p#pod/}.log" 2>&1 ||
       fail "could not collect complete pod logs"
-  done
+  done <<<"$pods"
   kubectl -n "$SYSTEM_NS" logs deployment/"$MANAGER" --tail=-1 >"$EVIDENCE_DIR/refusal-manager-full.log" 2>&1
   kubectl -n "$STORE_NS" logs seaweedfs >"$EVIDENCE_DIR/refusal-object-store.log" 2>&1
   kubectl -n "$NS" delete cubridcluster "$CLUSTER" failed-download failed-tamper --wait=true --timeout=10m
