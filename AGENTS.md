@@ -566,6 +566,25 @@ make run               # Run locally (uses current kubeconfig context)
 
 Tests use **Ginkgo + Gomega** (BDD style). Check `suite_test.go` for setup.
 
+## Try it on a real CUBRID
+
+Before you change code that depends on how CUBRID itself behaves, reproduce the current behavior on a real server. Run the same thing again after the change.
+
+```bash
+make try                             # start CUBRID in Docker and wait for it
+make csql SQL="SELECT VERSION()"     # run one statement; without SQL it opens the shell
+make docker-down                     # stop it and keep the data
+```
+
+This is one CUBRID server without Kubernetes or HA, for checking what a statement or a utility does. It does not replace the Kind or lab evidence that an operator, HA or failover change needs. The [v0.1 work-intake gate](#v01-work-intake-gate-effective-2026-11-18) still decides what to work on.
+
+- If a command fails, for example because port 33000 is taken, stop and report it. Do not test another server instead.
+- Start both runs from the same data: use tables of your own, and recreate them in between.
+- Show the person you work with the command, the CUBRID version and both results, and suggest that they run it themselves.
+- If Docker is not available, say that this was not run. Offline tests do not replace it.
+- Changes to documentation only do not need it.
+- Do not delete the container or its volumes unless the person asks: they may hold the person's data.
+
 ## Deployment Workflow
 
 ```bash
