@@ -14,16 +14,20 @@ After:
 
 ## Changes
 
-<!-- What changed, and what you left out on purpose. For an API, support or safety decision, link the
-ADR or the maintainer's decision. For a POC script or harness, link its owner issue and removal trigger. -->
+<!-- What changed, and what you left out on purpose. For an API, support or safety decision, link
+the ADR or the maintainer's decision, or say that it is pending. For a POC script or harness, link
+its owner issue and removal trigger. -->
 
 -
 
 ## Validation Evidence
 
-<!-- Report only what ran, with the commit, command, result and CI link. For documentation only, write
-n/a. See CONTRIBUTING.md#testing-expectations for the evidence each kind of change needs. -->
+<!-- Report only what ran, with the commit, command, result and CI link. Write n/a only where a
+field does not apply. CONTRIBUTING.md#testing-expectations lists the evidence each kind of change
+needs. -->
 
+- Issue and scenario IDs, if any:
+- Expected behavior and its source (ADR, CUBRID documentation, POC):
 - Test level (unit, envtest, real database on Kind, VM lab):
 - Failed before the change (including the negative test):
 - Passes after the change:
@@ -34,7 +38,8 @@ n/a. See CONTRIBUTING.md#testing-expectations for the evidence each kind of chan
 
 <!-- "Closes #N" only if this PR meets the issue's completion condition; otherwise "Refs #N". Do not
 write close, fix or resolve next to any other issue number, even in a negated sentence.
-If an open PR overlaps, add "Supersedes #N", "Depends on #N" or "Parallel to #N" and the reason. -->
+If an open PR overlaps, add "Supersedes #N", "Depends on #N" or "Parallel to #N" and the
+reason; otherwise write "No overlapping PRs". -->
 
 <!-- If an AI agent did material work, say what it did, what a person checked,
 and who is accountable. Autonomous agents never take `good first issue` work. -->
