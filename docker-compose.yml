@@ -1,0 +1,27 @@
+# Local CUBRID for development: make try, make csql and make docker-down use it.
+services:
+  cubrid:
+    image: cubrid/cubrid:${CUBRID_VERSION:-11.4}
+    environment:
+      CUBRID_DB: testdb
+      # A fixed host name, so a recreated container can open the database on the volume.
+      CUBRID_DB_HOST: localhost
+    ports:
+      # Reachable from this machine only.
+      - "127.0.0.1:${CUBRID_TEST_PORT:-33000}:33000"
+    shm_size: 512m
+    healthcheck:
+      # Not as root: a root csql during the first start can leave root-owned log files.
+      test: ["CMD", "gosu", "cubrid", "csql", "-u", "dba", "testdb", "-c", "SELECT 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+      start_period: 10s
+    volumes:
+      # Images up to 11.3 keep databases in the first path, the 11.4 image in the second.
+      - cubrid-data:/var/lib/cubrid
+      - cubrid-databases:/home/cubrid/CUBRID/databases
+
+volumes:
+  cubrid-data:
+  cubrid-databases:

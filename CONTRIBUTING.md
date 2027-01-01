@@ -114,6 +114,21 @@ Secrets in issues, logs or test artifacts.
    for decisions whose empirical details await a POC) and update the index in
    [docs/adr/README.md](./docs/adr/README.md).
 
+## Run CUBRID locally
+
+You need Docker with Compose v2 and `make`.
+
+```bash
+make try                             # start CUBRID, wait for it and run a first query
+make csql                            # open CUBRID's SQL shell; ;exit leaves it
+make csql SQL="SELECT VERSION()"     # run one statement
+make docker-down                     # stop it and keep the data
+```
+
+If port 33000 is taken, add `CUBRID_TEST_PORT=33522`, or any free port, to each command.
+Tests and examples that connect to this server need the same port in their own setting.
+The database is `testdb`, the user is `dba` and the password is empty.
+
 ## Development
 
 Requires Go (see `go.mod`) and, for images and the Kind e2e, Docker or Podman.
