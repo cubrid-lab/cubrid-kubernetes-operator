@@ -583,7 +583,7 @@ This is one CUBRID server without Kubernetes or HA, for checking what a statemen
 - Show the person you work with the command, the CUBRID version and both results, and suggest that they run it themselves.
 - If Docker is not available, say that this was not run. Offline tests do not replace it.
 - Changes to documentation only do not need it.
-- Do not delete the container or its volumes unless the person asks: they may hold the person's data.
+- `make docker-down` keeps the data. Do not delete the Docker volumes unless the person asks: the data may be theirs.
 
 ## Deployment Workflow
 
