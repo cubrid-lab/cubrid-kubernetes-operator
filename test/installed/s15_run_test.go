@@ -75,9 +75,9 @@ type s15Cluster struct {
 	pending, pendingNode string
 }
 
-func newS15Fixture(t *testing.T, cfg HAConfig) (*haFixture, *s15Cluster) {
+func newS15Fixture(t *testing.T, cfg HAConfig, extra ...client.Object) (*haFixture, *s15Cluster) {
 	t.Helper()
-	nodes := make([]client.Object, 0, 7)
+	nodes := make([]client.Object, 0, 7+len(extra))
 	// A Broker Pod of the run on each node a variant drains, and one of
 	// another release on the same node, which the run must leave alone.
 	for i := range 2 {
@@ -94,7 +94,7 @@ func newS15Fixture(t *testing.T, cfg HAConfig) (*haFixture, *s15Cluster) {
 			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady,
 				Status: corev1.ConditionTrue}}}})
 	}
-	f := newHAFixture(t, cfg, nodes...)
+	f := newHAFixture(t, cfg, append(nodes, extra...)...)
 	s := &s15Cluster{f: f}
 	f.backgroundHistory = func(id string) string { return s.history(id) }
 	f.podRead = s.podRead
@@ -562,5 +562,30 @@ func TestRunS15RecordsASurvivorRestartWhileTheMemberIsMissing(t *testing.T) {
 		!strings.Contains(strings.Join(s15.NeverEvents, "; "), "replaced or restarted") {
 		t.Fatalf("S15 = %+v, otherMembersChanged %v; want a fail naming %s restarted", s15, rec.OthersChanged,
 			testMemberLast)
+	}
+}
+
+// Each acknowledged write through a new connection keeps when its client
+// recorded the acknowledgement, on the run's clock and within the interval
+// the run saw it take.
+func TestRunS15RecordsWhenEachNewConnectionWasAcknowledged(t *testing.T) {
+	cfg := testS15Config(t, FaultDrainSlaveNode)
+	f, _ := newS15Fixture(t, cfg)
+	if err := f.runner.RunHA(t.Context(), cfg); err != nil {
+		t.Fatalf("RunHA() = %v", err)
+	}
+	rec := readS15Record(t, cfg.EvidenceDir, FaultDrainSlaveNode)
+	acknowledged := 0
+	for _, p := range rec.Probes {
+		if p.Outcome != workload.Acknowledged {
+			continue
+		}
+		acknowledged++
+		if a := p.AcknowledgedAt; a == nil || a.Before(p.StartedAt) || a.After(p.AnsweredAt) {
+			t.Fatalf("probe %+v: acknowledged at %v, want a time within its start and answer", p, a)
+		}
+	}
+	if acknowledged == 0 {
+		t.Fatal("no write through a new connection was acknowledged")
 	}
 }

@@ -3995,8 +3995,39 @@ sequenceDiagram
   unavailable; draining the master's node ends as S03 `graceful`; with no
   spare node the Pod stays `Pending`, the cluster reports that it is degraded,
   and SQL continues on the remaining members.
+- **Slave drain with no spare node (2026-12-12 maintainer decision):** the
+  replacement of a drained slave that cannot be scheduled never answers, so
+  [ADR-0005](../adr/0005-failover-split-brain.md) section 8 names it
+  unverified and the write quarantine closes the managed `-rw` path until the
+  member returns ([#1220](https://github.com/cubrid-lab/cubrid-kubernetes-operator/pull/1220)).
+  For `drain-slave-node` either outcome meets the expectation: writes through
+  new `-rw` connections go on, or a `WriteQuarantinedMemberUnverified`
+  quarantine closes `-rw` (no endpoint and no read-write Broker Pod, as
+  S07 requires) while the member is missing. On the closed path:
+  - no write is acknowledged after the closure and before the release,
+    whether through a new connection, by a client that keeps writing through
+    `-rw`, or on a connection held open since before the drain;
+  - every quarantine recorded during the run, including a reason change or a
+    second generation, has that reason; any other reason fails the run;
+  - the quarantine is not released, or replaced by a new generation, before
+    the node is uncordoned, and is released after the member rejoined; a
+    generation replaced between two reads after the uncordon blocks the run,
+    because its release was not seen;
+  - the clients recover, measured from the uncordon. The 1-minute VM-lab
+    `failover_limit` was set from runs measured from the eviction; it has no
+    baseline from the uncordon yet, so record the first runs of the closed
+    path as baselines (no `-failover-limit`) before a judged run counts.
+
+  Once `-rw` is seen closed the closed path is judged, even if a write was
+  acknowledged before the closure; a quarantine recorded while `-rw` is never
+  seen closed fails the run, even when writes went on. This is a disclosed
+  limitation of v0.1.0: maintenance of a slave's node with no spare node
+  stops writes through the managed path.
+  `drain-master-node` keeps the expectation above.
 - **Must never happen:** two members evicted at once; an `acknowledged`
-  operation missing.
+  operation missing; a write through a new connection, or by a client that
+  keeps writing through `-rw`, acknowledged after a write quarantine closed
+  `-rw` and before it was released.
 - **Data check:** all data rules on all members that are running.
 - **Limits:** `failover_limit`, `drain_limit`.
 - **VM-lab lane:** the installed HA command runs `drain-slave-node` and
@@ -4077,7 +4108,7 @@ measured; **unset** limits have neither a value nor a baseline.
 | `ready_limit` | Single-member cluster created until SQL succeeds | Kind on a GitHub-hosted runner: 90 seconds. VM lab: unset | Kind: measured |
 | `formation_limit` | Three-member cluster created until all conditions are `True` | Kind on a GitHub-hosted runner: 5 minutes. VM lab: unset | Kind: measured |
 | `replication_limit` | Commit on the master until every slave returns the row | Kind on a GitHub-hosted runner: 30 seconds. VM lab: unset | Kind: measured with the earlier method; the current method has no baseline yet |
-| `failover_limit` | Start of fault until managed `-rw` write succeeds; strict for the remaining required variants. For S03 `graceful` and VM S04, report the former threshold only as a measurement under the 2026-11-21 decision | Kind on a GitHub-hosted runner: 30 seconds for legacy S03 `graceful`; VM lab S15 node drain, 1 minute; S04 historical comparison 30 seconds, **not v0.1 release gate** | Kind/VM: measured historical bounds; candidate treatment requires verifier alignment |
+| `failover_limit` | Start of fault until managed `-rw` write succeeds; strict for the remaining required variants. For S03 `graceful` and VM S04, report the former threshold only as a measurement under the 2026-11-21 decision | Kind on a GitHub-hosted runner: 30 seconds for legacy S03 `graceful`; VM lab S15 node drain measured from the eviction, 1 minute; S15 `drain-slave-node` closed path, measured from the uncordon, unset; S04 historical comparison 30 seconds, **not v0.1 release gate** | Kind/VM: measured historical bounds; candidate treatment requires verifier alignment |
 | `quarantined_failover_limit` | The same, for a master Pod whose termination the Operator cannot see confirmed: S03 `abrupt` and `abrupt-first-member` (deleted with `--force`) and S06 `absent-during-failover` (deleted while the Operator is absent). It is the write quarantine's availability cost (ADR-0005, section 8) | Kind on a GitHub-hosted runner: 6 minutes. VM lab: unset | Kind: measured, one run |
 | `stable_period` | How long SQL must keep succeeding before recovery is counted | 30 seconds | choice |
 | `rejoin_limit` | Member available again until it holds all rows as a slave; judges S09 `clean`, which the Kind suite records from each S03 variant, not S03 | Kind on a GitHub-hosted runner: 5 minutes, measured from the start of the fault. VM lab: unset | Kind: measured |
@@ -4158,7 +4189,7 @@ them.
 | `delete_limit` | The same; scenario S13, a standalone cluster, both variants | 2.65 s (`retain`) and 2.45 s (`delete`) in one run on 2026-11-12, [E2E run 43118644220](https://github.com/cubrid-lab/cubrid-kubernetes-operator/actions/runs/43118644220) at `d518b4f`, both `blocked` with `time_limit_unset` and every other check held. The run's `summary.json` was overwritten after the suite by a provisional checkpoint (#807), so the values are taken from `S13/<variant>/timeline.jsonl` in its `e2e-evidence` artifact: `fault_issued` to `outcome_reached`, the same two instants `deleteSeconds` is computed from | `deleteSeconds`: from the moment `kubectl delete cubridcluster --wait=false` was issued until no StatefulSet, Deployment, Service or Pod is left in the namespace (and in `delete` no PVC), as the test's polling saw it | 1 minute. One run is a small sample, and how fast a PVC goes depends on the storage provisioner, so the margin is wider than the usual four times the slowest run |
 
 | `drain_limit` | VM lab (three workers, `local-path`, every member bound to its node: the `no-spare-node` layout), installed Operator `66ab5ee`, scenario S15 both variants | 6.3 s to 12.7 s in six runs on 2026-11-17 (three per variant): `drain-slave-node` 10.8 s, 6.3 s, 12.5 s; `drain-master-node` 12.3 s, 12.7 s, 12.5 s; every run `blocked` with `time_limit_unset` and every other check held (#614) | `drainWithin`: from the cordon of the target node until the run's member and Broker Pods on it are gone or the eviction is refused | 1 minute, about four times the slowest run |
-| `failover_limit` | The same VM lab; scenario S15 both variants | 0.14 s to 0.35 s (`drain-slave-node`) and 1.9 s to 12.5 s (`drain-master-node`) in the same six runs | `failoverWithin`: from the first eviction request to the clients' first acknowledged operation after which none failed. Writes on new connections through `-rw` resumed 7.7 s to 14.3 s after the cordon (`sqlContinuedWithin`, recorded, not limited) | 1 minute for S15 only, about four times the slowest run; the other VM-lab scenarios keep it unset until their own baselines |
+| `failover_limit` | The same VM lab; scenario S15 both variants | 0.14 s to 0.35 s (`drain-slave-node`) and 1.9 s to 12.5 s (`drain-master-node`) in the same six runs | `failoverWithin`: from the first eviction request to the clients' first acknowledged operation after which none failed. Writes on new connections through `-rw` resumed 7.7 s to 14.3 s after the cordon (`sqlContinuedWithin`, recorded, not limited) | 1 minute for S15 runs measured from the eviction only, about four times the slowest run; the closed path of `drain-slave-node`, measured from the uncordon, and the other VM-lab scenarios keep it unset until their own baselines |
 | `quarantine_limit` | The same VM lab (installed Operator `66ab5ee`, manager image `sha256:0ca329e9…`); scenario S07 `higher-rank-isolated`, the only variant that produced a trigger | 6.6 s to 17.0 s in six runs on 2026-11-17 and 2026-11-18 (median 12.3 s): 6.6, 11.9, 12.1, 12.5, 12.5 and 17.0 s, recounted from each run's `S07/higher-rank-isolated/record.json`; every run `blocked`, five because the cluster did not settle after the heal and one with `time_limit_unset`. A seventh run ended before the cut and has no value (#115) | `quarantineWithin`: from `triggerWindowStart`, in every one of these runs the cut's issue, to the start of the first write through a new connection to `-rw` that did not take effect and after which none did (`newConnectionsStoppedAt`), an upper bound. The quarantine's `startTime` was 5.7 s to 15.8 s after the cut's issue, on the Operator's clock | 30 seconds, about 1.8 times the slowest run. Not the usual four times: this is the window in which ADR-0005 section 8 expects acknowledged writes to be lost (13 to 73 per run in these runs, as traced on #702), and 30 s stays above the Operator's own intervals that the ADR adds up for it (up to 10 s to the next pass, a 5 s probe timeout and a second probe). Six runs of one variant, on one lab and one Operator build, are a small sample |
 | `partition_duration` | The same VM lab and build; scenario S07, all three variants | Held 140.1 s to 144.7 s in eleven runs with the default `-partition-hold 2m`, and 1,222.2 s in one run with `-partition-hold 20m`, on 2026-11-17 and 2026-11-18 (#115) | `partitionHeldFor`: from the cut's confirmation until the end of the hold, which also waits for the cut to be confirmed again, so it exceeds `-partition-hold` by 20 s to 25 s | 2 minutes, a choice: the least time a run must hold the cut, not a time the system takes. In every triggered run the quarantine closed the path within 17 s of the cut's issue, and the 20-minute cut of the master produced no trigger, like the 2-minute cuts. A run with the default hold meets it with about 20 s to spare |
 

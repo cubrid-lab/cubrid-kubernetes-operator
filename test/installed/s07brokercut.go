@@ -400,7 +400,7 @@ func (h *haRun) prepareS07BrokerCut(ctx context.Context, rec *s07Record, members
 	pods := &corev1.PodList{}
 	if err := h.Client.List(ctx, pods, client.InNamespace(h.cfg.Namespace),
 		client.MatchingLabels{instanceLabel: haClusterName, componentLabel: brokerComponent,
-			"database.cubrid.io/broker-access-mode": s07ReadWrite}); err != nil {
+			brokerAccessModeLabel: s07ReadWrite}); err != nil {
 		return fmt.Errorf("list the read-write Broker Pods: %w", err)
 	}
 	slices.SortFunc(pods.Items, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
