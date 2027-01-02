@@ -1,25 +1,34 @@
 # cubrid-kubernetes-operator - AI Agent Guide
 
-## Pull request preparation and writing
+## Rules that always apply
 
-- Before starting, verify the repository's current default branch (`main`), the owning issue/assignee, and existing open or recently merged PRs. Keep one coherent, independently reviewable change; coordinate overlap instead of duplicating work or rewriting a contributor's branch.
-- Open ready PRs against the current default branch. A maintainer-approved release/backport or other integration branch is an explicit, documented exception. If work depends on an unmerged PR, keep it local or draft, name the prerequisite, and rebuild/rebase on the updated target after it merges (including squash merges); check the actual diff and rerun applicable final-head checks before requesting review.
-- Follow this repository's existing PR title convention. Describe the concrete behavior or outcome in plain English, not a vague update, internal task ID, unexplained acronym, or agent narration.
-- Write a concise, self-contained body: problem and before/after behavior, why the approach is needed, focused changes and non-goals, related issue/acceptance criteria and dependencies, and user-facing compatibility/risk when relevant. Use a closing keyword only when the change actually completes its linked issue.
-- Report commands actually run, observed results (including failures/skips), applicable versions and final-head CI links; identify unrun checks and remaining limitations. Distinguish offline/mock checks from real system evidence. Never invent test, review, or approval results, or mark pending work complete. Disclose material agent involvement and actual human verification without generated boilerplate.
-- For feature proposals, claimed gaps or significant design changes, separate observed behavior from inference. Test the strongest plausible existing alternative or counterexample, using the actual supported environment for environment-dependent claims where feasible. Prefer the least new contract; stop implementation and correct the issue if its premise is disproved.
-- For maintainer-directed changes that add a stable public contract, runtime dependency, or material compatibility/support commitment, record the user need, alternatives, continuing maintenance cost and an explicit local product decision before implementation. Triage or green CI is not product approval; research is not implementation authorization. This does not restrict human-led outside contributors from proposing changes under local contribution rules or add a blanket approval gate for ordinary fixes.
-- For a bug fix, include the minimal reproduction and a durable regression check when feasible, or explain why not. Report the environment and classify product, upstream/server or environment limitations; do not hide failures through broad skips or suppressions. For claims about another project, link its evidence as context; keep acceptance, validation and ownership local.
-- If adding temporary tooling, identify its purpose, owner, local issue, evidence location and removal/review trigger. Prefer one-off manual execution over permanent CI for one-off work; justify new ongoing CI/test cost. Preserve stable supported tools and existing required checks.
-- Before readiness and merge, recheck the base, head, focused diff, dependencies, actual CI/review results and unresolved findings. A skipped/stale/rate-limited bot review is not evidence of review. Preserve the repository's existing CI, security, contributor, independent review and release requirements; this guidance adds no new required check or merge authority.
+This is the short form. The guides in the next section have the full rules, and they win if the two differ.
 
-**Verify the PR on GitHub.** Compare the base selector with the repository's
-current default branch and inspect Files changed. With GitHub CLI, use
-`gh repo view OWNER/REPO --json defaultBranchRef` and
-`gh pr view NUMBER --repo OWNER/REPO --json baseRefName,headRefOid,isDraft`.
-If the base differs, stop and confirm the documented exception. If the PR is
-a draft or a prerequisite is open, wait. Repeat after retargeting or a new
-commit and verify the diff, checks and review on the displayed commit.
+- Make one focused change. Before you start, check current `main`, the issue, its assignee and open pull requests. Do not take over claimed work.
+- An existing `good first issue` is for people, including people who direct an AI agent. An agent that works on its own must not claim, comment on, label, implement or close one.
+- An agent that works on its own starts only on an issue that a maintainer explicitly authorized for it.
+- In work that a maintainer directs, a new public interface, runtime dependency or supported version needs a recorded maintainer decision before you implement it. People outside the project may propose one in a pull request without asking first.
+- Merge only when a maintainer tells you to. Never merge a release pull request, push a tag, publish, or change a version by hand.
+- Library code, public APIs, CI and publish workflows, and release notes need an independent review before a merge.
+- Do not weaken CI, security checks or branch protection, and do not skip a test to hide a failure.
+- Never report a test, review or approval that did not happen. Say what you did not run, and what an AI agent did.
+- Answer every review comment before a merge, including comments from bots.
+- Pull request titles are `type: description` or `type(scope): description`, without an issue number or a final period.
+- Write issues, pull requests and comments in plain English for a reader who does not know the work. Explain internal names and numbers.
+- Report a vulnerability privately, as [the organization security policy](https://github.com/cubrid-lab/.github/blob/main/SECURITY.md) says, never in a public issue or pull request.
+
+## Guides to open for your task
+
+Your tool loads this file but not the guides. Open the guide before you do that kind of work; its rules are as binding as the ones here.
+
+| When you | Read first |
+|---|---|
+| Open, change, review or merge a pull request | [Pull request guide](docs/agents/pull-requests.md) |
+| File, check, triage or label an issue | [Issue guide](docs/agents/issues.md) |
+| Need another CUBRID version or a clean database | [Verification guide](docs/agents/verification.md) |
+| Scaffold an API or webhook, design a controller, deploy or distribute | [Scaffolding and deployment guide](docs/agents/scaffolding.md) |
+| Write issue, pull request, review or documentation text, or code comments | [Writing guide](docs/agents/writing.md) |
+| Work without a person directing each step | [Autonomous work guide](docs/agents/autonomous-work.md) |
 
 ## Project Structure
 
@@ -168,146 +177,6 @@ understand it without the tracking issue or an agent prompt. When correcting
 existing issues, preserve authorship, state, labels, assignees, raw evidence,
 release scope and acceptance conditions; distinguish historical notes from
 current work. Do not overwrite contributor comments or change release gates.
-
-## PR review outcomes (common decision rules)
-
-Apply the same outcome rules to human-authored and AI-assisted PRs. Review the actual diff, linked issue, compatibility, tests, documentation, safety and risks on the **current head commit**.
-
-- **`APPROVE`** when the reviewed code has no substantive blocking finding. An optional improvement may be suggested in the approval; do not leave a clean external PR at `COMMENT` solely because of non-blocking polish. Re-evaluate if the head changes.
-- **`REQUEST_CHANGES`** for a concrete must-fix correctness, regression, test, compatibility, security, safety or policy finding. Point to the affected code and an observable failure/acceptance condition; re-review after a fix.
-- **`COMMENT`** for a question, preliminary/undecided review, or a non-decisional note. For a PR authored by the same GitHub account, GitHub self-approval is unavailable: record review findings honestly instead of manufacturing an independent approval.
-- **Approval is not CI or workflow authorization.** A code review may be approved before CI finishes, but `action_required`, pending, failed, stale, skipped required checks or a workflow awaiting an external-contributor run authorization are **not** passing CI. The workflow-run authorization is separate from a PR `APPROVE`.
-- **Merge only after all applicable gates.** Check required statuses on the final head, unresolved threads, repository-specific integration/security/independent-review requirements, protected paths and the maintainer's explicit merge decision. AI/bot output is advisory, never human approval or executed-test evidence. An approval never waives a release/publishing gate, permits admin bypass of failing checks, or authorizes automatic merging of security/workflow changes.
-
-This section standardizes review **outcomes**, not branch protection, required reviewer counts, contributor reservations, release cadence or project-specific safety gates.
-
-## Organization PR review standard
-
-This repository follows the CUBRID Lab [PR review standard](https://github.com/cubrid-lab/.github/blob/main/docs/PR_REVIEW_STANDARD.md): check the automated review results (CodeRabbit, Greptile and, where enabled, CodeQL) and reply to every review comment, including late ones, before merging; get an independent (agent or human) review for library code, public API, CI/publish workflows and release notes; the author does not approve their own PR. AI and bot findings stay advisory, but each one still gets a reply. The other review rules in this file apply in addition; where one of them asks for less, the standard applies.
-
-## Unified PR Review Policy
-
-Use identical change and review criteria regardless of whether work is
-human-authored or developed with OpenCode, Codex, Claude Code, ChatGPT,
-Copilot or another agent. No AI-specific Oracle/Copilot review is
-mandatory. Optional AI reviews are **advisory**.
-
-1. Scope one independently verifiable issue and change with relevant
-   success/failure tests, documentation and safety invariants.
-2. Use the **required GitHub Actions CI** result on the final PR head as
-   authoritative for lint, generated manifests, unit/envtest and relevant
-   Kind E2E scenarios. Local checks are useful but not a separate merge
-   gate; manual cluster/VM evidence remains required where documented.
-3. Human PR review is recommended, particularly for safety changes, but
-   before v0.1 it is optional when an authorized maintainer explicitly
-   directs the merge; AI feedback is only supporting context.
-4. Preserve the normal **two-maintainer independent review** after v0.1,
-   the existing safety/HA/backup and release **evidence gates**, and final
-   maintainer merge authority. CI and AI summaries never grant automatic
-   approval. Under the [temporary pre-v0.1 exception](CONTRIBUTING.md#until-v01-is-released),
-   a PR may merge without a submitted reviewer approval, with the maintainer
-   direction recorded on the PR. The exception waives only a submitted human
-   approval: the independent (agent or human) review and the reply to every
-   review comment that the organization PR review standard requires still
-   apply.
-
-Before an agent opens or revises a PR, compare its final code diff with the
-human-readable title, summary, linked issue's acceptance criteria, changed
-scenario contracts, and actual verification results. Do not describe pending,
-cancelled, or unrun checks as passing. For baseline-derived thresholds, link
-the raw runs/artifacts or reproducible aggregation and disclose selection or
-retention limits; an unsupported number must not be represented as verified.
-For required scenario limits, test zero/unset, unmeasured, boundary and
-exceeded values against the same gate semantics as other scenarios. Do not
-introduce an exception merely to keep CI green. After v0.1, leave approval pending if a required reviewer is unavailable;
-never fabricate a human approval or substitute an AI review. Before v0.1,
-explicit maintainer authorization permits a merge without a submitted human
-approval **only when** all required final-head CI and applicable real SQL/VM/safety evidence gates
-have passed. State the exception on the PR.
-
-## PR overlap, priority, and readiness
-
-- Before starting a PR, compare the assigned issue's decision, acceptance,
-  phase prerequisites and owner against related open PRs and recent changes
-  already merged to `main`. Name `Supersedes #N`, `Depends on #N` or
-  `Parallel to #N` and the reason in the PR, or explicitly say `None`.
-- Before merging, recheck `main`, overlapping PRs, required Go/Kind checks
-  and any required *real VM-lab/SQL* evidence. A green Kind job or an AI
-  summary cannot satisfy a real fault, recovery or release gate. An unresolved
-  safety/ADR decision stops only dependent changes; independent validated
-  work may still proceed.
-- After a canonical change merges, reconcile displaced PRs and linked child
-  issues promptly. Close a superseded PR with its replacement link or
-  document remaining independent scope. Do not close tracking issues until
-  their own scenario-level acceptance is verified. Preserve actual ownership
-  and contributor discussion.
-- When a policy or execution plan changes, compare active issues, labels,
-  PR instructions and templates against the recorded decision. Fix stale
-  prerequisites and contradictory priorities or document a narrow follow-up.
-- A `priority:` label expresses impact and urgency, a `size:` label effort,
-  and the next executable task also depends on readiness, agreed dependencies
-  and phase safety. Prioritize Critical write-safety/HA and High recovery
-  evidence ahead of optional cleanup without bypassing lab prerequisites.
-  Record exceptions in the repository-local issue, not a shared tracker.
-
-This is a maintainer coordination routine, not a new CI/merge gate or
-permission to take an assigned task without a handoff.
-
-## Issue difficulty (separate from size)
-
-Alongside the existing priority and size review, maintainers and authorized
-triagers apply **one difficulty label only when the evidence supports it**:
-
-- `difficulty: beginner`: basic repository skills and clear, bounded checks.
-- `difficulty: intermediate`: project-specific implementation or focused
-  integration and failure-case validation.
-- `difficulty: advanced`: specialist protocol, concurrency, data integrity,
-  security, compatibility or architecture knowledge and correctness risk.
-
-Consult the affected current default-branch source, issue evidence, acceptance
-criteria, dependencies and overlapping PRs; do not infer difficulty from size,
-priority, the title or keywords. If evidence is insufficient, leave difficulty
-unset and record why. Re-fetch the saved labels and verify the difficulty or
-the recorded reason it remains unset; remove the intake label only after
-overall triage is complete. Do not change unrelated labels, priority, size,
-ownership or triage status solely to classify difficulty.
-
-Autonomous agents must never relabel existing newcomer-reserved issues; only
-human maintainers may classify them without changing the reservation. Difficulty
-does not authorize implementation, workflow execution, merging or release.
-See the [shared difficulty rubric](https://github.com/cubrid-lab/.github/blob/main/docs/ISSUE_DIFFICULTY.md)
-for examples. Existing repository-specific review and validation rules remain
-unchanged.
-
-## Issue triage lifecycle
-
-Every new issue in this repository starts with `status: needs triage`.
-Issue forms set it immediately, and the `issues: opened` workflow covers
-external submissions. Agents using `GITHUB_TOKEN` must set the label at
-creation because their issue events may not retrigger the workflow.
-
-1. **Verify:** establish facts, unknowns and impact; compare existing/open
-   issues and PRs to reject duplicate or invalid work; check local type,
-   scope, phase, owner, acceptance and actual safety dependencies.
-2. **Prioritize:** inspect **all currently open issues** in this repository,
-   including paginated issues, Critical HA/write safety and High backup,
-   recovery, real-VM-lab prerequisites and release blockers. Distinguish
-   impact priority from execution readiness. Explain changes to existing
-   labels when the relative order changes.
-3. **Size:** apply exactly one `priority: critical/high/medium/low` and one
-   existing `size: XS/S/M/L/XL`; separate overlarge implementations from
-   their parent acceptance issue. Preserve `phase:`, safety/release scope,
-   assignees and the applicable pre-/post-v0.1 review policy.
-4. **Verify actual labels:** fetch the saved GitHub issue after changes and
-   check type, priority, size, evidence, duplicates and decision. Only then
-   remove `status: needs triage`. Keep it for unresolved investigations,
-   incomplete evidence or pending ADR decisions. A valid issue the current
-   release does not require ends with `**Release:** backlog`; no status
-   label marks it.
-
-Never auto-assign priority or auto-clear triage based solely on label count.
-Kind evidence is not proof of VM-fault safety; no existing merge, test or
-release gate is weakened by this issue-intake procedure.
 
 ## v0.1 work-intake gate (effective 2026-11-18)
 
@@ -512,77 +381,6 @@ either ADR index, and on a `ROADMAP.md` longer than 300 lines or 32,000 bytes
 or with a table row longer than 400 characters. Its pattern list and limits
 are in `hack/docs_rules_test.go`.
 
-## CLI Commands Cheat Sheet
-
-### Create API (your own types)
-```bash
-kubebuilder create api --group <group> --version <version> --kind <Kind>
-```
-
-### Deploy Image Plugin (scaffold to deploy/manage ANY container image)
-
-Generate a controller that deploys and manages a container image (nginx, redis, memcached, your app, etc.):
-
-```bash
-# Example: deploying memcached
-kubebuilder create api --group example.com --version v1alpha1 --kind Memcached \
-  --image=memcached:alpine \
-  --plugins=deploy-image.go.kubebuilder.io/v1-alpha
-```
-
-Scaffolds good-practice code: reconciliation logic, status conditions, finalizers, RBAC. Use as a reference implementation.
-
-
-### Create Webhooks
-```bash
-# Validation + defaulting
-kubebuilder create webhook --group <group> --version <version> --kind <Kind> \
-  --defaulting --programmatic-validation
-
-# Conversion webhook (for multi-version APIs)
-kubebuilder create webhook --group <group> --version v1 --kind <Kind> \
-  --conversion --spoke v2
-```
-
-### Controller for Core Kubernetes Types
-```bash
-# Watch Pods
-kubebuilder create api --group core --version v1 --kind Pod \
-  --controller=true --resource=false
-
-# Watch Deployments
-kubebuilder create api --group apps --version v1 --kind Deployment \
-  --controller=true --resource=false
-```
-
-### Controller for External Types (e.g., from other operators)
-
-Watch resources from external APIs (cert-manager, Argo CD, Istio, etc.):
-
-```bash
-# Example: watching cert-manager Certificate resources
-kubebuilder create api \
-  --group cert-manager --version v1 --kind Certificate \
-  --controller=true --resource=false \
-  --external-api-path=github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1 \
-  --external-api-domain=io \
-  --external-api-module=github.com/cert-manager/cert-manager
-```
-
-**Note:** Use `--external-api-module=<module>@<version>` only if you need a specific version. Otherwise, omit `@<version>` to use what's in go.mod.
-
-### Webhook for External Types
-
-```bash
-# Example: validating external resources
-kubebuilder create webhook \
-  --group cert-manager --version v1 --kind Issuer \
-  --defaulting \
-  --external-api-path=github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1 \
-  --external-api-domain=io \
-  --external-api-module=github.com/cert-manager/cert-manager
-```
-
 ## Testing & Development
 
 ```bash
@@ -606,240 +404,55 @@ This is one CUBRID server without Kubernetes or HA, for checking what a statemen
 - If a command fails, for example because port 33000 is taken, stop and report it. Do not test another server instead.
 - Start both runs from the same data: use tables of your own, and recreate them in between. Check first which tables your run drops or rewrites, because the database may already hold the person's tables.
 - Show the person you work with the command, the CUBRID version and both results, and suggest that they run it themselves.
+- While the server is running, also try the cases next to your change: the same statement or utility as a user without DBA rights, and a second run. For a problem outside your task, follow "Report problems you find along the way" below.
 - If Docker is not available, say that this was not run. Offline tests do not replace it.
 - Changes to documentation only do not need it.
 - When both runs are done, `make docker-down` stops CUBRID and keeps the data. If CUBRID was already running before you started, leave it running. Do not delete the Docker volumes unless the person asks: the data may be theirs.
 
-## Deployment Workflow
+## Report problems you find along the way
 
-```bash
-# 1. Regenerate manifests
-make manifests generate
+When you find a problem outside your current task, do not fix it in the same pull request, and do not leave it only in the chat. Reproduce it on a real CUBRID, then file an issue in the repository whose code or documentation must change.
 
-# 2. Build & deploy
-export IMG=<registry>/<project>:tag
-make docker-build docker-push IMG=$IMG  # Or: kind load docker-image $IMG --name <cluster>
-make deploy IMG=$IMG
+1. **Ask once, before the first issue.** Ask the person you work with whether you may file the problems you find in this task as issues from their account. A yes covers the whole task. If they already asked you to file issues, do not ask again.
+2. **Reproduce it on a real server.** Use the commands in "Try it on a real CUBRID", and run the reproduction twice, each time from fresh tables of your own. A problem that needs Kubernetes or HA is reproduced on Kind instead, or in the lab only when a maintainer asked for that run.
+3. **Search for duplicates.** Look at open and closed issues and pull requests, including merged ones. If it is already open, show the person that link instead. If a fixed problem is back, file a new issue that links the old one.
+4. **File it and show the link.** Use the fields of the bug report form: a minimal reproduction, the expected and actual results, and the CUBRID, Kubernetes, Go and operator versions you used. Say that an AI agent found it and that it was reproduced on a real server.
 
-# 3. Test
-kubectl apply -k config/samples/
+Follow [Issue Management](#issue-management) and the [v0.1 work-intake gate](#v01-work-intake-gate-effective-2026-11-18): add the finding to the issue that already owns it, and file a new one only when it needs a separate fix. Filing an issue does not make it v0.1 work.
 
-# 4. Debug
-kubectl logs -n <project>-system deployment/<project>-controller-manager -c manager -f
-```
+Show a draft instead of filing when the person has not said yes, when you could not run CUBRID, or when the two runs differ. Mark what you did not run as "not verified". If nobody can answer, put the draft in your final report.
 
-### API Design
+- Worth an issue: a bug, documentation that does not match the real behavior, or something that works differently on a supported CUBRID version. Style preferences, guesses and general refactoring ideas are not.
+- File at most three issues per task, the ones that affect users most. List the others in your final report.
+- Never put a vulnerability in a public issue, including a server crash or a way around a safety check; follow [the organization security policy](https://github.com/cubrid-lab/.github/blob/main/SECURITY.md).
+- Leave out passwords, connection details, and private code or data.
 
-**Key markers for** `api/<version>/*_types.go`:
+## Verify before you claim
 
-```go
-// +kubebuilder:object:root=true
-// +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Namespaced
-// +kubebuilder:printcolumn:name="Status",type=string,JSONPath=".status.conditions[?(@.type=='Ready')].status"
+"Reproduced", "fixed" and "works" need output from a real CUBRID in the current task. Reading the code or passing offline tests is not enough for a claim about database behavior.
 
-// On fields:
-// +kubebuilder:validation:Required
-// +kubebuilder:validation:Minimum=1
-// +kubebuilder:validation:MaxLength=100
-// +kubebuilder:validation:Pattern="^[a-z]+$"
-// +kubebuilder:default="value"
-```
+### Check an issue
 
-- **Use** `metav1.Condition` for status (not custom string fields)
-- **Use predefined types**: `metav1.Time` instead of `string` for dates
-- **Follow K8s API conventions**: Standard field names (`spec`, `status`, `metadata`)
+Someone other than the finder should do this: another person, or an agent in a new session.
 
-### Controller Design
+1. **Use only what the issue says.** Run its reproduction on fresh tables. If you need a step that is not written there, note it.
+2. **Find where it goes wrong.** Run the statement or utility with CUBRID alone, without Kubernetes. If the result is wrong there too, the cause is CUBRID or the command. If it is right, look at what the operator runs and when.
+3. **Check what is expected.** Compare with this repository's documentation and with a supported CUBRID version. A documented limit is not a bug.
+4. **Give one result:** reproduced, not reproduced, or not enough information, with the evidence below. Comment on the issue only if the person agreed. For an existing `good first issue`, give the result to the person instead.
 
-**RBAC markers in** `internal/controller/*_controller.go`:
+A maintainer decides what happens next. Do not close, relabel or prioritize the issue because of your result.
 
-```go
-// +kubebuilder:rbac:groups=mygroup.example.com,resources=mykinds,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=mygroup.example.com,resources=mykinds/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=mygroup.example.com,resources=mykinds/finalizers,verbs=update
-// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
-```
+### Check a fix
 
-**Implementation rules:**
-- **Idempotent reconciliation**: Safe to run multiple times
-- **Re-fetch before updates**: `r.Get(ctx, req.NamespacedName, obj)` before `r.Update` to avoid conflicts
-- **Structured logging**: `log := log.FromContext(ctx); log.Info("msg", "key", val)`
-- **Owner references**: Enable automatic garbage collection (`SetControllerReference`)
-- **Watch secondary resources**: Use `.Owns()` or `.Watches()`, not just `RequeueAfter`
-- **Finalizers**: Clean up external resources (buckets, VMs, DNS entries)
+- Show that the new test fails without the fix and passes with it. Run both.
+- Use the evidence level that the change needs ([CONTRIBUTING.md](CONTRIBUTING.md#testing-expectations)). One CUBRID server shows nothing about HA, failover or scheduling.
+- Repeat the failure that exposed the problem, and show that the same failure is now handled.
+- Run the cases next to the change again, not only the one from the issue.
 
-### Logging
+### Evidence
 
-**Follow Kubernetes logging message style guidelines:**
+Give the commit, the exact commands, the output of `SELECT VERSION()`, the package versions, and the output of both runs. Copy the output as it is. You may cut it with `...`, and you must remove passwords and private data. For anything that you did not run, write "not verified" and why.
 
-- Start from a capital letter
-- Do not end the message with a period
-- Active voice: subject present (`"Deployment could not create Pod"`) or omitted (`"Could not create Pod"`)
-- Past tense: `"Could not delete Pod"` not `"Cannot delete Pod"`
-- Specify object type: `"Deleted Pod"` not `"Deleted"`
-- Balanced key-value pairs
+### A separate server for checking
 
-```go
-log.Info("Starting reconciliation")
-log.Info("Created Deployment", "name", deploy.Name)
-log.Error(err, "Failed to create Pod", "name", name)
-```
-
-**Reference:** https://github.com/kubernetes/community/blob/master/contributors/devel/sig-instrumentation/logging.md#message-style-guidelines
-
-### Webhooks
-- **Create all types together**: `--defaulting --programmatic-validation --conversion`
-- **When`--force`is used**: Backup custom logic first, then restore after scaffolding
-- **For multi-version APIs**: Use hub-and-spoke pattern (`--conversion --spoke v2`)
-  - Hub version: Usually oldest stable version (v1)
-  - Spoke versions: Newer versions that convert to/from hub (v2, v3)
-  - Example: `--group crew --version v1 --kind Captain --conversion --spoke v2` (v1 is hub, v2 is spoke)
-
-### Learning from Examples
-
-The **deploy-image plugin** scaffolds a complete controller following good practices. Use it as a reference implementation:
-
-```bash
-kubebuilder create api --group example --version v1alpha1 --kind MyApp \
-  --image=<your-image> --plugins=deploy-image.go.kubebuilder.io/v1-alpha
-```
-
-Generated code includes: status conditions (`metav1.Condition`), finalizers, owner references, events, idempotent reconciliation.
-
-## Distribution Options
-
-### Option 1: YAML Bundle (Kustomize)
-
-```bash
-# Generate dist/install.yaml from Kustomize manifests
-make build-installer IMG=<registry>/<project>:tag
-```
-
-**Key points:**
-- The `dist/install.yaml` is generated from Kustomize manifests (CRDs, RBAC, Deployment)
-- Commit this file to your repository for easy distribution
-- Users only need `kubectl` to install (no additional tools required)
-
-**Example:** Users install with a single command:
-```bash
-kubectl apply -f https://raw.githubusercontent.com/<org>/<repo>/<tag>/dist/install.yaml
-```
-
-### Option 2: Helm Chart
-
-```bash
-kubebuilder edit --plugins=helm/v2-alpha                      # Generates dist/chart/ (default)
-kubebuilder edit --plugins=helm/v2-alpha --output-dir=charts  # Generates charts/chart/
-```
-
-**For development:**
-```bash
-make helm-deploy IMG=<registry>/<project>:<tag>          # Deploy manager via Helm
-make helm-deploy IMG=$IMG HELM_EXTRA_ARGS="--set ..."    # Deploy with custom values
-make helm-status                                         # Show release status
-make helm-uninstall                                      # Remove release
-make helm-history                                        # View release history
-make helm-rollback                                       # Rollback to previous version
-```
-
-**For end users/production:**
-```bash
-helm install my-release ./<output-dir>/chart/ --namespace <ns> --create-namespace
-```
-
-**Important:** If you add webhooks or modify manifests after initial chart generation:
-1. Backup any customizations in `<output-dir>/chart/values.yaml` and `<output-dir>/chart/manager/manager.yaml`
-2. Re-run: `kubebuilder edit --plugins=helm/v2-alpha --force` (use same `--output-dir` if customized)
-3. Manually restore your custom values from the backup
-
-### Publish Container Image
-
-```bash
-export IMG=<registry>/<project>:<version>
-make docker-build docker-push IMG=$IMG
-```
-
-## References
-
-### Essential Reading
-- **Kubebuilder Book**: https://book.kubebuilder.io (comprehensive guide)
-- **controller-runtime FAQ**: https://github.com/kubernetes-sigs/controller-runtime/blob/main/FAQ.md (common patterns and questions)
-- **Good Practices**: https://book.kubebuilder.io/reference/good-practices.html (why reconciliation is idempotent, status conditions, etc.)
-- **Logging Conventions**: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-instrumentation/logging.md#message-style-guidelines (message style, verbosity levels)
-
-### API Design & Implementation
-- **API Conventions**: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md
-- **Operator Pattern**: https://kubernetes.io/docs/concepts/extend-kubernetes/operator/
-- **Markers Reference**: https://book.kubebuilder.io/reference/markers.html
-
-### Tools & Libraries
-- **controller-runtime**: https://github.com/kubernetes-sigs/controller-runtime
-- **controller-tools**: https://github.com/kubernetes-sigs/controller-tools
-- **Kubebuilder Repo**: https://github.com/kubernetes-sigs/kubebuilder
-
-## Human-readable communication (all agents)
-
-Use this rule for text authored or edited by Codex, Claude Code, OpenCode,
-ChatGPT, Copilot, or any other agent. It applies to issues, PRs, reviews,
-comments, checklists, status updates, commit summaries, release notes,
-documentation, presentations, and other maintainer-facing writing, and also
-to source-code comments, test names and test comments (for example in the
-installed HA harness under `test/installed/`). The local explanation requirements are specified below;
-the safety, build and test rules in this file keep precedence over it.
-
-- Write for a reader unfamiliar with the underlying test script, lab run,
-  automation, or agent plan. Name the actual project, component,
-  action, evidence, and location in ordinary, clear language.
-- Never use unexplained internal identifiers as reader-facing labels or
-  checklist instructions (for example, review codes such as `R3`, `CTL-4` or
-  `A1/B1`). Do not substitute `P1`/`P2` for repository priority labels.
-- When an internal identifier is necessary for accurate cross-reference,
-  **describe the subject first**, then add the identifier in context:
-  `a former primary rejoins as a slave after a failover (scenario S09)`.
-  Use descriptive names, section titles, or paths wherever practical.
-- Use natural, actionable wording. Prefer `Verify on the VM lab that the
-  former primary rejoins as a slave without an automatic failback` to
-  `S09 lab check`.
-  Avoid compressed task fragments, unexplained acronyms, and generated
-  process/status jargon.
-- In comments and test descriptions, state the observed state, the expected
-  behavior and the reason first, then the scenario or issue reference:
-  `If the heartbeat command cannot reach a member or return its role, the
-  post-restart HA state cannot be observed, so the result is blocked rather
-  than failed (S06)`, not `observed nothing, as in S12 (#607)`. Do not rename
-  tests, fixtures, scenario IDs or artifact paths to improve prose.
-- Keep legitimate technical identifiers unchanged in code, tests, structured
-  data, logs, specifications, and exact evidence references. Issue numbers,
-  filenames, command names, APIs, error codes, and hashes are not prohibited.
-  Do not break machine-readable references to improve prose.
-- Before publishing, reread the text as a first-time maintainer. It should
-  state what happened or needs to happen, why, and where without requiring a
-  separate lookup table. Edit an existing editable comment to correct unclear
-  wording rather than adding redundant follow-up comments.
-
-Issue and pull request titles and UTC timestamps follow
-[Issue, PR and Commit Titles](#issue-pr-and-commit-titles),
-[CONTRIBUTING.md — issue titles and UTC evidence](CONTRIBUTING.md#human-readable-issue-titles-scope-and-utc-evidence)
-and [PR title rules](CONTRIBUTING.md#pull-request-and-commit-titles); this
-section adds nothing to them.
-
-This is a local writing convention, not a new CI check, reviewer approval,
-or merge gate. Keep existing repository-specific technical and safety rules.
-
-## Repository-specific issue and PR evidence
-
-This repository owns **Kubernetes reconciliation and CUBRID native HA cluster operations**. Issue and PR titles, bodies, ADR/design discussions and release or publication claims must start with **this repository's** affected files and observable behavior. Check Go controller code, CRD schemas, HA topology, actual cluster state, isolated kind/e2e tests, and safe operational runbooks. Do not reuse the rationale, issue tracker, implementation plan, test command, supported version claim or release schedule of another CUBRID Lab repository.
-
-External Kubernetes operators may be research references, but cannot override CUBRID's native heartbeat/master election or replace verified cluster tests. When an external link represents a real integration, specification or independent comparison, explain why it is needed and distinguish external context from locally tested evidence. Before review, scan the issue/PR title and description, contributor/agent guidance, documentation and published notes for incorrect project names or cross-language tooling. Keep the existing local CI, security and maintainer approval rules unchanged; this is a manual writing check, not an additional CI gate.
-
-## Human-led and bounded autonomous contributions
-
-Human-only and human-directed AI-assisted contributions are equally welcome under the existing unclaimed-work path; no agent tool or tool-specific reviewer is required.
-
-`good first issue` and any newcomer-reserved task are exclusively for human-led contributors, including people who direct AI assistance. Autonomous agents (external or maintainer-operated) must never claim, comment on, edit, assign, relabel, close, implement, submit PRs for, or otherwise take over or bypass existing newcomer-reserved issues. There are no exceptions, even with specific maintainer authorization. Human maintainers manage any newcomer issue lifecycle; agents may discover and report new opportunities without taking ownership or touching existing newcomer-reserved issues.
-
-External or maintainer-operated autonomous agents may participate only on explicitly authorized, narrowly scoped, non-reserved local issues with an accountable human operator and a verified GitHub assignee. Check ownership and overlapping PRs, record acceptance criteria, affected files, non-goals and stop conditions before work, and stop when scope, permission, safety or evidence is uncertain. This is not authorization for other work, workflow privileges, merge or release. Report material agent involvement, actual checks and results, omitted checks, residual risks and the extent of human verification truthfully. No evaluation score or author/self-review replaces applicable CI, independent review or required human approval; a separate agent review may satisfy an existing independent-review requirement only where local policy permits, never a required human approval.
-
-Preserve the v0.1.0 experimental release controls, cluster safety, security and installed/live evidence. A policy change cannot authorize deployment, source implementation, publishing or release. Existing local engineering, testing, security, review and release requirements remain unchanged. Record and review actual evidence from a bounded pilot before expanding autonomous participation.
+For another CUBRID version or a clean database, follow the [verification guide](docs/agents/verification.md). Never open existing data with another CUBRID version, and delete only a server that you started for the check.
