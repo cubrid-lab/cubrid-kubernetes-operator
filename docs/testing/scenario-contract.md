@@ -2360,6 +2360,31 @@ The redaction removes:
   (`jdbc:cubrid:host:port:database:user:password:`) and the quoted password of a
   statement such as `CREATE USER app PASSWORD 'value'`.
 
+A JSON, JSON Lines or XML evidence file is redacted a value at a time, so
+that it stays decodable, and a credential that one value starts, such as
+`curl -u admin:`, is followed into the value after it. A number that holds a
+registered value and more, as `12345` holds `1234`, cannot be redacted and
+stay a number: the file is then not stored and the write reports an error.
+A cluster snapshot leaves such an object out and reports its source
+truncated, and `observations.jsonl` leaves such a line out and counts it as
+dropped.
+
+Known limits of that redaction, accepted for test evidence:
+
+- a value that ends with the start of a credential continues only into the
+  next value of its own record, or into the first value of the same name in
+  the next record;
+- a private key whose end marker was cut off, and whose lines carry a log
+  prefix such as a timestamp, is followed only up to its first prefixed line;
+- a quoted password without its closing quote is removed up to the end of its
+  first line;
+- a number, `true`, `false` or `null` is never taken as a part of a private
+  key;
+- a part of a private key shorter than 16 characters may be left when the
+  key's end marker was cut off;
+- XML text that many comments or processing instructions split is merged at
+  a cost that grows with the square of the number of its parts.
+
 A registered value is matched in base64 reliably only as the encoding of
 the value alone, and a credential split across two writes to `GinkgoWriter`
 is not recognized. Output Ginkgo itself prints, such as a failed
