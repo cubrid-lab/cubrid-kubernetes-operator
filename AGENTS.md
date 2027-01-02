@@ -423,6 +423,7 @@ Follow [Issue Management](#issue-management) and the [v0.1 work-intake gate](#v0
 Show a draft instead of filing when the person has not said yes, when you could not run CUBRID, or when the two runs differ. Mark what you did not run as "not verified". If nobody can answer, put the draft in your final report.
 
 - Worth an issue: a bug, documentation that does not match the real behavior, or something that works differently on a supported CUBRID version. Style preferences, guesses and general refactoring ideas are not.
+- When the cause is in CUBRID itself or in another project outside cubrid-lab, show the person a draft instead of filing it. Those projects have their own process.
 - File at most three issues per task, the ones that affect users most. List the others in your final report.
 - Never put a vulnerability in a public issue, including a server crash or a way around a safety check; follow [the organization security policy](https://github.com/cubrid-lab/.github/blob/main/SECURITY.md).
 - Leave out passwords, connection details, and private code or data.
